@@ -674,7 +674,7 @@ pub fn json_to_value(json: &JsonValue) -> Result<Value, RuntimeError> {
             for item in items {
                 out.push(json_to_value(item)?);
             }
-            Ok(Value::List(out))
+            Ok(Value::list(out))
         }
         "Map" => {
             let entries = json
@@ -694,7 +694,7 @@ pub fn json_to_value(json: &JsonValue) -> Result<Value, RuntimeError> {
                 })?)?;
                 map.insert(key, v);
             }
-            Ok(Value::Map(map))
+            Ok(Value::map(map))
         }
         "Struct" => {
             let name = json
@@ -963,14 +963,14 @@ pub fn value_to_wire_json(val: &Value) -> Result<JsonValue, String> {
         Value::Option(None) => Ok(JsonValue::Null),
         Value::List(items) => {
             let mut arr = Vec::with_capacity(items.len());
-            for item in items {
+            for item in items.iter() {
                 arr.push(value_to_wire_json(item)?);
             }
             Ok(JsonValue::Array(arr))
         }
         Value::Map(entries) => {
             let mut obj = BTreeMap::new();
-            for (k, v) in entries {
+            for (k, v) in entries.iter() {
                 let key_str = match k {
                     ValueKey::String(s) => s.clone(),
                     other => other.to_string(),
@@ -1068,7 +1068,7 @@ pub fn wire_json_to_value(
             for item in items {
                 out.push(wire_json_to_value(item, elem_ty, mod_idx, program)?);
             }
-            Ok(Value::List(out))
+            Ok(Value::list(out))
         }
         "Map" => {
             let key_ty = args
@@ -1091,7 +1091,7 @@ pub fn wire_json_to_value(
                 };
                 out.insert(kv, wire_json_to_value(v, val_ty, mod_idx, program)?);
             }
-            Ok(Value::Map(out))
+            Ok(Value::map(out))
         }
         _ => {
             let path: Vec<String> = name.split("::").map(ToString::to_string).collect();
@@ -1307,8 +1307,8 @@ mod tests {
             Value::Bool(true),
             Value::String("hello\t\"world\"".into()),
             Value::Unit,
-            Value::List(vec![Value::Int(1), Value::Int(2)]),
-            Value::Map(map),
+            Value::list(vec![Value::Int(1), Value::Int(2)]),
+            Value::map(map),
             Value::Struct {
                 name: "S".into(),
                 fields,

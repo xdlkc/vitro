@@ -161,6 +161,31 @@ pub struct Program {
     pub entry_module_idx: usize,
     pub deps: Vec<Vec<usize>>,
     pub resolved_mocks: HashMap<MockKey, MockEntry>,
+    pub compiled_fns: HashMap<(usize, String), crate::bytecode::CompiledFn>,
+    pub compiled_impls: HashMap<(usize, String, String), crate::bytecode::CompiledFn>,
+}
+
+pub type CompiledFnMap = HashMap<(usize, String), crate::bytecode::CompiledFn>;
+pub type CompiledImplMap = HashMap<(usize, String, String), crate::bytecode::CompiledFn>;
+
+fn compile_program_bytecode(modules: &[ModuleEnv]) -> (CompiledFnMap, CompiledImplMap) {
+    let mut compiled_fns = HashMap::new();
+    let mut compiled_impls = HashMap::new();
+    for (mod_idx, m_env) in modules.iter().enumerate() {
+        for (name, fn_decl) in &m_env.functions {
+            compiled_fns.insert(
+                (mod_idx, name.clone()),
+                crate::bytecode::compile_fn_decl(fn_decl, false),
+            );
+        }
+        for ((type_name, method_name), fn_decl) in &m_env.impl_methods {
+            compiled_impls.insert(
+                (mod_idx, type_name.clone(), method_name.clone()),
+                crate::bytecode::compile_fn_decl(fn_decl, true),
+            );
+        }
+    }
+    (compiled_fns, compiled_impls)
 }
 
 impl Program {
@@ -193,6 +218,8 @@ impl Program {
             .iter()
             .map(|(k, v)| (k.clone(), (0, v.clone())))
             .collect();
+        let modules = vec![env.clone()];
+        let (compiled_fns, compiled_impls) = compile_program_bytecode(&modules);
 
         Self {
             file: file_str,
@@ -205,10 +232,12 @@ impl Program {
             impl_methods,
             tests: env.tests.clone(),
             module_mocks: env.module_mocks.clone(),
-            modules: vec![env],
+            modules,
             entry_module_idx: 0,
             deps: vec![Vec::new()],
             resolved_mocks,
+            compiled_fns,
+            compiled_impls,
         }
     }
 
@@ -229,6 +258,8 @@ impl Program {
                 entry_module_idx: 0,
                 deps: Vec::new(),
                 resolved_mocks: HashMap::new(),
+                compiled_fns: HashMap::new(),
+                compiled_impls: HashMap::new(),
             };
         }
 
@@ -311,6 +342,7 @@ impl Program {
             }
         }
 
+        let (compiled_fns, compiled_impls) = compile_program_bytecode(&modules);
         let entry = &modules[entry_idx];
         Self {
             file: entry.file.clone(),
@@ -327,6 +359,8 @@ impl Program {
             entry_module_idx: entry_idx,
             deps,
             resolved_mocks,
+            compiled_fns,
+            compiled_impls,
         }
     }
 
@@ -541,7 +575,7 @@ pub enum HostMode {
     },
 }
 
-enum Flow {
+pub(crate) enum Flow {
     None,
     Return(Box<Value>),
     Break,
@@ -823,22 +857,95 @@ impl Vm {
         args: Vec<Value>,
         call_span: Option<Span>,
     ) -> Result<Value, RuntimeError> {
+        let compiled = match &self_val {
+            Some(sv) => self
+                .program
+                .compiled_impls
+                .get(&(mod_idx, sv.type_name().to_string(), func.name.clone()))
+                .filter(|c| c.span == func.span)
+                .cloned(),
+            None => self
+                .program
+                .compiled_fns
+                .get(&(mod_idx, func.name.clone()))
+                .filter(|c| c.span == func.span)
+                .cloned(),
+        };
+
+        let empty_subst = HashMap::new();
+        if let Some(ref compiled) = compiled
+            && func.requires.is_empty()
+            && func.ensures.is_empty()
+        {
+            for (param, val) in func.params.iter().zip(args.iter()) {
+                if func.type_params.is_empty() {
+                    self.check_type_refinement_in_module(
+                        &param.ty,
+                        val,
+                        call_span.or(Some(param.span)),
+                        mod_idx,
+                        &empty_subst,
+                    )?;
+                }
+            }
+            if func.is_async {
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                let mut child = self.spawn_child();
+                child.current_module_idx = mod_idx;
+                let func_bg = func.clone();
+                let compiled_bg = compiled.clone();
+                std::thread::spawn(move || {
+                    let mut empty_scopes = Vec::new();
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        child.eval_async_fn_body_compiled(
+                            mod_idx,
+                            &func_bg,
+                            &compiled_bg,
+                            self_val,
+                            args,
+                            &mut empty_scopes,
+                        )
+                    }));
+                    let res = match outcome {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(RuntimeError::with_span(
+                            RuntimeErrorKind::ControlFlowError,
+                            format!("async function `{}` panicked", func_bg.name),
+                            func_bg.span,
+                        )),
+                    };
+                    fut_bg.resolve(res);
+                });
+                return Ok(Value::Future(fut));
+            }
+            let mut empty_scopes = Vec::new();
+            return self.eval_async_fn_body_compiled(
+                mod_idx,
+                func,
+                compiled,
+                self_val,
+                args,
+                &mut empty_scopes,
+            );
+        }
+
         let mut param_scope = BTreeMap::new();
-        if let Some(sv) = self_val {
+        if let Some(sv) = &self_val {
             param_scope.insert(
                 "self".to_string(),
                 Binding {
-                    value: sv,
+                    value: sv.clone(),
                     mutable: false,
                 },
             );
         }
-        let empty_subst = HashMap::new();
-        for (param, val) in func.params.iter().zip(args) {
+        for (param, val) in func.params.iter().zip(args.iter()) {
             if func.type_params.is_empty() {
                 self.check_type_refinement_in_module(
                     &param.ty,
-                    &val,
+                    val,
                     call_span.or(Some(param.span)),
                     mod_idx,
                     &empty_subst,
@@ -847,7 +954,7 @@ impl Vm {
             param_scope.insert(
                 param.name.clone(),
                 Binding {
-                    value: val,
+                    value: val.clone(),
                     mutable: false,
                 },
             );
@@ -880,6 +987,47 @@ impl Vm {
             }
         }
 
+        if let Some(compiled) = compiled {
+            if func.is_async {
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                let mut child = self.spawn_child();
+                child.current_module_idx = mod_idx;
+                let func_bg = func.clone();
+                std::thread::spawn(move || {
+                    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        child.eval_async_fn_body_compiled(
+                            mod_idx,
+                            &func_bg,
+                            &compiled,
+                            self_val,
+                            args,
+                            &mut scopes,
+                        )
+                    }));
+                    let res = match outcome {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(err)) => Err(err),
+                        Err(_) => Err(RuntimeError::with_span(
+                            RuntimeErrorKind::ControlFlowError,
+                            format!("async function `{}` panicked", func_bg.name),
+                            func_bg.span,
+                        )),
+                    };
+                    fut_bg.resolve(res);
+                });
+                return Ok(Value::Future(fut));
+            }
+            return self.eval_async_fn_body_compiled(
+                mod_idx,
+                func,
+                &compiled,
+                self_val,
+                args,
+                &mut scopes,
+            );
+        }
+
         if func.is_async {
             let fut = FutureHandle::new_pending();
             let fut_bg = fut.clone();
@@ -905,6 +1053,37 @@ impl Vm {
         }
 
         self.eval_async_fn_body(mod_idx, func, &mut scopes)
+    }
+
+    fn eval_async_fn_body_compiled(
+        &mut self,
+        mod_idx: usize,
+        func: &FnDecl,
+        compiled: &crate::bytecode::CompiledFn,
+        self_val: Option<Value>,
+        args: Vec<Value>,
+        scopes: &mut Vec<BTreeMap<String, Binding>>,
+    ) -> Result<Value, RuntimeError> {
+        let empty_subst = HashMap::new();
+        let ret_val = crate::bytecode::exec_compiled_fn(self, mod_idx, compiled, self_val, args)?;
+
+        if func.type_params.is_empty()
+            && let Some(ret_ty) = &func.return_type
+        {
+            self.check_type_refinement_in_module(
+                ret_ty,
+                &ret_val,
+                Some(func.span),
+                mod_idx,
+                &empty_subst,
+            )?;
+        }
+
+        if !func.ensures.is_empty() {
+            self.check_ensures(&func.name, &func.ensures, &ret_val, scopes)?;
+        }
+
+        Ok(ret_val)
     }
 
     fn eval_async_fn_body(
@@ -1151,7 +1330,7 @@ impl Vm {
             },
             "List" if args.len() == 1 => {
                 if let Value::List(items) = val {
-                    for item in items {
+                    for item in items.iter() {
                         self.check_type_refinement_in_module(
                             &args[0], item, span, mod_idx, subst,
                         )?;
@@ -1160,7 +1339,7 @@ impl Vm {
             }
             "Map" if args.len() == 2 => {
                 if let Value::Map(entries) = val {
-                    for (k, v) in entries {
+                    for (k, v) in entries.iter() {
                         self.check_type_refinement_in_module(
                             &args[0],
                             &k.to_value(),
@@ -1431,31 +1610,97 @@ impl Vm {
                     value,
                     span,
                 } => {
-                    let (val, flow) = self.eval_expr(value, scopes)?;
-                    if !matches!(flow, Flow::None) {
-                        return Ok((Value::Unit, flow));
-                    }
-                    let mut assigned = false;
-                    for scope in scopes.iter_mut().rev() {
-                        if let Some(binding) = scope.get_mut(target) {
-                            if !binding.mutable {
-                                return Err(RuntimeError::with_span(
-                                    RuntimeErrorKind::TypeError,
-                                    format!("cannot assign to immutable variable `{target}`"),
-                                    *span,
-                                ));
+                    if let ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        type_args,
+                        args,
+                    } = &value.kind
+                        && type_args.is_empty()
+                        && matches!(method.as_str(), "push" | "set" | "remove")
+                        && matches!(&receiver.kind, ExprKind::Ident(r) if r == target)
+                    {
+                        let mut eval_args = Vec::with_capacity(args.len());
+                        for a in args {
+                            let (av, flow) = self.eval_expr(a, scopes)?;
+                            if !matches!(flow, Flow::None) {
+                                return Ok((Value::Unit, flow));
                             }
-                            binding.value = val;
-                            assigned = true;
-                            break;
+                            eval_args.push(av);
                         }
-                    }
-                    if !assigned {
-                        return Err(RuntimeError::with_span(
-                            RuntimeErrorKind::UndefinedSymbol,
-                            format!("undefined variable `{target}`"),
-                            *span,
-                        ));
+                        let mut prev_opt = None;
+                        for scope in scopes.iter_mut().rev() {
+                            if let Some(binding) = scope.get_mut(target) {
+                                if !binding.mutable {
+                                    return Err(RuntimeError::with_span(
+                                        RuntimeErrorKind::TypeError,
+                                        format!("cannot assign to immutable variable `{target}`"),
+                                        *span,
+                                    ));
+                                }
+                                prev_opt = Some(std::mem::replace(&mut binding.value, Value::Unit));
+                                break;
+                            }
+                        }
+                        let Some(prev) = prev_opt else {
+                            return Err(RuntimeError::with_span(
+                                RuntimeErrorKind::UndefinedSymbol,
+                                format!("undefined variable `{target}`"),
+                                *span,
+                            ));
+                        };
+                        let res = self.eval_method_or_builtin(
+                            prev.clone(),
+                            method,
+                            eval_args,
+                            value.span,
+                        );
+                        match res {
+                            Ok(new_val) => {
+                                for scope in scopes.iter_mut().rev() {
+                                    if let Some(binding) = scope.get_mut(target) {
+                                        binding.value = new_val;
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                for scope in scopes.iter_mut().rev() {
+                                    if let Some(binding) = scope.get_mut(target) {
+                                        binding.value = prev;
+                                        break;
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        }
+                    } else {
+                        let (val, flow) = self.eval_expr(value, scopes)?;
+                        if !matches!(flow, Flow::None) {
+                            return Ok((Value::Unit, flow));
+                        }
+                        let mut assigned = false;
+                        for scope in scopes.iter_mut().rev() {
+                            if let Some(binding) = scope.get_mut(target) {
+                                if !binding.mutable {
+                                    return Err(RuntimeError::with_span(
+                                        RuntimeErrorKind::TypeError,
+                                        format!("cannot assign to immutable variable `{target}`"),
+                                        *span,
+                                    ));
+                                }
+                                binding.value = val;
+                                assigned = true;
+                                break;
+                            }
+                        }
+                        if !assigned {
+                            return Err(RuntimeError::with_span(
+                                RuntimeErrorKind::UndefinedSymbol,
+                                format!("undefined variable `{target}`"),
+                                *span,
+                            ));
+                        }
                     }
                 }
                 Stmt::Return { value, .. } => {
@@ -1880,7 +2125,7 @@ impl Vm {
                     }
                     out.push(v);
                 }
-                Ok((Value::List(out), Flow::None))
+                Ok((Value::list(out), Flow::None))
             }
             ExprKind::Try(inner) => {
                 let (val, flow) = self.eval_expr(inner, scopes)?;
@@ -2018,7 +2263,7 @@ impl Vm {
                 }
                 match iter_val {
                     Value::List(items) => {
-                        for item in items {
+                        for item in items.iter().cloned() {
                             self.tick(expr.span)?;
                             let mut loop_scope = BTreeMap::new();
                             loop_scope.insert(
@@ -2258,7 +2503,7 @@ impl Vm {
                     match (segments[0].as_str(), segments[1].as_str()) {
                         ("Map", "new") => {
                             expect_arity("Map::new", 0, args.len(), call_span)?;
-                            return Ok((Value::Map(BTreeMap::new()), Flow::None));
+                            return Ok((Value::map(BTreeMap::new()), Flow::None));
                         }
                         ("Channel", "new") => {
                             expect_arity("Channel::new", 0, args.len(), call_span)?;
@@ -2446,7 +2691,7 @@ impl Vm {
                     expect_arity("String.split", 1, args.len(), span)?;
                     let sep = expect_str(&args[0], "String.split", span)?;
                     let parts = s.split(sep).map(|p| Value::String(p.to_string())).collect();
-                    Ok(Value::List(parts))
+                    Ok(Value::list(parts))
                 }
                 "replace" => {
                     expect_arity("String.replace", 2, args.len(), span)?;
@@ -2486,24 +2731,24 @@ impl Vm {
                 }
                 "push" => {
                     expect_arity("List.push", 1, args.len(), span)?;
-                    items.push(args.into_iter().next().unwrap());
+                    Arc::make_mut(&mut items).push(args.into_iter().next().unwrap());
                     Ok(Value::List(items))
                 }
                 "map" => {
                     expect_arity("List.map", 1, args.len(), span)?;
                     let f = args.into_iter().next().unwrap();
                     let mut out = Vec::with_capacity(items.len());
-                    for item in items {
+                    for item in items.iter().cloned() {
                         self.tick(span)?;
                         out.push(self.invoke_callable(f.clone(), vec![item], span)?);
                     }
-                    Ok(Value::List(out))
+                    Ok(Value::list(out))
                 }
                 "filter" => {
                     expect_arity("List.filter", 1, args.len(), span)?;
                     let f = args.into_iter().next().unwrap();
                     let mut out = Vec::new();
-                    for item in items {
+                    for item in items.iter().cloned() {
                         self.tick(span)?;
                         let keep = self.invoke_callable(f.clone(), vec![item.clone()], span)?;
                         match keep {
@@ -2521,14 +2766,14 @@ impl Vm {
                             }
                         }
                     }
-                    Ok(Value::List(out))
+                    Ok(Value::list(out))
                 }
                 "fold" => {
                     expect_arity("List.fold", 2, args.len(), span)?;
                     let mut it = args.into_iter();
                     let mut acc = it.next().unwrap();
                     let f = it.next().unwrap();
-                    for item in items {
+                    for item in items.iter().cloned() {
                         self.tick(span)?;
                         acc = self.invoke_callable(f.clone(), vec![acc, item], span)?;
                     }
@@ -2538,9 +2783,9 @@ impl Vm {
                     expect_arity("List.join", 1, args.len(), span)?;
                     let sep = expect_str(&args[0], "List.join", span)?;
                     let mut strs = Vec::with_capacity(items.len());
-                    for item in items {
+                    for item in items.iter() {
                         match item {
-                            Value::String(s) => strs.push(s),
+                            Value::String(s) => strs.push(s.as_str()),
                             other => {
                                 return Err(RuntimeError::with_span(
                                     RuntimeErrorKind::TypeError,
@@ -2585,7 +2830,7 @@ impl Vm {
                             span,
                         )
                     })?;
-                    map.insert(key, v_val);
+                    Arc::make_mut(&mut map).insert(key, v_val);
                     Ok(Value::Map(map))
                 }
                 "remove" => {
@@ -2597,7 +2842,7 @@ impl Vm {
                             span,
                         )
                     })?;
-                    map.remove(&key);
+                    Arc::make_mut(&mut map).remove(&key);
                     Ok(Value::Map(map))
                 }
                 "contains_key" => {
@@ -2909,7 +3154,7 @@ impl Vm {
                     ));
                 };
                 let mut parts = Vec::with_capacity(pairs.len());
-                for p in pairs {
+                for p in pairs.iter() {
                     parts.push(expect_str(p, "json.object", span)?.to_string());
                 }
                 Ok(Value::String(format!("{{{}}}", parts.join(","))))
@@ -2923,7 +3168,7 @@ impl Vm {
                             .into_iter()
                             .map(|(k, v)| (ValueKey::String(k), Value::String(v)))
                             .collect();
-                        Ok(Box::new(Value::Map(map)))
+                        Ok(Box::new(Value::map(map)))
                     }
                     Err(err) => Err(Box::new(Value::String(err))),
                 };
@@ -2973,7 +3218,7 @@ impl Vm {
                 expect_arity("json.parse_list", 1, args.len(), span)?;
                 let raw = expect_str(&args[0], "json.parse_list", span)?;
                 let res = match json_parse_list(raw) {
-                    Ok(items) => Ok(Box::new(Value::List(
+                    Ok(items) => Ok(Box::new(Value::list(
                         items.into_iter().map(Value::String).collect(),
                     ))),
                     Err(e) => Err(Box::new(Value::String(e))),
@@ -3023,7 +3268,7 @@ impl Vm {
                     Some(injected) => injected.iter().cloned().map(Value::String).collect(),
                     None => std::env::args().map(Value::String).collect(),
                 };
-                Ok(Value::List(items))
+                Ok(Value::list(items))
             }
             ("env", "get") => {
                 expect_arity("env.get", 1, args.len(), span)?;
@@ -3396,7 +3641,7 @@ impl Vm {
                     ));
                 };
                 let mut futs = Vec::with_capacity(items.len());
-                for item in items {
+                for item in items.iter() {
                     let Value::Future(f) = item else {
                         return Err(RuntimeError::with_span(
                             RuntimeErrorKind::TypeError,
@@ -3410,7 +3655,7 @@ impl Vm {
                     futs.push(f.clone());
                 }
                 if futs.is_empty() {
-                    return Ok(Value::Future(FutureHandle::ready(Value::List(Vec::new()))));
+                    return Ok(Value::Future(FutureHandle::ready(Value::list(Vec::new()))));
                 }
                 let out_fut = FutureHandle::new_pending();
                 let count = futs.len();
@@ -3440,7 +3685,7 @@ impl Vm {
                                     }
                                 }
                             }
-                            out_c.resolve(Ok(Value::List(vals)));
+                            out_c.resolve(Ok(Value::list(vals)));
                         }
                     });
                 }
@@ -3459,7 +3704,7 @@ impl Vm {
                     ));
                 };
                 let mut futs = Vec::with_capacity(items.len());
-                for item in items {
+                for item in items.iter() {
                     let Value::Future(f) = item else {
                         return Err(RuntimeError::with_span(
                             RuntimeErrorKind::TypeError,
@@ -3612,7 +3857,7 @@ impl Vm {
         span: Span,
     ) -> Result<Value, RuntimeError> {
         if items.is_empty() {
-            return Ok(Value::List(Vec::new()));
+            return Ok(Value::list(Vec::new()));
         }
 
         let max_workers = std::thread::available_parallelism()
@@ -3672,7 +3917,7 @@ impl Vm {
         if let Some(err) = first_err {
             return Err(err);
         }
-        Ok(Value::List(results))
+        Ok(Value::list(results))
     }
 
     fn exec_http_serve(
@@ -3786,7 +4031,12 @@ fn expect_str<'a>(val: &'a Value, ctx: &str, span: Span) -> Result<&'a str, Runt
     }
 }
 
-fn eval_binary_op(op: BinOp, lhs: Value, rhs: Value, span: Span) -> Result<Value, RuntimeError> {
+pub(crate) fn eval_binary_op(
+    op: BinOp,
+    lhs: Value,
+    rhs: Value,
+    span: Span,
+) -> Result<Value, RuntimeError> {
     match op {
         BinOp::Add => match (lhs, rhs) {
             (Value::Int(a), Value::Int(b)) => a.checked_add(b).map(Value::Int).ok_or_else(|| {
@@ -4027,6 +4277,339 @@ fn match_pattern(
     }
 }
 
+impl Vm {
+    pub(crate) fn eval_expr_raw(
+        &mut self,
+        expr: &Expr,
+        scopes: &mut Vec<BTreeMap<String, Binding>>,
+    ) -> Result<(Value, Flow), RuntimeError> {
+        self.eval_expr(expr, scopes)
+    }
+
+    pub(crate) fn invoke_callable_pub(
+        &mut self,
+        callable: Value,
+        args: Vec<Value>,
+        call_span: Span,
+    ) -> Result<Value, RuntimeError> {
+        self.invoke_callable(callable, args, call_span)
+    }
+
+    pub(crate) fn eval_method_or_builtin_pub(
+        &mut self,
+        recv: Value,
+        method: &str,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        self.eval_method_or_builtin(recv, method, args, span)
+    }
+
+    pub(crate) fn install_mock_decl(&mut self, mock: &MockDecl) {
+        let mod_idx = self.current_module_idx;
+        for method in &mock.methods {
+            let key = self
+                .program
+                .resolve_capability_key(mod_idx, &mock.capability, &method.name);
+            self.mocks.insert(
+                key,
+                MockEntry {
+                    func: method.clone(),
+                    module_idx: mod_idx,
+                },
+            );
+        }
+    }
+
+    pub(crate) fn eval_global_ident(&self, name: &str, span: Span) -> Result<Value, RuntimeError> {
+        if let Some((mod_idx, fn_decl)) = self.program.resolve_function(self.current_module_idx, name)
+        {
+            return Ok(Value::Function {
+                module_idx: mod_idx,
+                name: fn_decl.name.clone(),
+            });
+        }
+        Err(RuntimeError::with_span(
+            RuntimeErrorKind::UndefinedSymbol,
+            format!("undefined identifier `{name}`"),
+            span,
+        ))
+    }
+
+    pub(crate) fn eval_field_access(
+        &self,
+        obj: Value,
+        field: &str,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match obj {
+            Value::Struct { name, fields } => fields.get(field).cloned().ok_or_else(|| {
+                RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("struct `{name}` has no field `{field}`"),
+                    span,
+                )
+            }),
+            other => Err(RuntimeError::with_span(
+                RuntimeErrorKind::TypeError,
+                format!(
+                    "cannot access field `{field}` on value of type {}",
+                    other.type_name()
+                ),
+                span,
+            )),
+        }
+    }
+
+    pub(crate) fn eval_index_access(
+        &self,
+        target: Value,
+        index: Value,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match (target, index) {
+            (Value::List(items), Value::Int(idx)) => {
+                if idx < 0 || (idx as usize) >= items.len() {
+                    Err(RuntimeError::with_span(
+                        RuntimeErrorKind::IndexOutOfBounds,
+                        format!("list index {idx} out of bounds (len {})", items.len()),
+                        span,
+                    ))
+                } else {
+                    Ok(items[idx as usize].clone())
+                }
+            }
+            (Value::Map(map), idx_val) => {
+                let key = ValueKey::from_value(&idx_val).ok_or_else(|| {
+                    RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!("invalid Map key type {}", idx_val.type_name()),
+                        span,
+                    )
+                })?;
+                Ok(Value::Option(map.get(&key).cloned().map(Box::new)))
+            }
+            (t, i) => Err(RuntimeError::with_span(
+                RuntimeErrorKind::TypeError,
+                format!("cannot index {} with {}", t.type_name(), i.type_name()),
+                span,
+            )),
+        }
+    }
+
+    pub(crate) fn eval_call_named_or_builtin(
+        &mut self,
+        name: &str,
+        args: Vec<Value>,
+        call_span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match name {
+            "Ok" => {
+                expect_arity("Ok", 1, args.len(), call_span)?;
+                return Ok(Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))));
+            }
+            "Err" => {
+                expect_arity("Err", 1, args.len(), call_span)?;
+                return Ok(Value::Result(Err(Box::new(args.into_iter().next().unwrap()))));
+            }
+            "Some" => {
+                expect_arity("Some", 1, args.len(), call_span)?;
+                return Ok(Value::Option(Some(Box::new(args.into_iter().next().unwrap()))));
+            }
+            "assert" => {
+                expect_arity("assert", 2, args.len(), call_span)?;
+                let Value::Bool(ok) = args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "assert expects Bool as first argument, found {}",
+                            args[0].type_name()
+                        ),
+                        call_span,
+                    ));
+                };
+                let msg = expect_str(&args[1], "assert", call_span)?;
+                if !ok {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::AssertionFailed,
+                        msg.to_string(),
+                        call_span,
+                    ));
+                }
+                return Ok(Value::Unit);
+            }
+            "to_string" => {
+                expect_arity("to_string", 1, args.len(), call_span)?;
+                let val = args.into_iter().next().unwrap();
+                return Ok(Value::String(val.to_vitro_string()));
+            }
+            "min" => {
+                expect_arity("min", 2, args.len(), call_span)?;
+                let (a, b) = expect_two_ints("min", &args, call_span)?;
+                return Ok(Value::Int(a.min(b)));
+            }
+            "max" => {
+                expect_arity("max", 2, args.len(), call_span)?;
+                let (a, b) = expect_two_ints("max", &args, call_span)?;
+                return Ok(Value::Int(a.max(b)));
+            }
+            "parse_int" => {
+                expect_arity("parse_int", 1, args.len(), call_span)?;
+                let s = expect_str(&args[0], "parse_int", call_span)?;
+                let res = match s.parse::<i64>() {
+                    Ok(n) => Ok(Box::new(Value::Int(n))),
+                    Err(e) => Err(Box::new(Value::String(e.to_string()))),
+                };
+                return Ok(Value::Result(res));
+            }
+            _ => {}
+        }
+
+        if let Some((fn_mod_idx, func)) = self
+            .program
+            .resolve_function(self.current_module_idx, name)
+            .map(|(i, f)| (i, f.clone()))
+        {
+            return self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span));
+        }
+
+        Err(RuntimeError::with_span(
+            RuntimeErrorKind::UndefinedSymbol,
+            format!("undefined function `{name}`"),
+            call_span,
+        ))
+    }
+
+    pub(crate) fn eval_call_path(
+        &mut self,
+        segments: &[String],
+        args: Vec<Value>,
+        call_span: Span,
+    ) -> Result<Value, RuntimeError> {
+        if segments.len() == 2 {
+            match (segments[0].as_str(), segments[1].as_str()) {
+                ("Map", "new") => {
+                    expect_arity("Map::new", 0, args.len(), call_span)?;
+                    return Ok(Value::map(BTreeMap::new()));
+                }
+                ("Channel", "new") => {
+                    expect_arity("Channel::new", 0, args.len(), call_span)?;
+                    return Ok(Value::Channel(ChannelHandle::new()));
+                }
+                ("Option", "Some") => {
+                    expect_arity("Option::Some", 1, args.len(), call_span)?;
+                    return Ok(Value::Option(Some(Box::new(
+                        args.into_iter().next().unwrap(),
+                    ))));
+                }
+                ("Result", "Ok") => {
+                    expect_arity("Result::Ok", 1, args.len(), call_span)?;
+                    return Ok(Value::Result(Ok(Box::new(
+                        args.into_iter().next().unwrap(),
+                    ))));
+                }
+                ("Result", "Err") => {
+                    expect_arity("Result::Err", 1, args.len(), call_span)?;
+                    return Ok(Value::Result(Err(Box::new(
+                        args.into_iter().next().unwrap(),
+                    ))));
+                }
+                _ => {}
+            }
+        }
+
+        if let Some((fn_mod_idx, func)) = self
+            .program
+            .resolve_qualified_function(self.current_module_idx, segments)
+            .map(|(i, f)| (i, f.clone()))
+        {
+            return self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span));
+        }
+
+        if segments.len() >= 2 {
+            let enum_path = &segments[..segments.len() - 1];
+            let variant_name = &segments[segments.len() - 1];
+            if let Some((_, en)) = self.program.resolve_enum(self.current_module_idx, enum_path)
+                && let Some(v) = en.variants.iter().find(|v| &v.name == variant_name)
+            {
+                match &v.kind {
+                    VariantKind::Tuple(tys) => {
+                        expect_arity(
+                            &format!("{}::{variant_name}", en.name),
+                            tys.len(),
+                            args.len(),
+                            call_span,
+                        )?;
+                        return Ok(Value::EnumVariant {
+                            enum_name: en.name.clone(),
+                            variant: variant_name.clone(),
+                            kind: EnumVariantKind::Tuple(args),
+                        });
+                    }
+                    VariantKind::Unit | VariantKind::Struct(_) => {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("`{}::{variant_name}` is not a tuple variant", en.name),
+                            call_span,
+                        ));
+                    }
+                }
+            }
+        }
+
+        Err(RuntimeError::with_span(
+            RuntimeErrorKind::UndefinedSymbol,
+            format!("undefined constructor `{}`", segments.join("::")),
+            call_span,
+        ))
+    }
+
+    pub(crate) fn try_eval_cap_ident_call(
+        &mut self,
+        cap_name: &str,
+        method: &str,
+        type_args: &[TypeExpr],
+        args: &[Value],
+        call_span: Span,
+    ) -> Result<Option<Value>, RuntimeError> {
+        let cur = self.current_module_idx;
+        let is_cap = is_builtin_cap_method(cap_name, method)
+            || self.program.modules.get(cur).is_some_and(|m| {
+                m.capabilities.contains_key(cap_name)
+                    || m.imported_items.get(cap_name).is_some_and(|(ti, orig)| {
+                        self.program
+                            .modules
+                            .get(*ti)
+                            .is_some_and(|tm| tm.capabilities.contains_key(orig))
+                    })
+            });
+        if is_cap {
+            let key = self.program.resolve_capability_key(cur, cap_name, method);
+            let val = self.call_capability_with_types(key, type_args, args.to_vec(), call_span)?;
+            return Ok(Some(val));
+        }
+
+        if let Some(target_idx) = self
+            .program
+            .modules
+            .get(cur)
+            .and_then(|m| m.imported_modules.get(cap_name))
+            .copied()
+            && let Some(func) = self
+                .program
+                .modules
+                .get(target_idx)
+                .and_then(|m| m.functions.get(method))
+                .cloned()
+        {
+            let val =
+                self.invoke_fn_decl_in_module(target_idx, &func, args.to_vec(), Some(call_span))?;
+            return Ok(Some(val));
+        }
+        Ok(None)
+    }
+}
+
 fn extract_string_map(
     val: &Value,
     ctx: &str,
@@ -4040,7 +4623,7 @@ fn extract_string_map(
         ));
     };
     let mut out = BTreeMap::new();
-    for (k, v) in entries {
+    for (k, v) in entries.iter() {
         let key_str = match k {
             ValueKey::String(s) => s.clone(),
             other => other.to_string(),
@@ -4060,7 +4643,7 @@ fn extract_string_list(val: &Value, ctx: &str, span: Span) -> Result<Vec<String>
         ));
     };
     let mut out = Vec::with_capacity(items.len());
-    for item in items {
+    for item in items.iter() {
         out.push(expect_str(item, ctx, span)?.to_string());
     }
     Ok(out)
@@ -4074,10 +4657,10 @@ fn rows_to_vitro_value(rows: Vec<BTreeMap<String, String>>) -> Value {
                 .into_iter()
                 .map(|(k, v)| (ValueKey::String(k), Value::String(v)))
                 .collect();
-            Value::Map(map)
+            Value::map(map)
         })
         .collect();
-    Value::List(list_items)
+    Value::list(list_items)
 }
 
 fn http_response_map_val(status: u16, body: String) -> Value {
@@ -4087,7 +4670,7 @@ fn http_response_map_val(status: u16, body: String) -> Value {
         Value::String(status.to_string()),
     );
     map.insert(ValueKey::String("body".to_string()), Value::String(body));
-    Value::Map(map)
+    Value::map(map)
 }
 
 fn http_respond_once_sync(port: i64, status: i64, body: &str) -> Result<String, String> {

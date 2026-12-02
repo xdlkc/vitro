@@ -1,4 +1,5 @@
 pub mod bundle;
+pub mod bytecode;
 pub mod error;
 pub mod fuzz;
 pub mod json;

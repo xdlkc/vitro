@@ -1490,8 +1490,45 @@ impl Emitter {
                     }
                 }
                 Stmt::Assign { target, value, .. } => {
-                    let val_str = self.emit_expr_with_indent(value, indent)?;
-                    let _ = writeln!(self.out, "{pad}{} = {val_str};", safe_ident(target));
+                    let t_ident = safe_ident(target);
+                    if let ExprKind::MethodCall {
+                        receiver,
+                        method,
+                        type_args,
+                        args,
+                    } = &value.kind
+                        && type_args.is_empty()
+                        && matches!(&receiver.kind, ExprKind::Ident(r) if r == target)
+                        && ((method == "push" && args.len() == 1)
+                            || (method == "set" && args.len() == 2)
+                            || (method == "remove" && args.len() == 1))
+                    {
+                        let mut arg_bindings = Vec::with_capacity(args.len());
+                        for (idx, a) in args.iter().enumerate() {
+                            let s = self.emit_expr_with_indent(a, indent)?;
+                            let _ = writeln!(self.out, "{pad}let __vt_cow_arg_{idx} = {s};");
+                            arg_bindings.push(format!("__vt_cow_arg_{idx}"));
+                        }
+                        let _ = writeln!(
+                            self.out,
+                            "{pad}let __vt_cow_prev = std::mem::take(&mut {t_ident});"
+                        );
+                        let call = match method.as_str() {
+                            "push" => format!("__vt_cow_prev.__vt_push_owned({})", arg_bindings[0]),
+                            "set" => format!(
+                                "__vt_cow_prev.__vt_set_owned({}, {})",
+                                arg_bindings[0], arg_bindings[1]
+                            ),
+                            "remove" => {
+                                format!("__vt_cow_prev.__vt_remove_owned({})", arg_bindings[0])
+                            }
+                            _ => unreachable!(),
+                        };
+                        let _ = writeln!(self.out, "{pad}{t_ident} = {call};");
+                    } else {
+                        let val_str = self.emit_expr_with_indent(value, indent)?;
+                        let _ = writeln!(self.out, "{pad}{t_ident} = {val_str};");
+                    }
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(expr) = value {
@@ -1616,7 +1653,7 @@ impl Emitter {
                     }
                     ExprKind::Path(segments) => {
                         if segments.len() == 2 && segments[0] == "Map" && segments[1] == "new" {
-                            Ok("BTreeMap::new()".to_string())
+                            Ok("VitroMap::new()".to_string())
                         } else if segments.len() == 2
                             && segments[0] == "Channel"
                             && segments[1] == "new"
@@ -1722,7 +1759,7 @@ impl Emitter {
                 for item in items {
                     parts.push(self.emit_expr_with_indent(item, indent)?);
                 }
-                Ok(format!("vec![{}]", parts.join(", ")))
+                Ok(format!("VitroList::from_vec(vec![{}])", parts.join(", ")))
             }
             ExprKind::Try(inner) => {
                 let s = self.emit_expr_with_indent(inner, indent)?;
@@ -2250,7 +2287,7 @@ impl Emitter {
                         .first()
                         .map(|t| self.emit_type_expr(t))
                         .unwrap_or_else(|| "()".to_string());
-                    format!("Vec<{item}>")
+                    format!("VitroList<{item}>")
                 }
                 "Map" => {
                     let k = args
@@ -2261,7 +2298,7 @@ impl Emitter {
                         .get(1)
                         .map(|t| self.emit_type_expr(t))
                         .unwrap_or_else(|| "()".to_string());
-                    format!("BTreeMap<{k}, {v}>")
+                    format!("VitroMap<{k}, {v}>")
                 }
                 "Task" if !self.is_user_defined_type("Task") => {
                     let inner = args
@@ -3245,7 +3282,7 @@ fn emit_value_method_call(recv: &str, method: &str, args: &[String]) -> String {
         "to_upper" if args.is_empty() => format!("({recv}).to_uppercase()"),
         "to_lower" if args.is_empty() => format!("({recv}).to_lowercase()"),
         "split" if args.len() == 1 => format!(
-            "({recv}).split(({}).as_str()).map(|__s| __s.to_string()).collect::<Vec<String>>()",
+            "VitroList::from_vec(({recv}).split(({}).as_str()).map(|__s| __s.to_string()).collect::<Vec<String>>())",
             args[0]
         ),
         "replace" if args.len() == 2 => format!(

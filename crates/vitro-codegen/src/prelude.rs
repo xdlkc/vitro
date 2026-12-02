@@ -21,6 +21,94 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VitroList<T>(pub Arc<Vec<T>>);
+
+impl<T> Default for VitroList<T> {
+    fn default() -> Self {
+        Self(Arc::new(Vec::new()))
+    }
+}
+
+impl<T> std::ops::Deref for VitroList<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<T> VitroList<T> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn from_vec(v: Vec<T>) -> Self {
+        Self(Arc::new(v))
+    }
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+    pub fn as_slice(&self) -> &[T] {
+        self.0.as_slice()
+    }
+}
+
+impl<T: Clone> VitroList<T> {
+    pub fn __vt_push_owned(mut self, item: T) -> Self {
+        Arc::make_mut(&mut self.0).push(item);
+        self
+    }
+}
+
+impl<T: Clone> IntoIterator for VitroList<T> {
+    type Item = T;
+    type IntoIter = std::vec::IntoIter<T>;
+    fn into_iter(self) -> Self::IntoIter {
+        match Arc::try_unwrap(self.0) {
+            Ok(v) => v.into_iter(),
+            Err(arc) => arc.as_ref().clone().into_iter(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VitroMap<K, V>(pub Arc<BTreeMap<K, V>>);
+
+impl<K: Ord, V> Default for VitroMap<K, V> {
+    fn default() -> Self {
+        Self(Arc::new(BTreeMap::new()))
+    }
+}
+
+impl<K, V> std::ops::Deref for VitroMap<K, V> {
+    type Target = BTreeMap<K, V>;
+    fn deref(&self) -> &BTreeMap<K, V> {
+        &self.0
+    }
+}
+
+impl<K: Ord, V> VitroMap<K, V> {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn from_map(map: BTreeMap<K, V>) -> Self {
+        Self(Arc::new(map))
+    }
+}
+
+impl<K: Ord + Clone, V: Clone> VitroMap<K, V> {
+    pub fn __vt_set_owned(mut self, key: K, val: V) -> Self {
+        Arc::make_mut(&mut self.0).insert(key, val);
+        self
+    }
+    pub fn __vt_remove_owned(mut self, key: K) -> Self {
+        Arc::make_mut(&mut self.0).remove(&key);
+        self
+    }
+}
+
 pub trait VitroLen {
     fn __vt_len(&self) -> i64;
 }
@@ -37,9 +125,21 @@ impl<T> VitroLen for Vec<T> {
     }
 }
 
+impl<T> VitroLen for VitroList<T> {
+    fn __vt_len(&self) -> i64 {
+        self.0.len() as i64
+    }
+}
+
 impl<K, V> VitroLen for BTreeMap<K, V> {
     fn __vt_len(&self) -> i64 {
         self.len() as i64
+    }
+}
+
+impl<K, V> VitroLen for VitroMap<K, V> {
+    fn __vt_len(&self) -> i64 {
+        self.0.len() as i64
     }
 }
 
@@ -59,10 +159,28 @@ impl<T: Clone> VitroGet<i64> for Vec<T> {
     }
 }
 
+impl<T: Clone> VitroGet<i64> for VitroList<T> {
+    type Out = Option<T>;
+    fn __vt_get(&self, idx: i64) -> Option<T> {
+        if idx < 0 {
+            None
+        } else {
+            self.0.get(idx as usize).cloned()
+        }
+    }
+}
+
 impl<K: Ord, V: Clone> VitroGet<K> for BTreeMap<K, V> {
     type Out = Option<V>;
     fn __vt_get(&self, key: K) -> Option<V> {
         self.get(&key).cloned()
+    }
+}
+
+impl<K: Ord, V: Clone> VitroGet<K> for VitroMap<K, V> {
+    type Out = Option<V>;
+    fn __vt_get(&self, key: K) -> Option<V> {
+        self.0.get(&key).cloned()
     }
 }
 
@@ -81,10 +199,27 @@ impl<T: Clone> VitroIndex<i64> for Vec<T> {
     }
 }
 
+impl<T: Clone> VitroIndex<i64> for VitroList<T> {
+    type Out = T;
+    fn __vt_index(&self, idx: i64) -> T {
+        if idx < 0 {
+            panic!("list index out of bounds: {}", idx);
+        }
+        self.0[idx as usize].clone()
+    }
+}
+
 impl<K: Ord, V: Clone> VitroIndex<K> for BTreeMap<K, V> {
     type Out = Option<V>;
     fn __vt_index(&self, key: K) -> Option<V> {
         self.get(&key).cloned()
+    }
+}
+
+impl<K: Ord, V: Clone> VitroIndex<K> for VitroMap<K, V> {
+    type Out = Option<V>;
+    fn __vt_index(&self, key: K) -> Option<V> {
+        self.0.get(&key).cloned()
     }
 }
 
@@ -140,35 +275,38 @@ pub fn __vitro_parse_int(s: String) -> Result<i64, String> {
         .map_err(|e| format!("invalid integer `{}`: {}", s, e))
 }
 
-pub fn __vt_list_push<T: Clone>(list: &[T], item: T) -> Vec<T> {
-    let mut out = list.to_vec();
+pub fn __vt_list_push<T: Clone>(list: &VitroList<T>, item: T) -> VitroList<T> {
+    let mut out = list.0.as_ref().clone();
     out.push(item);
-    out
+    VitroList::from_vec(out)
 }
 
 pub fn __vt_list_map<T: Clone, U>(
-    list: &[T],
+    list: &VitroList<T>,
     f: std::sync::Arc<dyn Fn(T) -> U + Send + Sync>,
-) -> Vec<U> {
-    list.iter().cloned().map(|item| f(item)).collect()
+) -> VitroList<U> {
+    VitroList::from_vec(list.0.iter().cloned().map(|item| f(item)).collect())
 }
 
 pub fn __vt_list_filter<T: Clone>(
-    list: &[T],
+    list: &VitroList<T>,
     f: std::sync::Arc<dyn Fn(T) -> bool + Send + Sync>,
-) -> Vec<T> {
-    list.iter()
-        .filter(|item| f((*item).clone()))
-        .cloned()
-        .collect()
+) -> VitroList<T> {
+    VitroList::from_vec(
+        list.0
+            .iter()
+            .filter(|item| f((*item).clone()))
+            .cloned()
+            .collect(),
+    )
 }
 
 pub fn __vt_list_fold<T: Clone, U>(
-    list: &[T],
+    list: &VitroList<T>,
     init: U,
     f: std::sync::Arc<dyn Fn(U, T) -> U + Send + Sync>,
 ) -> U {
-    list.iter().cloned().fold(init, |acc, item| f(acc, item))
+    list.0.iter().cloned().fold(init, |acc, item| f(acc, item))
 }
 
 static __VITRO_NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
@@ -563,27 +701,27 @@ impl<T> VitroChannel<T> {
     }
 }
 
-pub fn __vt_list_join(list: &[String], sep: String) -> String {
-    list.join(&sep)
+pub fn __vt_list_join(list: &VitroList<String>, sep: String) -> String {
+    list.0.join(&sep)
 }
 
 pub fn __vt_map_set<K: Ord + Clone, V: Clone>(
-    map: &BTreeMap<K, V>,
+    map: &VitroMap<K, V>,
     key: K,
     val: V,
-) -> BTreeMap<K, V> {
-    let mut out = map.clone();
+) -> VitroMap<K, V> {
+    let mut out = map.0.as_ref().clone();
     out.insert(key, val);
-    out
+    VitroMap::from_map(out)
 }
 
 pub fn __vt_map_remove<K: Ord + Clone, V: Clone>(
-    map: &BTreeMap<K, V>,
+    map: &VitroMap<K, V>,
     key: K,
-) -> BTreeMap<K, V> {
-    let mut out = map.clone();
+) -> VitroMap<K, V> {
+    let mut out = map.0.as_ref().clone();
     out.remove(&key);
-    out
+    VitroMap::from_map(out)
 }
 
 pub fn __vt_json_escape(s: &str) -> String {
@@ -1034,6 +1172,20 @@ impl<T: VitroJsonDecode> VitroJsonDecode for Vec<T> {
         items.iter().map(T::__vt_from_json_val).collect()
     }
 }
+impl<T: VitroJsonEncode> VitroJsonEncode for VitroList<T> {
+    fn __vt_to_json_val(&self) -> __VtJsonVal {
+        __VtJsonVal::Array(self.0.iter().map(T::__vt_to_json_val).collect())
+    }
+}
+impl<T: VitroJsonDecode> VitroJsonDecode for VitroList<T> {
+    fn __vt_from_json_val(v: &__VtJsonVal) -> Result<Self, String> {
+        let __VtJsonVal::Array(items) = v else {
+            return Err(format!("expected JSON array, got {}", v.to_compact_string()));
+        };
+        let vec_items: Result<Vec<T>, String> = items.iter().map(T::__vt_from_json_val).collect();
+        Ok(VitroList::from_vec(vec_items?))
+    }
+}
 impl<V: VitroJsonEncode> VitroJsonEncode for BTreeMap<String, V> {
     fn __vt_to_json_val(&self) -> __VtJsonVal {
         let mut map = BTreeMap::new();
@@ -1053,6 +1205,27 @@ impl<V: VitroJsonDecode> VitroJsonDecode for BTreeMap<String, V> {
             map.insert(k.clone(), V::__vt_from_json_val(fv)?);
         }
         Ok(map)
+    }
+}
+impl<V: VitroJsonEncode> VitroJsonEncode for VitroMap<String, V> {
+    fn __vt_to_json_val(&self) -> __VtJsonVal {
+        let mut map = BTreeMap::new();
+        for (k, v) in self.0.iter() {
+            map.insert(k.clone(), v.__vt_to_json_val());
+        }
+        __VtJsonVal::Object(map)
+    }
+}
+impl<V: VitroJsonDecode> VitroJsonDecode for VitroMap<String, V> {
+    fn __vt_from_json_val(v: &__VtJsonVal) -> Result<Self, String> {
+        let __VtJsonVal::Object(obj) = v else {
+            return Err(format!("expected JSON object, got {}", v.to_compact_string()));
+        };
+        let mut map = BTreeMap::new();
+        for (k, fv) in obj {
+            map.insert(k.clone(), V::__vt_from_json_val(fv)?);
+        }
+        Ok(VitroMap::from_map(map))
     }
 }
 
@@ -1316,15 +1489,16 @@ pub const BUILTIN_CAP_JSON_BODY: &str = r#"    pub fn stringify_str(s: String) -
     pub fn pair(k: String, v: String) -> String {
         format!("{}:{}", super::__vt_json_quote(&k), v)
     }
-    pub fn object(pairs: Vec<String>) -> String {
-        format!("{{{}}}", pairs.join(","))
+    pub fn object(pairs: VitroList<String>) -> String {
+        format!("{{{}}}", pairs.0.join(","))
     }
-    pub fn parse_object(raw: String) -> Result<BTreeMap<String, String>, String> {
+    pub fn parse_object(raw: String) -> Result<VitroMap<String, String>, String> {
         match super::__VtJsonParser::parse_root(&raw)? {
-            super::__VtJsonVal::Object(map) => Ok(map
-                .into_iter()
-                .map(|(k, v)| (k, v.to_field_string()))
-                .collect()),
+            super::__VtJsonVal::Object(map) => Ok(VitroMap::from_map(
+                map.into_iter()
+                    .map(|(k, v)| (k, v.to_field_string()))
+                    .collect(),
+            )),
             _ => Err("expected JSON object".to_string()),
         }
     }
@@ -1383,11 +1557,11 @@ pub const BUILTIN_CAP_JSON_BODY: &str = r#"    pub fn stringify_str(s: String) -
         }
         Some(cur.to_field_string())
     }
-    pub fn parse_list(raw: String) -> Result<Vec<String>, String> {
+    pub fn parse_list(raw: String) -> Result<VitroList<String>, String> {
         match super::__VtJsonParser::parse_root(&raw)? {
-            super::__VtJsonVal::Array(arr) => {
-                Ok(arr.into_iter().map(|v| v.to_field_string()).collect())
-            }
+            super::__VtJsonVal::Array(arr) => Ok(VitroList::from_vec(
+                arr.into_iter().map(|v| v.to_field_string()).collect(),
+            )),
             _ => Err("expected JSON array".to_string()),
         }
     }
@@ -1415,15 +1589,15 @@ pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result
     pub fn request(
         method: String,
         url: String,
-        headers: BTreeMap<String, String>,
+        headers: VitroMap<String, String>,
         body: String,
-    ) -> Result<BTreeMap<String, String>, String> {
+    ) -> Result<VitroMap<String, String>, String> {
         let (status, resp_body) =
-            super::__vt_http_request_raw(&method, &url, &headers, &body, false)?;
+            super::__vt_http_request_raw(&method, &url, &headers.0, &body, false)?;
         let mut out = BTreeMap::new();
         out.insert("status".to_string(), status.to_string());
         out.insert("body".to_string(), resp_body);
-        Ok(out)
+        Ok(VitroMap::from_map(out))
     }
     pub fn respond_once(port: i64, status: i64, body: String) -> Result<String, String> {
         if !(1..=65535).contains(&port) {
@@ -1562,8 +1736,8 @@ pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result
         Ok(handled)
     }"#;
 
-pub const BUILTIN_CAP_ENV_BODY: &str = r#"    pub fn args() -> Vec<String> {
-        std::env::args().collect()
+pub const BUILTIN_CAP_ENV_BODY: &str = r#"    pub fn args() -> VitroList<String> {
+        VitroList::from_vec(std::env::args().collect())
     }
     pub fn get(key: String) -> Option<String> {
         std::env::var(&key).ok()
@@ -1662,15 +1836,15 @@ pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
         VitroTask::__from_handle(handle)
     }
     pub fn parallel_map<T: Clone + Send + Sync + 'static, R: Send + 'static>(
-        items: Vec<T>,
+        items: VitroList<T>,
         f: std::sync::Arc<dyn Fn(T) -> R + Send + Sync>,
-    ) -> Vec<R> {
+    ) -> VitroList<R> {
         let len = items.len();
         if len == 0 {
-            return Vec::new();
+            return VitroList::new();
         }
         if len == 1 {
-            return vec![f(items.into_iter().next().unwrap())];
+            return VitroList::from_vec(vec![f(items[0].clone())]);
         }
         let max_threads = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -1678,10 +1852,10 @@ pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
             .max(1);
         let worker_count = len.min(max_threads);
         if worker_count <= 1 {
-            return items.into_iter().map(|item| f(item)).collect();
+            return VitroList::from_vec(items.0.iter().cloned().map(|item| f(item)).collect());
         }
         let next_idx = AtomicUsize::new(0);
-        let items_ref = &items;
+        let items_ref = &items.0;
         let f_ref = &f;
         let worker_chunks: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(worker_count);
@@ -1714,10 +1888,12 @@ pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
                 slots[idx] = Some(val);
             }
         }
-        slots
-            .into_iter()
-            .map(|slot| slot.expect("parallel_map slot populated"))
-            .collect()
+        VitroList::from_vec(
+            slots
+                .into_iter()
+                .map(|slot| slot.expect("parallel_map slot populated"))
+                .collect(),
+        )
     }"#;
 
 pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> VitroFuture<()> {
@@ -1770,16 +1946,16 @@ pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> V
     pub fn http_request(
         method: String,
         url: String,
-        headers: BTreeMap<String, String>,
+        headers: VitroMap<String, String>,
         body: String,
-    ) -> VitroFuture<Result<BTreeMap<String, String>, String>> {
+    ) -> VitroFuture<Result<VitroMap<String, String>, String>> {
         VitroFuture::__spawn(move || {
             let (status, resp_body) =
-                super::__vt_http_request_raw(&method, &url, &headers, &body, true)?;
+                super::__vt_http_request_raw(&method, &url, &headers.0, &body, true)?;
             let mut out = BTreeMap::new();
             out.insert("status".to_string(), status.to_string());
             out.insert("body".to_string(), resp_body);
-            Ok(out)
+            Ok(VitroMap::from_map(out))
         })
     }
 
@@ -2001,11 +2177,11 @@ pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> V
         })
     }
 
-    pub fn join_all<T: Clone + Send + 'static>(
-        futures: Vec<VitroFuture<T>>,
-    ) -> VitroFuture<Vec<T>> {
+    pub fn join_all<T: Clone + Send + Sync + 'static>(
+        futures: VitroList<VitroFuture<T>>,
+    ) -> VitroFuture<VitroList<T>> {
         if futures.is_empty() {
-            return VitroFuture::__ready(Vec::new());
+            return VitroFuture::__ready(VitroList::new());
         }
         let out = VitroFuture::__pending();
         let count = futures.len();
@@ -2026,7 +2202,7 @@ pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> V
                 };
                 if let Some(slots) = done {
                     let vals: Vec<T> = slots.into_iter().map(|s| s.unwrap()).collect();
-                    out_c.__resolve(vals);
+                    out_c.__resolve(VitroList::from_vec(vals));
                 }
             });
         }
@@ -2034,7 +2210,7 @@ pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> V
     }
 
     pub fn race<T: Clone + Send + 'static>(
-        futures: Vec<VitroFuture<T>>,
+        futures: VitroList<VitroFuture<T>>,
     ) -> VitroFuture<Result<T, String>> {
         if futures.is_empty() {
             return VitroFuture::__ready(Err("async_io.race called with empty list".to_string()));
@@ -2124,16 +2300,16 @@ pub const BUILTIN_CAP_SQLITE_BODY: &str = r#"    fn __bind_params(sql: &str, par
         let last = stdout.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("0").trim();
         Ok(last.parse::<i64>().unwrap_or(0))
     }
-    pub fn exec_params(db_path: String, sql: String, params: Vec<String>) -> Result<i64, String> {
-        let bound = __bind_params(&sql, &params)?;
+    pub fn exec_params(db_path: String, sql: String, params: VitroList<String>) -> Result<i64, String> {
+        let bound = __bind_params(&sql, &params.0)?;
         exec(db_path, bound)
     }
-    pub fn query(db_path: String, sql: String) -> Result<Vec<BTreeMap<String, String>>, String> {
+    pub fn query(db_path: String, sql: String) -> Result<VitroList<VitroMap<String, String>>, String> {
         let trimmed = sql.trim_end().trim_end_matches(';');
         let stdout = __run_cli(&db_path, &format!("{trimmed};\n"), true)?;
         let t = stdout.trim();
         if t.is_empty() {
-            return Ok(Vec::new());
+            return Ok(VitroList::new());
         }
         let super::__VtJsonVal::Array(rows) = super::__VtJsonParser::parse_root(t)? else {
             return Err("expected JSON array from sqlite3 -json".to_string());
@@ -2147,12 +2323,12 @@ pub const BUILTIN_CAP_SQLITE_BODY: &str = r#"    fn __bind_params(sql: &str, par
             for (k, v) in obj {
                 m.insert(k, v.to_field_string());
             }
-            out.push(m);
+            out.push(VitroMap::from_map(m));
         }
-        Ok(out)
+        Ok(VitroList::from_vec(out))
     }
-    pub fn query_params(db_path: String, sql: String, params: Vec<String>) -> Result<Vec<BTreeMap<String, String>>, String> {
-        let bound = __bind_params(&sql, &params)?;
+    pub fn query_params(db_path: String, sql: String, params: VitroList<String>) -> Result<VitroList<VitroMap<String, String>>, String> {
+        let bound = __bind_params(&sql, &params.0)?;
         query(db_path, bound)
     }"#;
 
@@ -2435,12 +2611,22 @@ pub const BUILTIN_CAP_PG_BODY: &str = r#"    fn __md5_digest(input: &[u8]) -> [u
     pub fn exec(conn_url: String, sql: String) -> Result<i64, String> {
         Ok(__pg_run(&conn_url, &sql, None)?.1)
     }
-    pub fn exec_params(conn_url: String, sql: String, params: Vec<String>) -> Result<i64, String> {
-        Ok(__pg_run(&conn_url, &sql, Some(&params))?.1)
+    pub fn exec_params(conn_url: String, sql: String, params: VitroList<String>) -> Result<i64, String> {
+        Ok(__pg_run(&conn_url, &sql, Some(&params.0))?.1)
     }
-    pub fn query(conn_url: String, sql: String) -> Result<Vec<BTreeMap<String, String>>, String> {
-        Ok(__pg_run(&conn_url, &sql, None)?.0)
+    pub fn query(conn_url: String, sql: String) -> Result<VitroList<VitroMap<String, String>>, String> {
+        let rows = __pg_run(&conn_url, &sql, None)?
+            .0
+            .into_iter()
+            .map(VitroMap::from_map)
+            .collect();
+        Ok(VitroList::from_vec(rows))
     }
-    pub fn query_params(conn_url: String, sql: String, params: Vec<String>) -> Result<Vec<BTreeMap<String, String>>, String> {
-        Ok(__pg_run(&conn_url, &sql, Some(&params))?.0)
+    pub fn query_params(conn_url: String, sql: String, params: VitroList<String>) -> Result<VitroList<VitroMap<String, String>>, String> {
+        let rows = __pg_run(&conn_url, &sql, Some(&params.0))?
+            .0
+            .into_iter()
+            .map(VitroMap::from_map)
+            .collect();
+        Ok(VitroList::from_vec(rows))
     }"#;

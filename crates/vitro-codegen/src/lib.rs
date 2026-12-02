@@ -1718,4 +1718,54 @@ fn main() -> Result<Unit, String> effects [db.write, db.read, io.write] {{
         pg_srv.join().unwrap();
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn compiles_and_runs_cow_aliasing_and_linear_scale() {
+        let src = r#"
+module cow_native_test
+
+fn main() -> Int effects [io.write] {
+  let mut a = [1, 2, 3]
+  let b = a
+  a = a.push(99)
+  assert(a.len() == 4 && a[3] == 99, "list push mutated a")
+  assert(b.len() == 3 && b[2] == 3, "list alias b unchanged")
+
+  let mut m1: Map<String, Int> = Map::new().set("x", 1).set("y", 2)
+  let m2 = m1
+  m1 = m1.set("z", 3).remove("x")
+  assert(m1.len() == 2 && !m1.contains_key("x") && m1["z"] == Some(3), "map updated m1")
+  assert(m2.len() == 2 && m2["x"] == Some(1) && !m2.contains_key("z"), "map alias m2 unchanged")
+
+  let mut big_list: List<Int> = []
+  for i in 0..10000 {
+    big_list = big_list.push(i)
+  }
+  assert(big_list.len() == 10000 && big_list[9999] == 9999, "10k list pushes")
+
+  let mut big_map: Map<String, Int> = Map::new()
+  for k in 0..5000 {
+    big_map = big_map.set("k" + to_string(k), k)
+  }
+  assert(big_map.len() == 5000 && big_map["k4999"] == Some(4999), "5k map sets")
+
+  io.println(to_string(big_list.len()) + "|" + to_string(big_map.len()))
+  0
+}
+"#;
+        let diags = check_source("cow_native_test.vt", src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let out = compile_and_run(src, "cow_native_test");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "10000|5000");
+    }
 }

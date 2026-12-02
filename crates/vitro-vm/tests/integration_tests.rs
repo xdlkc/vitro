@@ -1256,7 +1256,7 @@ fn main() -> List<Int> effects [task.spawn, clock.sleep] {
     let module = parse_module(src).expect("should parse");
     let report = run_main("conc_par_map.vt", &module).expect("parallel_map runs");
     let expected: Vec<Value> = (1..=12).map(|x| Value::Int(x * 2 + 1)).collect();
-    assert_eq!(report.return_value, Value::List(expected));
+    assert_eq!(report.return_value, Value::list(expected));
 
     let err_src = r#"
 module app::conc_par_map_err
@@ -1755,4 +1755,48 @@ test "mocked https request works offline" {{
     pg_server.join().unwrap();
     http_server.join().unwrap();
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cow_aliasing_isolation_and_linear_scale_work_in_vm() {
+    let src = r#"
+module cow_vm_test
+
+fn main() -> Int {
+  // List aliasing isolation
+  let mut a = [1, 2, 3]
+  let b = a
+  a = a.push(99)
+  assert(a.len() == 4 && a[3] == 99, "list push mutated a")
+  assert(b.len() == 3 && b[2] == 3, "list alias b unchanged")
+
+  // Map aliasing isolation
+  let mut m1: Map<String, Int> = Map::new().set("x", 1).set("y", 2)
+  let m2 = m1
+  m1 = m1.set("z", 3).remove("x")
+  assert(m1.len() == 2 && !m1.contains_key("x") && m1["z"] == Some(3), "map updated m1")
+  assert(m2.len() == 2 && m2["x"] == Some(1) && !m2.contains_key("z"), "map alias m2 unchanged")
+
+  // O(N) CoW scale: 10,000 list pushes + 5,000 map sets
+  let mut big_list: List<Int> = []
+  for i in 0..10000 {
+    big_list = big_list.push(i)
+  }
+  assert(big_list.len() == 10000 && big_list[0] == 0 && big_list[9999] == 9999, "10k list pushes")
+
+  let mut big_map: Map<String, Int> = Map::new()
+  for k in 0..5000 {
+    big_map = big_map.set("k" + to_string(k), k)
+  }
+  assert(big_map.len() == 5000 && big_map["k4999"] == Some(4999), "5k map sets")
+
+  big_list.len() + big_map.len()
+}
+"#;
+
+    let diags = vitro_check::check_source("cow_vm_test.vt", src);
+    assert!(diags.is_empty(), "diagnostics: {diags:?}");
+    let module = parse_module(src).expect("parse cow_vm_test");
+    let rep = run_main("cow_vm_test.vt", &module).expect("run cow_vm_test");
+    assert_eq!(rep.return_value, Value::Int(15_000));
 }

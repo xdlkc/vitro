@@ -298,7 +298,7 @@ impl ValueKey {
             Value::String(s) => Some(ValueKey::String(s.clone())),
             Value::List(items) => {
                 let mut keys = Vec::with_capacity(items.len());
-                for item in items {
+                for item in items.iter() {
                     keys.push(Self::from_value(item)?);
                 }
                 Some(ValueKey::List(keys))
@@ -314,8 +314,12 @@ impl ValueKey {
             ValueKey::Int(i) => Value::Int(*i),
             ValueKey::FloatBits(bits) => Value::Float(f64::from_bits(*bits)),
             ValueKey::String(s) => Value::String(s.clone()),
-            ValueKey::List(items) => Value::List(items.iter().map(ValueKey::to_value).collect()),
-            ValueKey::Tuple(items) => Value::List(items.iter().map(ValueKey::to_value).collect()),
+            ValueKey::List(items) => {
+                Value::list(items.iter().map(ValueKey::to_value).collect())
+            }
+            ValueKey::Tuple(items) => {
+                Value::list(items.iter().map(ValueKey::to_value).collect())
+            }
         }
     }
 }
@@ -333,8 +337,8 @@ pub enum Value {
     Bool(bool),
     String(String),
     Unit,
-    List(Vec<Value>),
-    Map(BTreeMap<ValueKey, Value>),
+    List(Arc<Vec<Value>>),
+    Map(Arc<BTreeMap<ValueKey, Value>>),
     Struct {
         name: String,
         fields: BTreeMap<String, Value>,
@@ -362,6 +366,14 @@ pub enum Value {
 }
 
 impl Value {
+    pub fn list(items: Vec<Value>) -> Self {
+        Value::List(Arc::new(items))
+    }
+
+    pub fn map(entries: BTreeMap<ValueKey, Value>) -> Self {
+        Value::Map(Arc::new(entries))
+    }
+
     pub fn impl_type_name(&self) -> Option<&str> {
         match self {
             Value::Int(_) => Some("Int"),

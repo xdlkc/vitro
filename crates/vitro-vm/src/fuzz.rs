@@ -696,7 +696,7 @@ fn gen_value(
                     depth + 1,
                 )?);
             }
-            Some(Value::List(items))
+            Some(Value::list(items))
         }
         "Map" if args.len() == 2 => {
             let len = if depth >= 3 { 0 } else { rng.gen_usize(5) };
@@ -709,7 +709,7 @@ fn gen_value(
                 let v = gen_value(rng, &args[1], program, mod_idx, subst, hints, depth + 1)?;
                 map.insert(key, v);
             }
-            Some(Value::Map(map))
+            Some(Value::map(map))
         }
         other => {
             if let Some((st_mod, st)) = program.resolve_type_struct(mod_idx, other) {
@@ -911,7 +911,7 @@ fn gen_refined_value(
                         }
                     }
                     if ok {
-                        let candidate = Value::List(items);
+                        let candidate = Value::list(items);
                         let mut vm = Vm::new_live_in_module(Arc::clone(program), alias_mod_idx);
                         if vm
                             .check_type_refinement_in_module(
