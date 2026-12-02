@@ -33,9 +33,9 @@
   <!-- Card 4 -->
   <rect x="718" y="78" width="214" height="166" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
   <rect x="718" y="78" width="214" height="6" rx="3" fill="#7c3aed"/>
-  <text x="734" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">Agent 5 步自愈闭环</text>
-  <text x="734" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="800" fill="#6d28d9">12.44 ms</text>
+  <text x="734" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">Agent 实测闭环</text>
+  <text x="734" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="24" font-weight="800" fill="#6d28d9">50.52 s</text>
   <rect x="734" y="168" width="176" height="22" rx="11" fill="#ede9fe"/>
-  <text x="822" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#5b21b6">报错 → AST 修复 → 离线回放</text>
-  <text x="734" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">全程 JSON 交互 · 零 rustc</text>
+  <text x="822" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#5b21b6">pi+glm5.3-flash · 工具 12.4 ms</text>
+  <text x="734" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">11 轮全自动通过 · 零 rustc</text>
 </svg>

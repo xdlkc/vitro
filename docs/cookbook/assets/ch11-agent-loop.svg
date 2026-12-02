@@ -1,60 +1,83 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img">
-  <rect x="0.5" y="0.5" width="959" height="359" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">场景 5：AI Agent 5 步自动修复闭环耗时分解（总计 12.44 ms，全程零 rustc）</text>
-  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">实际执行路径：发现 E2001 副作用缺失 → AST 级修复 → 二次核验 → 沙箱测试录制 → 离线零 I/O 回放</text>
-  <rect x="28.0" y="84" width="208.2" height="46" rx="6" fill="#ef4444"/>
-  <text x="133.1" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.89 ms</text>
-  <text x="133.1" y="120" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#ffffff">23%</text>
-  <rect x="28" y="152" width="172" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="40" y="164" width="148" height="24" rx="5" fill="#fee2e2"/>
-  <text x="114.0" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#991b1b">1. check --json</text>
-  <text x="114.0" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700" fill="#0f172a">2.89 ms</text>
-  <line x1="42" y1="230" x2="186" y2="230" stroke="#e2e8f0"/>
-  <text x="114.0" y="256" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">捕获 E2001 缺失 db.write</text>
-  <text x="114.0" y="280" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">输出 add_effect 修复载荷</text>
-  <text x="114.0" y="312" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#475569">占比 23%</text>
-  <rect x="238.2" y="84" width="165.3" height="46" rx="6" fill="#f59e0b"/>
-  <text x="321.8" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.30 ms</text>
-  <text x="321.8" y="120" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#ffffff">19%</text>
-  <rect x="211" y="152" width="172" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="223" y="164" width="148" height="24" rx="5" fill="#fef3c7"/>
-  <text x="297.0" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#92400e">2. edit add-effect</text>
-  <text x="297.0" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700" fill="#0f172a">2.30 ms</text>
-  <line x1="225" y1="230" x2="369" y2="230" stroke="#e2e8f0"/>
-  <text x="297.0" y="256" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">AST 级改写函数签名</text>
-  <text x="297.0" y="280" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">保留注释并幂等格式化</text>
-  <text x="297.0" y="312" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#475569">占比 19%</text>
-  <rect x="405.5" y="84" width="158.7" height="46" rx="6" fill="#10b981"/>
-  <text x="485.8" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.21 ms</text>
-  <text x="485.8" y="120" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#ffffff">18%</text>
-  <rect x="394" y="152" width="172" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="406" y="164" width="148" height="24" rx="5" fill="#d1fae5"/>
-  <text x="480.0" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#065f46">3. check --json</text>
-  <text x="480.0" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700" fill="#0f172a">2.21 ms</text>
-  <line x1="408" y1="230" x2="552" y2="230" stroke="#e2e8f0"/>
-  <text x="480.0" y="256" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">二次静态核验</text>
-  <text x="480.0" y="280" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">ok: true (0 error)</text>
-  <text x="480.0" y="312" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#475569">占比 18%</text>
-  <rect x="566.2" y="84" width="195.8" height="46" rx="6" fill="#3b82f6"/>
-  <text x="665.1" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.72 ms</text>
-  <text x="665.1" y="120" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#ffffff">22%</text>
-  <rect x="577" y="152" width="172" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="589" y="164" width="148" height="24" rx="5" fill="#dbeafe"/>
-  <text x="663.0" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#1e40af">4. test --trace-dir</text>
-  <text x="663.0" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700" fill="#0f172a">2.72 ms</text>
-  <line x1="591" y1="230" x2="735" y2="230" stroke="#e2e8f0"/>
-  <text x="663.0" y="256" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Mock 沙箱单元测试通过</text>
-  <text x="663.0" y="280" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">录制 3 条能力事件 JSON</text>
-  <text x="663.0" y="312" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#475569">占比 22%</text>
-  <rect x="764.0" y="84" width="166.0" height="46" rx="6" fill="#6366f1"/>
-  <text x="848.0" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.31 ms</text>
-  <text x="848.0" y="120" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#ffffff">18%</text>
-  <rect x="760" y="152" width="172" height="180" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <rect x="772" y="164" width="148" height="24" rx="5" fill="#e0e7ff"/>
-  <text x="846.0" y="180" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="700" fill="#3730a3">5. replay --json</text>
-  <text x="846.0" y="214" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="18" font-weight="700" fill="#0f172a">2.31 ms</text>
-  <line x1="774" y1="230" x2="918" y2="230" stroke="#e2e8f0"/>
-  <text x="846.0" y="256" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">离线零 I/O 轨迹回放</text>
-  <text x="846.0" y="280" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">matched: true (零偏移)</text>
-  <text x="846.0" y="312" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10.5" fill="#475569">占比 18%</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" role="img">
+  <rect x="0.5" y="0.5" width="959" height="509" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">场景 5：AI Agent 实测（pi + Loom Hub glm/glm-5.3-flash，订单退款重构）</text>
+  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">同一任务（新增 Refunded 状态 + 修复校验/手续费 Bug + 补测试）：Vitro 加载 SKILL.md 且零 rustc；Go 未在本机安装</text>
+
+  <!-- Panel A: Live pi + glm-5.3-flash head-to-head -->
+  <rect x="24" y="76" width="912" height="238" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="100" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">A. 真实 Agent 端到端实测对比（越短/越省越好，三者均 100% 通过隐藏行为验收）</text>
+  <rect x="646" y="85" width="276" height="20" rx="10" fill="#fef3c7"/>
+  <text x="784" y="99" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#92400e">真实权衡：护栏+回放更全 vs 轮次/Token 更高</text>
+
+  <!-- Left sub-card: Wall-clock time -->
+  <rect x="38" y="114" width="434" height="148" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="52" y="136" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#1e293b">端到端完成耗时 &amp; 对话轮次</text>
+
+  <text x="52" y="166" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Python 3.9.6 (5 轮)</text>
+  <rect x="196" y="155" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="196" y="155" width="45.8" height="14" rx="4" fill="#16a34a"/>
+  <text x="372" y="166" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">14.97 s</text>
+
+  <text x="52" y="200" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Rust 1.99.1 (4 轮)</text>
+  <rect x="196" y="189" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="196" y="189" width="63.2" height="14" rx="4" fill="#ea580c"/>
+  <text x="372" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">20.68 s</text>
+
+  <text x="52" y="234" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Vitro 0.0.1 + Skill (11 轮)</text>
+  <rect x="196" y="223" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="196" y="223" width="154.3" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="372" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">50.52 s</text>
+
+  <!-- Right sub-card: Token usage -->
+  <rect x="488" y="114" width="434" height="148" rx="6" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="502" y="136" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" font-weight="700" fill="#1e293b">总 Token 消耗（含输入 + 缓存读取 + 输出）</text>
+
+  <text x="502" y="166" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Rust (4 工具调用)</text>
+  <rect x="646" y="155" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="646" y="155" width="19.3" height="14" rx="4" fill="#ea580c"/>
+  <text x="822" y="166" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">12,157</text>
+
+  <text x="502" y="200" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Python (5 工具调用)</text>
+  <rect x="646" y="189" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="646" y="189" width="21.7" height="14" rx="4" fill="#16a34a"/>
+  <text x="822" y="200" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">13,674</text>
+
+  <text x="502" y="234" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#0f172a">Vitro (10 工具调用)</text>
+  <rect x="646" y="223" width="168" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="646" y="223" width="154.3" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="822" y="234" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#0f172a">96,944</text>
+
+  <text x="38" y="286" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#334155">实测发现：glm-5.3-flash 在 Vitro 中多花了轮次（edit 非零退出中断 &amp;&amp; 链 + 完整源码回显），但自动靠 E2001/E2002 + vitro replay 一次收口</text>
+  <text x="38" y="303" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#64748b">提示：Vitro 全程在无 rustc 的 PATH 下执行，最终通过 6 项单测 + 隐藏验收 + 离线轨迹回放 (matched: true)</text>
+
+  <!-- Panel B: Pure CLI 5-step execution cost -->
+  <rect x="24" y="328" width="912" height="160" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="352" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">B. 对照微基准：Vitro 工具链本身 5 步执行总耗时仅 12.44 ms（&lt; 总耗时的 0.03%）</text>
+  <rect x="708" y="337" width="214" height="20" rx="10" fill="#dbeafe"/>
+  <text x="815" y="351" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#1e40af">瓶颈在 LLM 轮次，不在编译器</text>
+
+  <!-- Waterfall segments -->
+  <rect x="38" y="370" width="204" height="42" rx="6" fill="#ef4444"/>
+  <text x="140" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ffffff">check: 2.89 ms</text>
+  <text x="140" y="403" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" fill="#ffffff">捕获 E2001 (23%)</text>
+
+  <rect x="244" y="370" width="164" height="42" rx="6" fill="#f59e0b"/>
+  <text x="326" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ffffff">edit: 2.30 ms</text>
+  <text x="326" y="403" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" fill="#ffffff">AST 修复 (19%)</text>
+
+  <rect x="410" y="370" width="158" height="42" rx="6" fill="#10b981"/>
+  <text x="489" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ffffff">check: 2.21 ms</text>
+  <text x="489" y="403" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" fill="#ffffff">核验通过 (18%)</text>
+
+  <rect x="570" y="370" width="194" height="42" rx="6" fill="#3b82f6"/>
+  <text x="667" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ffffff">test: 2.72 ms</text>
+  <text x="667" y="403" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" fill="#ffffff">沙箱+录轨迹 (22%)</text>
+
+  <rect x="766" y="370" width="156" height="42" rx="6" fill="#6366f1"/>
+  <text x="844" y="388" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="700" fill="#ffffff">replay: 2.31 ms</text>
+  <text x="844" y="403" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="10" fill="#ffffff">离线回放 (18%)</text>
+
+  <text x="38" y="440" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#1e293b">工程优化启示（由本次实测直接暴露）：</text>
+  <text x="38" y="460" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">1. 给 `vitro edit` 增加 `--quiet-source`（不回显全文）并支持批量/零返回码选项，预计可把 11 轮压回 4–5 轮、Token 砍掉 60%+；</text>
+  <text x="38" y="478" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">2. Rust / Python 凭借预训练语料先发优势仅需 4–5 轮，但静态阶段分别缺少“副作用越权拦截”和“枚举穷尽检查”。</text>
 </svg>

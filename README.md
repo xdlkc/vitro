@@ -229,6 +229,8 @@ vitro/
 │   ├── spec-v1.md                    # Vitro v1.0 specification & protocol reference
 │   ├── spec-v2.md                    # Vitro 0.0.1 language & toolchain specification
 │   └── cookbook/                     # Chinese textbook & runnable examples
+├── skills/
+│   └── vitro/SKILL.md                # Portable AI coding agent skill for Vitro 0.0.1
 ├── examples/
 │   ├── hello_service.vt              # Complete runnable single-file service (VM + bundle/native + tests)
 │   ├── ledger.vt                     # Account transfer example (Result, contracts, mocks, tests)
@@ -245,4 +247,4 @@ vitro/
     └── vitro-cli/                    # Standalone Cargo-parity `vitro` CLI (18 subcommands + `__exec` bundle runner)
 ```
 
-See [docs/cookbook/README.md](./docs/cookbook/README.md), [docs/spec-v2.md](./docs/spec-v2.md), [docs/spec-v1.md](./docs/spec-v1.md), [docs/spec-v0.md](./docs/spec-v0.md), [examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml), [Cargo.toml](./Cargo.toml), [examples/hello_service.vt](./examples/hello_service.vt), [examples/ledger.vt](./examples/ledger.vt), [examples/rate_limit.vt](./examples/rate_limit.vt), [examples/kv_store.vt](./examples/kv_store.vt), [examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt), and [README.zh-CN.md](./README.zh-CN.md).
+See [skills/vitro/SKILL.md](./skills/vitro/SKILL.md), [docs/cookbook/README.md](./docs/cookbook/README.md), [docs/spec-v2.md](./docs/spec-v2.md), [docs/spec-v1.md](./docs/spec-v1.md), [docs/spec-v0.md](./docs/spec-v0.md), [examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml), [Cargo.toml](./Cargo.toml), [examples/hello_service.vt](./examples/hello_service.vt), [examples/ledger.vt](./examples/ledger.vt), [examples/rate_limit.vt](./examples/rate_limit.vt), [examples/kv_store.vt](./examples/kv_store.vt), [examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt), and [README.zh-CN.md](./README.zh-CN.md).

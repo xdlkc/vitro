@@ -229,6 +229,8 @@ vitro/
 │   ├── spec-v1.md                    # Vitro v1.0 语言与工具链规范
 │   ├── spec-v2.md                    # Vitro 0.0.1 语言与工具链规范
 │   └── cookbook/                     # 中文实战教材与可运行示例
+├── skills/
+│   └── vitro/SKILL.md                # 面向 AI Coding Agent 的便携 Vitro 0.0.1 Skill
 ├── examples/
 │   ├── hello_service.vt              # 完整可运行单文件服务示例（兼容 VM、Bundle/原生构建与测试）
 │   ├── ledger.vt                     # 账本转账示例（Result、契约、Mock 与单元测试）
@@ -245,4 +247,4 @@ vitro/
     └── vitro-cli/                    # 独立 Cargo 对齐 `vitro` CLI（18 个子命令 + `__exec` Bundle 执行器）
 ```
 
-详细文档参见 [docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt) 与 [README.md](./README.md)。
+详细文档参见 [skills/vitro/SKILL.md](./skills/vitro/SKILL.md)、[docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt) 与 [README.md](./README.md)。

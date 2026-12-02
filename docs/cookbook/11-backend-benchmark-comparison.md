@@ -24,7 +24,7 @@
 | **纯整数素数计算** (`N=500,000`) | **Native `11.98 ms`**（VM 触发防死循环保护） | `10.89 ms` | `490.31 ms` | Native 追平 Rust，比 Python 快 **40.9×** |
 | **500 单 JSON 业务流水线** | **Native `10.12 ms`** / VM `103.43 ms` | **`3.62 ms`** | `23.47 ms` | 比 Python 快 **2.32×**，但因数组拷贝慢于 Rust **2.8×** |
 | **12 核并发计算** (`parallel_map`) | **Native `21.64 ms`（4.40× 加速）** | **`21.19 ms`（4.57×）** | `5,928.51 ms`（0.96×） | 12 核加速追平 Rust，快 Python **274×** |
-| **AI Agent 5 步自动修 Bug 闭环** | **`12.44 ms` 全程完成** | 需外部脚本拼装 | 运行期暴露为主 | 从报错到 AST 修复、重测、回放一气呵成 |
+| **AI Agent 端到端修 Bug** (`pi + glm-5.3-flash`) | **`50.52 s` / 11 轮**（工具仅 `12.44 ms`） | **`20.68 s` / 4 轮** | **`14.97 s` / 5 轮** | 三者均过隐藏验收；Vitro 自动拦住 `E2001`/`E2002` 并录制回放，但多花在轮次与 Token 上 |
 
 > **测试透明声明**：本机实测工具为 `vitro 0.0.1`、`rustc 1.99.1`、`Python 3.9.6`（每项 1 次预热 + 5 次计时取中位数）。因本机未安装 Go 与 JDK，**所有实测柱状图只绘制真实测出的数据，绝不估算或编造 Go/Java 跑分**；Go 与 Java 的工程特性对照放在第二部分。
 
@@ -109,20 +109,28 @@
 
 ---
 
-### 场景 5：AI Agent 5 步自动修 Bug 闭环（零 `rustc` 实录）
+### 场景 5：AI Agent 真实修 Bug 闭环实测（`pi` + Loom Hub `glm/glm-5.3-flash`）
 
-**测什么**：假设一个 AI Agent 写后端订单审计函数时漏写了 `effects [db.write]` 权限声明。在**完全没有 `rustc` 的环境**下，实测 Vitro 从“发现问题 → 自动修好 → 二次确认 → 沙箱测试并录轨迹 → 离线零 I/O 回放”完整 5 步耗时与输出。
+**测什么**：把一个真实的**「订单退款服务（Order Refund Service）」**演化任务同时交给本机编程 Agent **`pi`（驱动 Loom Hub `glm/glm-5.3-flash`）**，在严格隔离环境下对比 **Vitro `0.0.1`（仅加载 [skills/vitro/SKILL.md](../../skills/vitro/SKILL.md)，且 `PATH` 中剔除 `rustc`）**、**Rust `1.99.1`** 与 **Python `3.9.6`**（Go 未在本机安装，附录提供等价任务模板）：
 
-![场景 5：AI Agent 5 步自动修复闭环耗时分解](./assets/ch11-agent-loop.svg)
+- **共同任务要求**：给 `OrderState` 新增 `Refunded` 状态、补全 `state_code`/`can_refund`、修复 `process_refund` 中缺失的金额校验（`<= 0`）、非 `Paid` 状态拦截与 5% 手续费扣减 bug，并补全测试（Vitro 额外要求用 `vitro test --trace-dir` 录制并离线 `vitro replay`）。
 
-| 闭环步骤 | 执行命令（无 `rustc`） | 中位数耗时 | 机器拿到的核心反馈 |
-| --- | --- | --- | --- |
-| **1. 检查报错** | `vitro check --json order_audit.vt` | **`2.89 ms`** | 返回 `E2001`、精确行号、直接可用的修复指令 `add_effect` |
-| **2. AST 修复** | `vitro edit --json add-effect ... db.write` | **`2.30 ms`** | 按函数名直接改写签名，保留原注释并自动重检通过 |
-| **3. 二次核验** | `vitro check --json order_audit.vt` | **`2.21 ms`** | `ok: true`（`0 error / 0 warning`） |
-| **4. 沙箱录制** | `vitro test --json --trace-dir traces ...` | **`2.72 ms`** | `mock audit_db` 测试通过，录制 3 条外部调用事件 |
-| **5. 离线回放** | `vitro replay --json --source ... trace.json` | **`2.31 ms`** | 不连网、不连库完成复现，返回 `matched: true` |
-| **5 步总计** | — | **`12.44 ms`** | **全链路机器 JSON 契约，总耗时约眨一次眼的 1/20** |
+![场景 5：AI Agent 实测（pi + Loom Hub glm-5.3-flash）](./assets/ch11-agent-loop.svg)
+
+| 实测指标（`pi + glm-5.3-flash`） | Vitro `0.0.1` (`+ SKILL.md`) | Rust `1.99.1` | Python `3.9.6` | Go（未装） |
+| --- | --- | --- | --- | --- |
+| **端到端总耗时** | `50.52 s` | `20.68 s` | **`14.97 s`** | — |
+| **Agent 对话轮次 / 工具调用** | `11` 轮 / `10` 次（`read:2, bash:7, edit:1`） | **`4` 轮 / `4` 次**（`read:1, edit:1, bash:2`） | `5` 轮 / `5` 次（`read:2, write:2, bash:1`） | — |
+| **Token 消耗（Input / Cache / Output）** | `37,661` / `54,656` / `4,627`（总计 **`96,944`**） | **`10,189`** / `192` / `1,776`（总计 **`12,157`**） | `12,051` / `256` / **`1,367`**（总计 `13,674`） | — |
+| **工具链自动拦截的缺陷** | **`E2001` 漏写副作用 + `E2002` 2 处枚举漏分支** | 编译器拦住 `match` 漏分支（无副作用边界） | **编译期零拦截**（全靠手写单测兜底） | — |
+| **隐藏行为验收 + 离线回放** | **7/7 通过 + `replay matched: true`（零 `rustc`）** | **5/5 通过 + `clippy` 零警告** | **6/6 + 隐藏验收通过** | — |
+
+**白话解读（直面真实数据，不吹不黑）**：
+1. **新语言冷启动确实能靠 `SKILL.md` 跑通，但目前更慢、更费 Token**：`glm-5.3-flash` 预训练几乎没见过 Vitro，加载 `SKILL.md` 让首轮输入多了约 `1,900` Token，加上按步调用 `vitro` 命令拆了 11 轮，总耗时（`50.52 s`）和 Token（`96,944`）明显高于自带海量语料的 Rust（`20.68 s` / `12,157`）与 Python（`14.97 s` / `13,674`）。
+2. **实测直接揪出了两个 `vitro` CLI 工程摩擦点**（看日志才发现）：
+   - `vitro edit --json` 每次都会把整份 `formatted_source` 塞进 JSON 返回，导致上下文一路滚雪球到每轮 `~12.5k` Token；
+   - `vitro edit` 在文件还有待修错误（如 `E2002`）时会返回非零退出码 `1`，导致 Agent 习惯性写的 `vitro edit ... && vitro edit ...` 短路中断、被迫多花一轮重试。
+3. **Vitro 真正的不可替代性在“确定性安全收口”**：`vitro check` 在第 1 秒就靠 `E2001` 揪出了权限越权写入，`vitro edit add-variant` 立刻自动标出了所有受 `Refunded` 影响的 `E2002` 函数，最后还零 `rustc` 完成了 `mock` 录制与离线 `vitro replay`（纯工具链 5 步总耗时仅 **`12.44 ms`**，不到整个 Agent 耗时的 **0.03%**）。把 `vitro edit` 加上精简输出开关并优化退出码后，轮次与 Token 还有巨大的下降空间。
 
 ---
 
@@ -573,26 +581,71 @@ public class CpuPrimes {
 </details>
 
 <details>
-<summary>4. 场景 5（AI Agent 5 步闭环）缺陷样本与真实 JSON 诊断/回放报文</summary>
+<summary>4. 场景 5（pi + glm-5.3-flash）实测命令、Go 对等模板与完整回放报文</summary>
 
-故意省略 `effects [db.write]` 的缺陷模块：
+#### A. 隔离复现命令（`pi` + Loom Hub `glm/glm-5.3-flash`）
 
-```text
-module order_audit
+```bash
+# Vitro（仅加载 skills/vitro/SKILL.md，PATH 中刻意剔除 rustc）
+PATH="$HOME/.vitro/bin:$HOME/.local/bin:/usr/bin:/bin" pi \
+  --provider hub --model glm/glm-5.3-flash \
+  --print --mode json --no-session \
+  --no-extensions --no-mcp --no-context-files --no-skills \
+  --skill /path/to/vitro/skills/vitro/SKILL.md \
+  "/skill:vitro ..."
 
-capability audit_db {
-  fn save(order_id: Int, digest: String) -> Unit effects [db.write]
+# Rust / Python 对照（不加载额外 Skill）
+PATH="$HOME/.cargo/bin:$HOME/.local/bin:/usr/bin:/bin" pi \
+  --provider hub --model glm/glm-5.3-flash --print --mode json --no-session \
+  --no-extensions --no-mcp --no-context-files --no-skills "..."
+```
+
+#### B. Go 等价初始缺陷模板（供装有 Go 的机器按同一 Prompt 复测）
+
+```go
+// order_service.go
+package order
+
+import "errors"
+
+type OrderState int
+
+const (
+	Pending OrderState = iota
+	Paid
+	Cancelled
+)
+
+type AuditDb interface {
+	Record(orderID int64, netCents int64)
 }
 
-fn process_order(order_id: Int, payload: String) -> Result<String, String>
-  requires order_id >= 1
-{
-  let _obj = json.parse_object(payload)?
-  let digest = hash.sha256(to_string(order_id) + ":" + payload)
-  audit_db.save(order_id, digest)
-  Ok(digest)
+func StateCode(s OrderState) string {
+	switch s {
+	case Pending:
+		return "PENDING"
+	case Paid:
+		return "PAID"
+	default:
+		return "CANCELLED"
+	}
+}
+
+func CanRefund(s OrderState) bool {
+	return s == Paid
+}
+
+// Buggy starter: no amount <= 0 / non-Paid guard, no 5% fee deduction
+func ProcessRefund(db AuditDb, orderID int64, amountCents int64, _ OrderState) (int64, error) {
+	if db == nil {
+		return 0, errors.New("missing audit db")
+	}
+	db.Record(orderID, amountCents)
+	return amountCents, nil
 }
 ```
+
+#### C. 5 步微基准（`12.44 ms`）真实捕获 JSON 片段
 
 Step 1 (`vitro check --json`) 捕获的诊断载荷：
 
