@@ -11,9 +11,13 @@ use vitro_syntax::*;
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use crate::json::{json_escape, json_get_int, json_get_str, json_parse_object_map};
 use crate::report::CapabilityTraceEvent;
-use crate::stdlib::{is_builtin_cap_method, serve_http_concurrent, sha256_hex};
+use crate::stdlib::{
+    async_http_get_nonblocking, bind_async_http_listener, is_builtin_cap_method,
+    run_async_http_server, schedule_timer_ms, serve_http_concurrent, sha256_hex,
+};
 use crate::value::{
-    Binding, ChannelHandle, ClosureValue, EnumVariantKind, LogEntry, TaskHandle, Value, ValueKey,
+    Binding, ChannelHandle, ClosureValue, EnumVariantKind, FutureHandle, LogEntry, TaskHandle,
+    Value, ValueKey,
 };
 
 const DEFAULT_MAX_STEPS: usize = 2_000_000;
@@ -41,10 +45,18 @@ pub struct ModuleEnv {
     pub enums: HashMap<String, EnumDecl>,
     pub capabilities: HashMap<String, CapabilityDecl>,
     pub functions: HashMap<String, FnDecl>,
+    pub impl_methods: HashMap<(String, String), FnDecl>,
     pub tests: Vec<TestDecl>,
     pub module_mocks: HashMap<(String, String), FnDecl>,
     pub imported_modules: HashMap<String, usize>,
     pub imported_items: HashMap<String, (usize, String)>,
+}
+
+fn target_type_key_from_expr(ty: &TypeExpr) -> Option<String> {
+    match ty {
+        TypeExpr::Named { name, .. } => Some(name.rsplit("::").next().unwrap_or(name).to_string()),
+        TypeExpr::Fn { .. } => None,
+    }
 }
 
 impl ModuleEnv {
@@ -54,12 +66,20 @@ impl ModuleEnv {
         let mut enums = HashMap::new();
         let mut capabilities = HashMap::new();
         let mut functions = HashMap::new();
+        let mut impl_methods = HashMap::new();
         let mut tests = Vec::new();
         let mut module_mocks = HashMap::new();
 
         for item in &module.items {
             match item {
-                Item::Import(_) => {}
+                Item::Import(_) | Item::Trait(_) => {}
+                Item::Impl(im) => {
+                    if let Some(tkey) = target_type_key_from_expr(&im.target_type) {
+                        for m in &im.methods {
+                            impl_methods.insert((tkey.clone(), m.name.clone()), m.clone());
+                        }
+                    }
+                }
                 Item::TypeAlias(t) => {
                     type_aliases.insert(t.name.clone(), t.clone());
                 }
@@ -96,6 +116,7 @@ impl ModuleEnv {
             enums,
             capabilities,
             functions,
+            impl_methods,
             tests,
             module_mocks,
             imported_modules: HashMap::new(),
@@ -111,6 +132,7 @@ impl ModuleEnv {
                 Item::TypeAlias(t) if t.is_pub => names.push(t.name.clone()),
                 Item::Struct(s) if s.is_pub => names.push(s.name.clone()),
                 Item::Enum(e) if e.is_pub => names.push(e.name.clone()),
+                Item::Trait(tr) if tr.is_pub => names.push(tr.name.clone()),
                 Item::Function(f) if f.is_pub => names.push(f.name.clone()),
                 _ => {}
             }
@@ -128,6 +150,7 @@ pub struct Program {
     pub enums: HashMap<String, EnumDecl>,
     pub capabilities: HashMap<String, CapabilityDecl>,
     pub functions: HashMap<String, FnDecl>,
+    pub impl_methods: HashMap<(String, String), (usize, FnDecl)>,
     pub tests: Vec<TestDecl>,
     pub module_mocks: HashMap<(String, String), FnDecl>,
     pub modules: Vec<ModuleEnv>,
@@ -161,6 +184,12 @@ impl Program {
             }
         }
 
+        let impl_methods = env
+            .impl_methods
+            .iter()
+            .map(|(k, v)| (k.clone(), (0, v.clone())))
+            .collect();
+
         Self {
             file: file_str,
             module_name: env.module_name.clone(),
@@ -169,6 +198,7 @@ impl Program {
             enums: env.enums.clone(),
             capabilities: env.capabilities.clone(),
             functions: env.functions.clone(),
+            impl_methods,
             tests: env.tests.clone(),
             module_mocks: env.module_mocks.clone(),
             modules: vec![env],
@@ -188,6 +218,7 @@ impl Program {
                 enums: HashMap::new(),
                 capabilities: HashMap::new(),
                 functions: HashMap::new(),
+                impl_methods: HashMap::new(),
                 tests: Vec::new(),
                 module_mocks: HashMap::new(),
                 modules: Vec::new(),
@@ -269,6 +300,13 @@ impl Program {
             }
         }
 
+        let mut impl_methods = HashMap::new();
+        for (idx, m_env) in modules.iter().enumerate() {
+            for (k, v) in &m_env.impl_methods {
+                impl_methods.insert(k.clone(), (idx, v.clone()));
+            }
+        }
+
         let entry = &modules[entry_idx];
         Self {
             file: entry.file.clone(),
@@ -278,6 +316,7 @@ impl Program {
             enums: entry.enums.clone(),
             capabilities: entry.capabilities.clone(),
             functions: entry.functions.clone(),
+            impl_methods,
             tests: entry.tests.clone(),
             module_mocks: entry.module_mocks.clone(),
             modules,
@@ -285,6 +324,12 @@ impl Program {
             deps,
             resolved_mocks,
         }
+    }
+
+    pub fn resolve_impl_method(&self, type_name: &str, method: &str) -> Option<(usize, &FnDecl)> {
+        self.impl_methods
+            .get(&(type_name.to_string(), method.to_string()))
+            .map(|(idx, fn_decl)| (*idx, fn_decl))
     }
 
     pub fn mocks_for_module(&self, target_mod_idx: usize) -> HashMap<MockKey, MockEntry> {
@@ -735,6 +780,17 @@ impl Vm {
         args: Vec<Value>,
         call_span: Option<Span>,
     ) -> Result<Value, RuntimeError> {
+        self.invoke_fn_decl_with_self(mod_idx, func, None, args, call_span)
+    }
+
+    pub fn invoke_fn_decl_with_self(
+        &mut self,
+        mod_idx: usize,
+        func: &FnDecl,
+        self_val: Option<Value>,
+        args: Vec<Value>,
+        call_span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
         if args.len() != func.params.len() {
             return Err(RuntimeError {
                 kind: RuntimeErrorKind::TypeError,
@@ -750,7 +806,7 @@ impl Vm {
 
         let prev_mod = self.current_module_idx;
         self.current_module_idx = mod_idx;
-        let res = self.invoke_fn_decl_inner(mod_idx, func, args, call_span);
+        let res = self.invoke_fn_decl_inner(mod_idx, func, self_val, args, call_span);
         self.current_module_idx = prev_mod;
         res
     }
@@ -759,10 +815,20 @@ impl Vm {
         &mut self,
         mod_idx: usize,
         func: &FnDecl,
+        self_val: Option<Value>,
         args: Vec<Value>,
         call_span: Option<Span>,
     ) -> Result<Value, RuntimeError> {
         let mut param_scope = BTreeMap::new();
+        if let Some(sv) = self_val {
+            param_scope.insert(
+                "self".to_string(),
+                Binding {
+                    value: sv,
+                    mutable: false,
+                },
+            );
+        }
         let empty_subst = HashMap::new();
         for (param, val) in func.params.iter().zip(args) {
             if func.type_params.is_empty() {
@@ -810,7 +876,41 @@ impl Vm {
             }
         }
 
-        let (tail_val, flow) = self.eval_block(&func.body, &mut scopes)?;
+        if func.is_async {
+            let fut = FutureHandle::new_pending();
+            let fut_bg = fut.clone();
+            let mut child = self.spawn_child();
+            child.current_module_idx = mod_idx;
+            let func_bg = func.clone();
+            std::thread::spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    child.eval_async_fn_body(mod_idx, &func_bg, &mut scopes)
+                }));
+                let res = match outcome {
+                    Ok(Ok(val)) => Ok(val),
+                    Ok(Err(err)) => Err(err),
+                    Err(_) => Err(RuntimeError::with_span(
+                        RuntimeErrorKind::ControlFlowError,
+                        format!("async function `{}` panicked", func_bg.name),
+                        func_bg.span,
+                    )),
+                };
+                fut_bg.resolve(res);
+            });
+            return Ok(Value::Future(fut));
+        }
+
+        self.eval_async_fn_body(mod_idx, func, &mut scopes)
+    }
+
+    fn eval_async_fn_body(
+        &mut self,
+        mod_idx: usize,
+        func: &FnDecl,
+        scopes: &mut Vec<BTreeMap<String, Binding>>,
+    ) -> Result<Value, RuntimeError> {
+        let empty_subst = HashMap::new();
+        let (tail_val, flow) = self.eval_block(&func.body, scopes)?;
         let ret_val = match flow {
             Flow::None => tail_val,
             Flow::Return(v) => *v,
@@ -835,7 +935,7 @@ impl Vm {
             )?;
         }
 
-        self.check_ensures(&func.name, &func.ensures, &ret_val, &mut scopes)?;
+        self.check_ensures(&func.name, &func.ensures, &ret_val, scopes)?;
 
         Ok(ret_val)
     }
@@ -1632,7 +1732,7 @@ impl Vm {
                 if !matches!(flow, Flow::None) {
                     return Ok((Value::Unit, flow));
                 }
-                let val = self.eval_builtin_method(recv_val, method, eval_args, expr.span)?;
+                let val = self.eval_method_or_builtin(recv_val, method, eval_args, expr.span)?;
                 Ok((val, Flow::None))
             }
             ExprKind::Field { object, field } => {
@@ -1784,6 +1884,23 @@ impl Vm {
                     other => Err(RuntimeError::with_span(
                         RuntimeErrorKind::TypeError,
                         format!("`?` requires Result or Option, found {}", other.type_name()),
+                        expr.span,
+                    )),
+                }
+            }
+            ExprKind::Await(inner) => {
+                let (val, flow) = self.eval_expr(inner, scopes)?;
+                if !matches!(flow, Flow::None) {
+                    return Ok((Value::Unit, flow));
+                }
+                match val {
+                    Value::Future(fut) => {
+                        let resolved = fut.await_val()?;
+                        Ok((resolved, Flow::None))
+                    }
+                    other => Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!("`.await` requires Future, found {}", other.type_name()),
                         expr.span,
                     )),
                 }
@@ -2533,11 +2650,68 @@ impl Vm {
                     span,
                 )),
             },
+            Value::Future(fut) => match method {
+                "is_ready" => {
+                    expect_arity("Future.is_ready", 0, args.len(), span)?;
+                    Ok(Value::Bool(fut.is_ready()))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("Future has no method `{method}`"),
+                    span,
+                )),
+            },
             other => Err(RuntimeError::with_span(
                 RuntimeErrorKind::UndefinedSymbol,
                 format!("type {} has no method `{method}`", other.type_name()),
                 span,
             )),
+        }
+    }
+
+    fn eval_method_or_builtin(
+        &mut self,
+        recv_val: Value,
+        method: &str,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        let impl_target = recv_val
+            .impl_type_name()
+            .and_then(|tname| {
+                self.program
+                    .resolve_impl_method(tname, method)
+                    .map(|(mod_idx, fn_decl)| (mod_idx, fn_decl.clone()))
+            });
+
+        if matches!(recv_val, Value::Struct { .. } | Value::EnumVariant { .. })
+            && let Some((impl_mod_idx, fn_decl)) = impl_target
+        {
+            return self.invoke_fn_decl_with_self(
+                impl_mod_idx,
+                &fn_decl,
+                Some(recv_val),
+                args,
+                Some(span),
+            );
+        }
+
+        match self.eval_builtin_method(recv_val.clone(), method, args.clone(), span) {
+            Ok(v) => Ok(v),
+            Err(err) if err.kind == RuntimeErrorKind::UndefinedSymbol => {
+                if let Some((impl_mod_idx, fn_decl)) = impl_target {
+                    self.invoke_fn_decl_with_self(
+                        impl_mod_idx,
+                        &fn_decl,
+                        Some(recv_val),
+                        args,
+                        Some(span),
+                    )
+                } else {
+                    Err(err)
+                }
+            }
+            Err(err) => Err(err),
         }
     }
 
@@ -2908,6 +3082,284 @@ impl Vm {
                     ));
                 }
                 self.exec_http_serve(port, max_requests, handler, span)
+            }
+            ("async_io", "sleep_ms") => {
+                expect_arity("async_io.sleep_ms", 1, args.len(), span)?;
+                let Value::Int(ms) = args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!("async_io.sleep_ms expects Int, found {}", args[0].type_name()),
+                        span,
+                    ));
+                };
+                if ms <= 0 {
+                    return Ok(Value::Future(FutureHandle::ready(Value::Unit)));
+                }
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                schedule_timer_ms(ms, move || {
+                    fut_bg.resolve(Ok(Value::Unit));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "yield_now") => {
+                expect_arity("async_io.yield_now", 0, args.len(), span)?;
+                std::thread::yield_now();
+                Ok(Value::Future(FutureHandle::ready(Value::Unit)))
+            }
+            ("async_io", "read_text") => {
+                expect_arity("async_io.read_text", 1, args.len(), span)?;
+                let path = expect_str(&args[0], "async_io.read_text", span)?.to_string();
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                std::thread::spawn(move || {
+                    let res = match std::fs::read_to_string(&path) {
+                        Ok(content) => Ok(Box::new(Value::String(content))),
+                        Err(err) => Err(Box::new(Value::String(err.to_string()))),
+                    };
+                    fut_bg.resolve(Ok(Value::Result(res)));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "write_text") => {
+                expect_arity("async_io.write_text", 2, args.len(), span)?;
+                let path = expect_str(&args[0], "async_io.write_text", span)?.to_string();
+                let content = expect_str(&args[1], "async_io.write_text", span)?.to_string();
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                std::thread::spawn(move || {
+                    let res = match std::fs::write(&path, content) {
+                        Ok(()) => Ok(Box::new(Value::Unit)),
+                        Err(err) => Err(Box::new(Value::String(err.to_string()))),
+                    };
+                    fut_bg.resolve(Ok(Value::Result(res)));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "http_get") => {
+                expect_arity("async_io.http_get", 1, args.len(), span)?;
+                let url = expect_str(&args[0], "async_io.http_get", span)?.to_string();
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                std::thread::spawn(move || {
+                    let res = match async_http_get_nonblocking(&url) {
+                        Ok(body) => Ok(Box::new(Value::String(body))),
+                        Err(err) => Err(Box::new(Value::String(err))),
+                    };
+                    fut_bg.resolve(Ok(Value::Result(res)));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "http_serve") => {
+                expect_arity("async_io.http_serve", 3, args.len(), span)?;
+                let Value::Int(port) = args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.http_serve expects Int port, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let Value::Int(max_requests) = args[1] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.http_serve expects Int max_requests, found {}",
+                            args[1].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let handler = args[2].clone();
+                if !matches!(handler, Value::Closure(_) | Value::Function { .. }) {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.http_serve expects Fn(String, String) -> String handler, found {}",
+                            handler.type_name()
+                        ),
+                        span,
+                    ));
+                }
+                let listener = match bind_async_http_listener(port, max_requests) {
+                    Ok(l) => l,
+                    Err(msg) => {
+                        return Ok(Value::Future(FutureHandle::ready(Value::Result(Err(
+                            Box::new(Value::String(msg)),
+                        )))));
+                    }
+                };
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                let parent_vm = self.spawn_child();
+                std::thread::spawn(move || {
+                    let outcome = run_async_http_server(listener, max_requests, span, || {
+                        let mut child = parent_vm.spawn_child();
+                        let h = handler.clone();
+                        move |method: String, path: String| -> Result<String, RuntimeError> {
+                            let resp_val = child.invoke_callable(
+                                h,
+                                vec![Value::String(method), Value::String(path)],
+                                span,
+                            )?;
+                            match resp_val {
+                                Value::String(body) => Ok(body),
+                                other => Err(RuntimeError::with_span(
+                                    RuntimeErrorKind::TypeError,
+                                    format!(
+                                        "async_io.http_serve handler must return String, found {}",
+                                        other.type_name()
+                                    ),
+                                    span,
+                                )),
+                            }
+                        }
+                    });
+                    match outcome {
+                        Ok(Ok(served)) => {
+                            fut_bg.resolve(Ok(Value::Result(Ok(Box::new(Value::Int(served))))));
+                        }
+                        Ok(Err(msg)) => {
+                            fut_bg.resolve(Ok(Value::Result(Err(Box::new(Value::String(msg))))));
+                        }
+                        Err(rt_err) => {
+                            fut_bg.resolve(Err(rt_err));
+                        }
+                    }
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "join_all") => {
+                expect_arity("async_io.join_all", 1, args.len(), span)?;
+                let Value::List(items) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.join_all expects List<Future>, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let mut futs = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Future(f) = item else {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!(
+                                "async_io.join_all element must be Future, found {}",
+                                item.type_name()
+                            ),
+                            span,
+                        ));
+                    };
+                    futs.push(f.clone());
+                }
+                if futs.is_empty() {
+                    return Ok(Value::Future(FutureHandle::ready(Value::List(Vec::new()))));
+                }
+                let out_fut = FutureHandle::new_pending();
+                let count = futs.len();
+                let state = Arc::new(Mutex::new((count, vec![None; count])));
+                for (idx, f) in futs.into_iter().enumerate() {
+                    let state_c = Arc::clone(&state);
+                    let out_c = out_fut.clone();
+                    f.on_ready(move |res| {
+                        let done_slots = {
+                            let mut guard = state_c.lock().unwrap_or_else(|p| p.into_inner());
+                            guard.1[idx] = Some(res.clone());
+                            guard.0 -= 1;
+                            if guard.0 == 0 {
+                                Some(std::mem::take(&mut guard.1))
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(slots) = done_slots {
+                            let mut vals = Vec::with_capacity(slots.len());
+                            for slot in slots {
+                                match slot.expect("join_all slot populated") {
+                                    Ok(v) => vals.push(v),
+                                    Err(err) => {
+                                        out_c.resolve(Err(err));
+                                        return;
+                                    }
+                                }
+                            }
+                            out_c.resolve(Ok(Value::List(vals)));
+                        }
+                    });
+                }
+                Ok(Value::Future(out_fut))
+            }
+            ("async_io", "race") => {
+                expect_arity("async_io.race", 1, args.len(), span)?;
+                let Value::List(items) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.race expects List<Future>, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let mut futs = Vec::with_capacity(items.len());
+                for item in items {
+                    let Value::Future(f) = item else {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!(
+                                "async_io.race element must be Future, found {}",
+                                item.type_name()
+                            ),
+                            span,
+                        ));
+                    };
+                    futs.push(f.clone());
+                }
+                if futs.is_empty() {
+                    return Ok(Value::Future(FutureHandle::ready(Value::Result(Err(
+                        Box::new(Value::String("async_io.race called with empty list".into())),
+                    )))));
+                }
+                let out_fut = FutureHandle::new_pending();
+                let claimed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                for f in futs {
+                    let claimed_c = Arc::clone(&claimed);
+                    let out_c = out_fut.clone();
+                    f.on_ready(move |res| {
+                        if !claimed_c.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                            match res {
+                                Ok(v) => {
+                                    out_c.resolve(Ok(Value::Result(Ok(Box::new(v.clone())))));
+                                }
+                                Err(err) => {
+                                    out_c.resolve(Ok(Value::Result(Err(Box::new(Value::String(
+                                        err.to_string(),
+                                    ))))));
+                                }
+                            }
+                        }
+                    });
+                }
+                Ok(Value::Future(out_fut))
+            }
+            ("async_io", "block_on") => {
+                expect_arity("async_io.block_on", 1, args.len(), span)?;
+                let Value::Future(fut) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.block_on expects Future, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                fut.await_val()
             }
             _ => Err(RuntimeError::with_span(
                 RuntimeErrorKind::UnmockedCapability,

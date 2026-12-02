@@ -77,6 +77,32 @@ impl Parser {
                                 self.recover_to_item();
                             }
                         }
+                        TokenKind::KwTrait => {
+                            if let Some(tr) = self.parse_trait(true, Some(pub_span)) {
+                                items.push(Item::Trait(tr));
+                            } else {
+                                self.recover_to_item();
+                            }
+                        }
+                        TokenKind::KwAsync => {
+                            let _ = self.advance(); // async
+                            if self.check(&TokenKind::KwFn) {
+                                if let Some(func) =
+                                    self.parse_fn_inner(true, true, false, Some(pub_span))
+                                {
+                                    items.push(Item::Function(func));
+                                } else {
+                                    self.recover_to_item();
+                                }
+                            } else {
+                                let msg = format!(
+                                    "expected `fn` after `pub async`, found {}",
+                                    self.peek().kind.describe()
+                                );
+                                self.error_here(msg, None);
+                                self.recover_to_item();
+                            }
+                        }
                         TokenKind::KwFn => {
                             if let Some(func) = self.parse_fn(true, Some(pub_span)) {
                                 items.push(Item::Function(func));
@@ -86,7 +112,7 @@ impl Parser {
                         }
                         other => {
                             let msg = format!(
-                                "expected `capability`, `type`, `struct`, `enum`, or `fn` after `pub`, found {}",
+                                "expected `capability`, `type`, `struct`, `enum`, `trait`, `async fn`, or `fn` after `pub`, found {}",
                                 other.describe()
                             );
                             self.error_here(msg, None);
@@ -122,6 +148,39 @@ impl Parser {
                         self.recover_to_item();
                     }
                 }
+                TokenKind::KwTrait => {
+                    if let Some(tr) = self.parse_trait(false, None) {
+                        items.push(Item::Trait(tr));
+                    } else {
+                        self.recover_to_item();
+                    }
+                }
+                TokenKind::KwImpl => {
+                    if let Some(im) = self.parse_impl() {
+                        items.push(Item::Impl(im));
+                    } else {
+                        self.recover_to_item();
+                    }
+                }
+                TokenKind::KwAsync => {
+                    let async_span = self.advance().span;
+                    if self.check(&TokenKind::KwFn) {
+                        if let Some(func) =
+                            self.parse_fn_inner(false, true, false, Some(async_span))
+                        {
+                            items.push(Item::Function(func));
+                        } else {
+                            self.recover_to_item();
+                        }
+                    } else {
+                        let msg = format!(
+                            "expected `fn` after `async`, found {}",
+                            self.peek().kind.describe()
+                        );
+                        self.error_here(msg, None);
+                        self.recover_to_item();
+                    }
+                }
                 TokenKind::KwFn => {
                     if let Some(func) = self.parse_fn(false, None) {
                         items.push(Item::Function(func));
@@ -147,7 +206,7 @@ impl Parser {
                     let msg = format!("unexpected token {} at top level", other.describe());
                     self.error_here(
                         msg,
-                        Some("Top-level items must start with `import`, `pub`, `capability`, `type`, `struct`, `enum`, `fn`, `test`, or `mock`."),
+                        Some("Top-level items must start with `import`, `pub`, `capability`, `type`, `struct`, `enum`, `trait`, `impl`, `async fn`, `fn`, `test`, or `mock`."),
                     );
                     self.advance();
                     self.recover_to_item();
@@ -253,6 +312,9 @@ impl Parser {
                 | TokenKind::KwType
                 | TokenKind::KwStruct
                 | TokenKind::KwEnum
+                | TokenKind::KwTrait
+                | TokenKind::KwImpl
+                | TokenKind::KwAsync
                 | TokenKind::KwFn
                 | TokenKind::KwTest
                 | TokenKind::KwMock => break,
@@ -331,6 +393,47 @@ impl Parser {
             items,
             span: start.merge(end),
         })
+    }
+
+    fn parse_fn_type_params(&mut self) -> Option<(Vec<String>, Vec<TypeBound>)> {
+        let mut params = Vec::new();
+        let mut bounds = Vec::new();
+        if !self.eat(&TokenKind::Lt) {
+            return Some((params, bounds));
+        }
+        while !self.check(&TokenKind::Gt) && !self.at_eof() {
+            let (name, p_span) = self.expect_ident()?;
+            params.push(name.clone());
+            if self.eat(&TokenKind::Colon) {
+                let mut traits = Vec::new();
+                let mut b_end;
+                loop {
+                    let (first, first_span) = self.expect_ident()?;
+                    let mut segs = vec![first];
+                    let mut t_end = first_span;
+                    while self.eat(&TokenKind::ColonColon) {
+                        let (seg, seg_span) = self.expect_ident()?;
+                        segs.push(seg);
+                        t_end = seg_span;
+                    }
+                    b_end = t_end;
+                    traits.push(segs);
+                    if !self.eat(&TokenKind::Plus) {
+                        break;
+                    }
+                }
+                bounds.push(TypeBound {
+                    param: name,
+                    traits,
+                    span: p_span.merge(b_end),
+                });
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.expect(&TokenKind::Gt)?;
+        Some((params, bounds))
     }
 
     fn parse_type_params(&mut self) -> Option<Vec<String>> {
@@ -510,12 +613,155 @@ impl Parser {
         })
     }
 
-    fn parse_fn(&mut self, is_pub: bool, pub_span: Option<Span>) -> Option<FnDecl> {
-        let kw_span = self.advance().span; // fn
+    fn parse_trait(&mut self, is_pub: bool, pub_span: Option<Span>) -> Option<TraitDecl> {
+        let kw_span = self.advance().span; // trait
         let start = pub_span.unwrap_or(kw_span);
         let (name, _) = self.expect_ident()?;
-        let type_params = self.parse_type_params()?;
-        let params = self.parse_param_list()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let mut m_start = None;
+            let is_async = if self.check(&TokenKind::KwAsync) {
+                m_start = Some(self.advance().span);
+                true
+            } else {
+                false
+            };
+            if !self.check(&TokenKind::KwFn) {
+                self.error_here(
+                    format!(
+                        "expected `fn` inside trait `{name}`, found {}",
+                        self.peek().kind.describe()
+                    ),
+                    None,
+                );
+                self.advance();
+                continue;
+            }
+            let fn_span = self.advance().span;
+            let fn_start = m_start.unwrap_or(fn_span);
+            let (m_name, _) = self.expect_ident()?;
+            let (has_self, params) = self.parse_param_list_with_self(true)?;
+            let return_type = if self.eat(&TokenKind::Arrow) {
+                Some(self.parse_type_expr()?)
+            } else {
+                None
+            };
+            let effects = if self.check(&TokenKind::KwEffects) {
+                self.parse_effects_clause()?
+            } else {
+                Vec::new()
+            };
+            self.eat(&TokenKind::Semi);
+            let fn_end = self.tokens[self.pos.saturating_sub(1)].span;
+            methods.push(TraitMethod {
+                is_async,
+                name: m_name,
+                has_self,
+                params,
+                return_type,
+                effects,
+                span: fn_start.merge(fn_end),
+            });
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some(TraitDecl {
+            is_pub,
+            name,
+            methods,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_impl(&mut self) -> Option<ImplDecl> {
+        let start = self.advance().span; // impl
+        let first_ty = self.parse_type_expr()?;
+        let (trait_name, target_type) = if self.eat(&TokenKind::KwFor) {
+            let trait_path = match first_ty {
+                TypeExpr::Named { name, args, span } => {
+                    if !args.is_empty() {
+                        self.errors.push(SyntaxError {
+                            message: "generic trait arguments in `impl` headers are not supported"
+                                .to_string(),
+                            span,
+                            hint: Some("Write `impl Trait for Type` without type arguments on the trait.".into()),
+                        });
+                        return None;
+                    }
+                    name.split("::").map(str::to_string).collect()
+                }
+                TypeExpr::Fn { span, .. } => {
+                    self.errors.push(SyntaxError {
+                        message: "expected trait name before `for` in `impl`".to_string(),
+                        span,
+                        hint: None,
+                    });
+                    return None;
+                }
+            };
+            let target = self.parse_type_expr()?;
+            (Some(trait_path), target)
+        } else {
+            (None, first_ty)
+        };
+
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let mut start_span: Option<Span> = None;
+            let is_pub = if self.check(&TokenKind::KwPub) {
+                start_span = Some(self.advance().span);
+                true
+            } else {
+                false
+            };
+            let is_async = if self.check(&TokenKind::KwAsync) {
+                let s = self.advance().span;
+                if start_span.is_none() {
+                    start_span = Some(s);
+                }
+                true
+            } else {
+                false
+            };
+            if !self.check(&TokenKind::KwFn) {
+                self.error_here(
+                    format!(
+                        "expected `fn` inside `impl` block, found {}",
+                        self.peek().kind.describe()
+                    ),
+                    None,
+                );
+                self.advance();
+                continue;
+            }
+            methods.push(self.parse_fn_inner(is_pub, is_async, true, start_span)?);
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some(ImplDecl {
+            trait_name,
+            target_type,
+            methods,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_fn(&mut self, is_pub: bool, pub_span: Option<Span>) -> Option<FnDecl> {
+        self.parse_fn_inner(is_pub, false, false, pub_span)
+    }
+
+    fn parse_fn_inner(
+        &mut self,
+        is_pub: bool,
+        is_async: bool,
+        allow_self: bool,
+        leading_span: Option<Span>,
+    ) -> Option<FnDecl> {
+        let kw_span = self.advance().span; // fn
+        let start = leading_span.unwrap_or(kw_span);
+        let (name, _) = self.expect_ident()?;
+        let (type_params, type_bounds) = self.parse_fn_type_params()?;
+        let (has_self, params) = self.parse_param_list_with_self(allow_self)?;
         let return_type = if self.eat(&TokenKind::Arrow) {
             Some(self.parse_type_expr()?)
         } else {
@@ -541,8 +787,11 @@ impl Parser {
         let end = body.span;
         Some(FnDecl {
             is_pub,
+            is_async,
+            has_self,
             name,
             type_params,
+            type_bounds,
             params,
             return_type,
             effects,
@@ -587,6 +836,13 @@ impl Parser {
         self.expect(&TokenKind::LBrace)?;
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            let mut lead_span = None;
+            let is_async = if self.check(&TokenKind::KwAsync) {
+                lead_span = Some(self.advance().span);
+                true
+            } else {
+                false
+            };
             if !self.check(&TokenKind::KwFn) {
                 self.error_here(
                     format!(
@@ -598,7 +854,7 @@ impl Parser {
                 self.advance();
                 continue;
             }
-            methods.push(self.parse_fn(false, None)?);
+            methods.push(self.parse_fn_inner(false, is_async, false, lead_span)?);
         }
         let end = self.expect(&TokenKind::RBrace)?.span;
         Some(MockDecl {
@@ -609,8 +865,26 @@ impl Parser {
     }
 
     fn parse_param_list(&mut self) -> Option<Vec<Param>> {
+        let (_, params) = self.parse_param_list_with_self(false)?;
+        Some(params)
+    }
+
+    fn parse_param_list_with_self(&mut self, allow_self: bool) -> Option<(bool, Vec<Param>)> {
         self.expect(&TokenKind::LParen)?;
+        let mut has_self = false;
         let mut params = Vec::new();
+        if allow_self && matches!(&self.peek().kind, TokenKind::Ident(s) if s == "self") {
+            let self_tok = self.advance();
+            has_self = true;
+            if self.eat(&TokenKind::Colon) {
+                let _ = self.parse_type_expr()?;
+            }
+            if !self.eat(&TokenKind::Comma) {
+                self.expect(&TokenKind::RParen)?;
+                return Some((has_self, params));
+            }
+            let _ = self_tok;
+        }
         while !self.check(&TokenKind::RParen) && !self.at_eof() {
             let (name, p_start) = self.expect_ident()?;
             self.expect(&TokenKind::Colon)?;
@@ -626,7 +900,30 @@ impl Parser {
             }
         }
         self.expect(&TokenKind::RParen)?;
-        Some(params)
+        Some((has_self, params))
+    }
+
+    fn expect_effect_segment(&mut self) -> Option<(String, Span)> {
+        match &self.peek().kind {
+            TokenKind::Ident(_) => self.expect_ident(),
+            TokenKind::KwAsync => {
+                let tok = self.advance();
+                Some(("async".to_string(), tok.span))
+            }
+            TokenKind::KwAwait => {
+                let tok = self.advance();
+                Some(("await".to_string(), tok.span))
+            }
+            TokenKind::KwTest => {
+                let tok = self.advance();
+                Some(("test".to_string(), tok.span))
+            }
+            TokenKind::KwType => {
+                let tok = self.advance();
+                Some(("type".to_string(), tok.span))
+            }
+            _ => self.expect_ident(),
+        }
     }
 
     fn parse_effects_clause(&mut self) -> Option<Vec<EffectRef>> {
@@ -634,11 +931,11 @@ impl Parser {
         self.expect(&TokenKind::LBracket)?;
         let mut effects = Vec::new();
         while !self.check(&TokenKind::RBracket) && !self.at_eof() {
-            let (first, start) = self.expect_ident()?;
+            let (first, start) = self.expect_effect_segment()?;
             let mut segments = vec![first];
             let mut end = start;
             while self.eat(&TokenKind::Dot) {
-                let (seg, seg_span) = self.expect_ident()?;
+                let (seg, seg_span) = self.expect_effect_segment()?;
                 segments.push(seg);
                 end = seg_span;
             }
@@ -962,6 +1259,15 @@ impl Parser {
     }
 
     fn parse_unary(&mut self, allow_struct_lit: bool) -> Option<Expr> {
+        if self.check(&TokenKind::KwAwait) {
+            let op_tok = self.advance();
+            let expr = self.parse_unary(allow_struct_lit)?;
+            let span = op_tok.span.merge(expr.span);
+            return Some(Expr {
+                kind: ExprKind::Await(Box::new(expr)),
+                span,
+            });
+        }
         if self.check(&TokenKind::Minus) || self.check(&TokenKind::Bang) {
             let op_tok = self.advance();
             let op = match op_tok.kind {
@@ -1011,6 +1317,15 @@ impl Parser {
                     span,
                 };
             } else if self.eat(&TokenKind::Dot) {
+                if self.eat(&TokenKind::KwAwait) {
+                    let await_span = self.tokens[self.pos.saturating_sub(1)].span;
+                    let span = expr.span.merge(await_span);
+                    expr = Expr {
+                        kind: ExprKind::Await(Box::new(expr)),
+                        span,
+                    };
+                    continue;
+                }
                 let (member, m_span) = self.expect_ident()?;
                 if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
@@ -1455,6 +1770,7 @@ impl Parser {
                 | TokenKind::KwFor
                 | TokenKind::KwBreak
                 | TokenKind::KwContinue
+                | TokenKind::KwAwait
                 | TokenKind::Minus
                 | TokenKind::Bang
                 | TokenKind::Pipe

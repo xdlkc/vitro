@@ -615,6 +615,10 @@ pub fn value_to_json(val: &Value) -> JsonValue {
             obj.insert("kind".into(), JsonValue::String("Channel".into()));
             obj.insert("id".into(), JsonValue::Int(c.id as i64));
         }
+        Value::Future(fut) => {
+            obj.insert("kind".into(), JsonValue::String("Future".into()));
+            obj.insert("id".into(), JsonValue::Int(fut.id as i64));
+        }
     }
     JsonValue::Object(obj)
 }

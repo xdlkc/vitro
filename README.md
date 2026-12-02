@@ -2,7 +2,7 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-> **Status: Vitro 0.0.1** — Standalone Cargo-parity toolchain (`18` subcommands), `vitro.toml` `[dependencies]` & `vitro.lock`, zero-`rustc` default bundle backend (`--backend bundle`) alongside AOT native builds (`--backend native`), `target/debug` & `target/release` layout, multi-file `import`/`pub` modules, user-defined generics (`<T>`), first-class `Fn` closures, structured multi-core concurrency (`Task<T>`, `Channel<T>`, `task.parallel_map`, concurrent `http.serve`), control-flow analysis (`W3002`), comment-preserving formatter, deterministic sandbox VM, seeded property contract tester, trace replay, and AST semantic edit protocol across 6 pure-`std` Rust bootstrap crates (`edition = "2024"`, zero external dependencies).
+> **Status: Vitro 0.0.1** — Standalone Cargo-parity toolchain (`18` subcommands), `vitro.toml` `[dependencies]` & `vitro.lock`, zero-`rustc` default bundle backend (`--backend bundle`) alongside AOT native builds (`--backend native`), `target/debug` & `target/release` layout, multi-file `import`/`pub` modules, user-defined generics & Trait interfaces (`<T: TraitA + TraitB>`, `trait`/`impl`/`Self`), first-class `Fn` closures, structured multi-core concurrency (`Task<T>`, `Channel<T>`, `task.parallel_map`, concurrent `http.serve`), async I/O (`async`/`await`, `Future<T>`, `async_io`), control-flow analysis (`W3002`), comment-preserving formatter, deterministic sandbox VM, seeded property contract tester, trace replay, and AST semantic edit protocol across 6 pure-`std` Rust bootstrap crates (`edition = "2024"`, zero external dependencies).
 
 **Vitro** is a backend and systems programming language designed specifically for AI coding agents — prioritizing transparent local reasoning, explicit side effects, first-class contracts, millisecond incremental verification, deterministic sandbox replay, and fast standalone or native builds.
 
@@ -17,8 +17,8 @@ The name comes from Latin *vitrum* (glass) and *in vitro* (controlled, observabl
 
 ## Documentation & Cookbook
 
-- **[Vitro Cookbook (Chinese Textbook)](./docs/cookbook/README.md)** — Practical 12-chapter guide covering syntax, algebraic types, generics & closures, effects, contracts, *In Vitro* mocking & trace replay, multi-file modules & stdlib, bundle/native builds, the `task_hub` capstone project, the [Backend Comparative Benchmark Report (Ch. 11)](./docs/cookbook/11-backend-benchmark-comparison.md), and [Structured Concurrency & Multi-Core Channels (Ch. 12)](./docs/cookbook/12-concurrency.md).
-- **[Vitro 0.0.1 Language Specification](./docs/spec-v2.md)** — Complete `0.0.1` specification (`vitro.toml` `[dependencies]`, `vitro.lock`, `import`/`pub`, `<T>` generics, `Fn` closures, `Task<T>`/`Channel<T>`/`task.parallel_map` concurrency, CFA `W3002`, comment-preserving `fmt`, stdlib, and the 18-command Cargo-parity CLI).
+- **[Vitro Cookbook (Chinese Textbook)](./docs/cookbook/README.md)** — Practical 13-chapter guide covering syntax, algebraic types, generics & closures, effects, contracts, *In Vitro* mocking & trace replay, multi-file modules & stdlib, bundle/native builds, the `task_hub` capstone project, the [Backend Comparative Benchmark Report (Ch. 11)](./docs/cookbook/11-backend-benchmark-comparison.md), [Structured Concurrency & Multi-Core Channels (Ch. 12)](./docs/cookbook/12-concurrency.md), and [Trait Interfaces, Bounded Generics & `async`/`await` Async I/O (Ch. 13)](./docs/cookbook/13-traits-and-async-io.md).
+- **[Vitro 0.0.1 Language Specification](./docs/spec-v2.md)** — Complete `0.0.1` specification (`vitro.toml` `[dependencies]`, `vitro.lock`, `import`/`pub`, generics & `trait`/`impl`, `Fn` closures, `Task<T>`/`Channel<T>`/`task.parallel_map` concurrency, `async`/`await`/`Future<T>`/`async_io`, CFA `W3002`, comment-preserving `fmt`, stdlib, and the 18-command Cargo-parity CLI).
 - Earlier historical specs: [Vitro v1.0 Specification](./docs/spec-v1.md) | [Vitro v0.1 Specification](./docs/spec-v0.md).
 
 ---
@@ -196,13 +196,13 @@ Commands that inspect or build a project default to `.` when no `<path>` is prov
 
 ## Built-In Types, Functions & Standard Capabilities
 
-- **Types**: `Int`, `Float`, `Bool`, `String`, `Unit`, `Option<T>`, `Result<T, E>`, `List<T>`, `Map<K, V>`, `Range`, `Fn(P1, ...) -> R`, `Task<T>`, `Channel<T>`
+- **Types**: `Int`, `Float`, `Bool`, `String`, `Unit`, `Option<T>`, `Result<T, E>`, `List<T>`, `Map<K, V>`, `Range`, `Fn(P1, ...) -> R`, `Task<T>`, `Channel<T>`, `Future<T>`
 - **Pure Functions & Methods**:
   - `assert(cond, msg)`, `to_string(x)`, `min(a, b)`, `max(a, b)`, `parse_int(s)`
   - `String`: `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)`
   - `List<T>`: `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(pred)`, `.fold(init, f)`, `.join(sep)` (for `List<String>`)
   - `Map<K, V>`: `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()`
-  - `Task<T>` / `Channel<T>`: `task.join() -> Result<T, String>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`
+  - `Task<T>` / `Channel<T>` / `Future<T>`: `task.join() -> Result<T, String>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`, `fut.await`, `fut.is_ready()`
 - **Standard Capabilities** (implicitly available; extendable/shadowable via explicit `capability`):
   - `io.println` (`io.write`)
   - `sys_clock.now_ms` (`clock.now`)
@@ -210,6 +210,7 @@ Commands that inspect or build a project default to `.` when no `<path>` is prov
   - `log.info`, `log.warn` (`log.write`)
   - `env.args`, `env.get` (`env.read`)
   - `task.sleep_ms` (`clock.sleep`), `task.spawn`, `task.parallel_map` (`task.spawn`)
+  - `async_io.sleep_ms`, `yield_now`, `read_text`, `write_text`, `http_get`, `http_serve`, `join_all`, `race`, `block_on` (`async.io`)
   - `json.stringify_str`, `json.stringify_int`, `json.pair`, `json.object`, `json.parse_object`, `json.get_str`, `json.get_int` (pure, 0 effects)
   - `hash.sha256` (pure, 0 effects)
   - `http.get`, `http.respond_once`, `http.serve(port, max_requests, handler)` (concurrent per-connection OS threads, `net.http`)
@@ -237,6 +238,7 @@ vitro/
 │   ├── rate_limit.vt                 # Sliding-window rate limiter (clock/kv capabilities, mocks, tests)
 │   ├── kv_store.vt                   # WAL-backed KV state machine (exhaustive enum match, mocks, tests)
 │   ├── concurrent_pipeline.vt        # Multi-core concurrency (`task.parallel_map`, `task.spawn`, `Channel<T>`)
+│   ├── traits_and_async.vt           # Traits, bounded generics (`<T: ...>`), `async fn`/`.await`, and `async_io`
 │   └── task_hub/                     # Flagship multi-file project (vitro.toml + models/store/service/main)
 └── crates/
     ├── vitro-syntax/                 # Lexer, span/line index, AST, parser, comment-preserving formatter
@@ -247,4 +249,4 @@ vitro/
     └── vitro-cli/                    # Standalone Cargo-parity `vitro` CLI (18 subcommands + `__exec` bundle runner)
 ```
 
-See [skills/vitro/SKILL.md](./skills/vitro/SKILL.md), [docs/cookbook/README.md](./docs/cookbook/README.md), [docs/spec-v2.md](./docs/spec-v2.md), [docs/spec-v1.md](./docs/spec-v1.md), [docs/spec-v0.md](./docs/spec-v0.md), [examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml), [Cargo.toml](./Cargo.toml), [examples/hello_service.vt](./examples/hello_service.vt), [examples/ledger.vt](./examples/ledger.vt), [examples/rate_limit.vt](./examples/rate_limit.vt), [examples/kv_store.vt](./examples/kv_store.vt), [examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt), and [README.zh-CN.md](./README.zh-CN.md).
+See [skills/vitro/SKILL.md](./skills/vitro/SKILL.md), [docs/cookbook/README.md](./docs/cookbook/README.md), [docs/spec-v2.md](./docs/spec-v2.md), [docs/spec-v1.md](./docs/spec-v1.md), [docs/spec-v0.md](./docs/spec-v0.md), [examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml), [Cargo.toml](./Cargo.toml), [examples/hello_service.vt](./examples/hello_service.vt), [examples/ledger.vt](./examples/ledger.vt), [examples/rate_limit.vt](./examples/rate_limit.vt), [examples/kv_store.vt](./examples/kv_store.vt), [examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt), [examples/traits_and_async.vt](./examples/traits_and_async.vt), and [README.zh-CN.md](./README.zh-CN.md).

@@ -11,11 +11,11 @@
 Vitro `0.0.1` 在保留“零隐式魔法、显式副作用、一等契约、确定性沙箱、纯 `std` 零外部依赖”核心设计的基础上，补齐了构建多文件后端服务与独立包工程所需的完整语言与工具链能力：
 
 1. **多文件工程、本地路径依赖与可见性边界**：支持 `vitro.toml`（`[package]` 与 `[dependencies]`）、`vitro.lock`（`sha256:` 内容校验和）、`import` 语句、`pub` 导出修饰符，以及循环导入检测（`E1003`）与私有符号访问检查（`E1004`）。
-2. **自定义泛型**：`struct`、`enum`、`type` 别名与 `fn` 支持类型参数列表 `<T, U>` 与调用点自动类型推导，并在原生代码生成期按需推导 Rust trait 约束。
-3. **一等公民函数类型与闭包**：引入 `Fn(A, B) -> R` 类型语法，支持零参闭包 `|| expr`、带类型参数闭包 `|x: Int| expr`、块体闭包 `|x| { ... }` 以及词法环境捕获；高阶函数与函数值可自由传递与返回。
+2. **自定义泛型与 Trait 接口**：`struct`、`enum`、`type` 别名与 `fn` 支持类型参数列表 `<T, U>` 与 Trait 约束 `<T: TraitA + TraitB>`；支持 `[pub] trait` 接口定义（含 `Self`）、`impl Trait for Type`（可用于 `struct`/`enum` 以及 `Int`/`Float`/`Bool`/`String` 原生类型）、固有 `impl Type` 以及调用点自动类型推导。
+3. **一等公民函数类型、闭包与 `async`/`await` 异步 I/O**：引入 `Fn(A, B) -> R` 与 `Future<T>` 类型语法，支持零参/带参/块体闭包；支持 `async fn`、后缀 `expr.await`（`vitro fmt` 规范写法）与前缀 `await expr`、`Future.is_ready()`、`async fn main()` 自动等待，以及纯 `std` 事件反应堆能力 `async_io.*`（`effects [async.io]`）。
 4. **控制流分析（CFA）**：提供全路径确定返回检查（`E2003`）与不可达代码警告（`W3002`）。
 5. **保留注释的幂等格式化**：词法器与格式化器（`vitro fmt` / `vitro edit`）完整保留 `//` 单行注释与行尾注释，同时保持 `format(format(x)) == format(x)` 的幂等性。
-6. **`0.0.1` 标准库、集合高阶方法与结构化并发**：提供 `List.{map, filter, fold, join}`、`String.{split, replace}`、`parse_int`、`env.{args, get}`、`json.{parse_object, get_str, get_int}`、`hash.sha256`、`Task<T>`（`task.spawn` / `.join`）、`task.parallel_map`、`Channel<T>`（`Channel::new` / `send` / `recv` / `try_recv` / `close`）、`task.sleep_ms` 与每连接并发 `http.serve`。
+6. **`0.0.1` 标准库、集合高阶方法、结构化并发与异步 I/O**：提供 `List.{map, filter, fold, join}`、`String.{split, replace}`、`parse_int`、`env.{args, get}`、`json.{parse_object, get_str, get_int}`、`hash.sha256`、`Task<T>`（`task.spawn` / `.join`）、`task.parallel_map`、`Channel<T>`（`Channel::new` / `send` / `recv` / `try_recv` / `close`）、`task.sleep_ms`、并发 `http.serve` 与异步 I/O 能力 `async_io.{sleep_ms, yield_now, read_text, write_text, http_get, http_serve, join_all, race, block_on}`。
 7. **独立 Cargo 对齐 CLI 与双构建后端**：Rust（Edition 2024，纯 `std`）仅作为编译器的自举宿主语言；`vitro` 提供 18 个 Cargo 对齐子命令，默认 `vitro build`（`--backend bundle`）无需 `rustc` 即可产出 `target/debug/<pkg>` 与 `target/release/<pkg>` 可执行 Bundle，同时保留 `--backend native` 用于生成 AOT 原生机器码。
 
 ---
@@ -24,15 +24,15 @@ Vitro `0.0.1` 在保留“零隐式魔法、显式副作用、一等契约、确
 
 ### 2.1 关键字列表
 
-在 v1.0 关键字集合基础上包含模块导入与可见性关键字 `import`、`pub`：
+在 v1.0 关键字集合基础上包含模块导入、可见性、Trait 接口与异步关键字 `import`、`pub`、`trait`、`impl`、`async`、`await`：
 
 ```text
-module  import  pub  capability  type  struct  enum  fn
-effects  requires  ensures  let  mut  if  else  match
-while  for  in  break  continue  return  test  mock  true  false
+module  import  pub  capability  type  struct  enum  trait  impl
+fn  async  await  effects  requires  ensures  let  mut  if  else
+match  while  for  in  break  continue  return  test  mock  true  false
 ```
 
-### 2.2 顶层导入与可见性语法
+### 2.2 顶层导入、Trait 与可见性语法
 
 ```text
 Item           := ImportDecl
@@ -40,25 +40,44 @@ Item           := ImportDecl
                 | "pub"? TypeAliasDecl
                 | "pub"? StructDecl
                 | "pub"? EnumDecl
+                | "pub"? TraitDecl
+                | ImplDecl
                 | "pub"? FnDecl
                 | TestDecl
                 | MockDecl
 
 ImportDecl     := "import" Path ( "::" "*" | "::" "{" IdentList "}" )? ";"?
-TypeParams     := "<" Ident ( "," Ident )* ","? ">"
+TypeParams     := "<" TypeParam ( "," TypeParam )* ","? ">"
+TypeParam      := Ident ( ":" Ident ( "+" Ident )* )?
 
 TypeAliasDecl  := "type" Ident TypeParams? "=" TypeExpr ( "(" Expr ")" )? ";"?
 StructDecl     := "struct" Ident TypeParams? "{" FieldList? "}"
 EnumDecl       := "enum" Ident TypeParams? "{" VariantList? "}"
-FnDecl         := "fn" Ident TypeParams? "(" ParamList? ")" ( "->" TypeExpr )?
+TraitDecl      := "trait" Ident "{" TraitMethod* "}"
+TraitMethod    := "async"? "fn" Ident TypeParams? "(" MethodParamList? ")" ( "->" TypeExpr )?
+                  EffectsClause?
+                  ( "requires" Expr )*
+                  ( "ensures" Expr )*
+                  ";"
+ImplDecl       := "impl" ( Ident "for" )? TypeExpr "{" ImplMethod* "}"
+ImplMethod     := "pub"? "async"? "fn" Ident TypeParams? "(" MethodParamList? ")" ( "->" TypeExpr )?
+                  EffectsClause?
+                  ( "requires" Expr )*
+                  ( "ensures" Expr )*
+                  Block
+MethodParamList:= "self" ( "," ParamList )? | ParamList
+FnDecl         := "async"? "fn" Ident TypeParams? "(" ParamList? ")" ( "->" TypeExpr )?
                   EffectsClause?
                   ( "requires" Expr )*
                   ( "ensures" Expr )*
                   Block
 ```
 
-- `test` 仅作为关键字保留在顶层 `TestDecl` 与模块路径段中（例如 `module test::...` 合法）。
-- `pub` 可修饰 `capability`、`type`、`struct`、`enum`、`fn`，未加 `pub` 的顶层符号默认仅在当前模块内可见（模块私有）。
+- `test` 仅作为关键字保留在顶层 `TestDecl` 与模块路径段中（例如 `module test::...` 合法）；`async` 允许在 `effects [async.io]` 中作为能力路径段使用。
+- `pub` 可修饰 `capability`、`type`、`struct`、`enum`、`trait`、`fn` 与 `impl` 固有方法，未加 `pub` 的顶层符号默认仅在当前模块内可见（模块私有）。
+- `expr.await`（`vitro fmt` 规范写法）与前缀 `await expr` 仅允许出现在 `async fn` 与 `test` 块中，在同步函数内调用触发 `E2003`；同步代码可通过 `async_io.block_on(fut)` 桥接等待。
+- `async fn` 对调用方返回 `Future<T>`，函数体内返回 `T`（`?` 亦按 `T` 校验）；`async fn main()` 在 VM 与 `--backend native` 均会自动等待完成。
+- `<T: TraitA + TraitB>` 在调用点检查实参类型是否实现了所有必需 Trait（缺失触发 `E2003`）；`Self` 在 `trait` 与 `impl` 签名中解析为当前实现类型。
 
 ### 2.3 一等函数类型与闭包语法
 
@@ -210,6 +229,13 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 | `Channel<T>` | `.send(val: T) -> Result<Unit, String>` | 无（通道句柄方法） | 写入队列并唤醒等待接收方；通道已关闭时返回 `Err` |
 | `Channel<T>` | `.recv() -> Option<T>` / `.try_recv() -> Option<T>` / `.close() -> Unit` | 无（通道句柄方法） | `recv` 阻塞至取到消息或关闭排空返回 `None`；`try_recv` 非阻塞；`close` 关闭并唤醒全部接收方 |
 | `http` | `http.serve(port: Int, max_requests: Int, handler: Fn(String, String) -> String) -> Result<Int, String>` | `effects [net.http]` | 绑定 `127.0.0.1:<port>` 并接收最多 `max_requests` 个连接，为每个连接派生 OS 线程并发执行回调，全部收尾后返回服务请求数 |
+| `Future<T>` | `.is_ready() -> Bool`（配合 `fut.await` / `await fut`） | 无（纯句柄查询；`await` 需在 `async fn`/`test` 中） | 查询未来值是否已就绪；`fut.await` 挂起等待结果值 `T` |
+| `async_io` | `async_io.sleep_ms(ms: Int) -> Future<Unit>` / `async_io.yield_now() -> Future<Unit>` | `effects [async.io]` | 单后台定时器反应堆异步休眠 / 让出执行权 |
+| `async_io` | `async_io.read_text(path: String) -> Future<Result<String, String>>` / `write_text(path: String, content: String) -> Future<Result<Unit, String>>` | `effects [async.io]` | 异步读写文本文件 |
+| `async_io` | `async_io.http_get(url: String) -> Future<Result<String, String>>` | `effects [async.io]` | 非阻塞 `TcpStream` 状态机发起 HTTP GET 请求 |
+| `async_io` | `async_io.http_serve(port: Int, max_requests: Int, handler: Fn(String, String) -> String) -> Future<Result<Int, String>>` | `effects [async.io]` | 同步绑定端口并在反应堆事件循环中异步并发处理最多 `max_requests` 个 HTTP 请求 |
+| `async_io` | `async_io.join_all(futures: List<Future<T>>) -> Future<List<T>>` / `race(futures: List<Future<T>>) -> Future<Result<T, String>>` | `effects [async.io]` | 事件驱动并发汇总全部 `Future` 结果 / 竞速返回首个完成值 |
+| `async_io` | `async_io.block_on(future: Future<T>) -> T` | `effects [async.io]` | 在同步函数中阻塞驱动 `Future<T>` 至完成 |
 
 > 注：原有的 `io`、`sys_clock`、`fs`、`log`、`json.{stringify_str, stringify_int, pair, object}` 与 `http.{get, respond_once}` 均完整保留；其中 `json` 与 `hash` 为纯能力方法，无需在 `effects [...]` 中声明副作用。
 
@@ -221,14 +247,14 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 
 - 提供 `run_program_main(&LoadedProgram)`、`run_program_main_with_args(&LoadedProgram, Option<Vec<String>>)`、`run_program_tests(&LoadedProgram, trace_dir)` 与 `replay_program_trace(trace_json, &LoadedProgram)`；
 - 新增零 `rustc` 的可执行 Bundle 后端：`build_bundle_executable(program, output_path, release)` 与 `exec_bundle_file(bundle_path, prog_args)`。产物由 `#!/bin/sh` 启动头（按 `VITRO_BIN` → `PATH` 中 `vitro` → `$HOME/.vitro/bin/vitro` 解析执行器并调用 `vitro __exec "$0" "$@"`）、分隔标记 `###VITRO_BUNDLE_V1###` 与确定性 JSON 负载组成（`--release` 生成紧凑 JSON，否则为格式化 JSON），在 Unix 上自动赋予 `0o755` 可执行权限；
-- 支持跨模块/跨依赖函数调用、结构体/枚举构造与模式匹配、精化类型检验、属性模糊测试（测试名格式为 `contract_fuzz::<mod_path>::<fn_name>`）以及 `mock` 覆写与离线轨迹回放。
+- 支持跨模块/跨依赖函数调用、Trait 与固有方法派发、结构体/枚举构造与模式匹配、`async fn`/`.await`/`async_io` 反应堆执行、精化类型检验、属性模糊测试（测试名格式为 `contract_fuzz::<mod_path>::<fn_name>`）以及 `mock` 覆写与离线轨迹回放。
 
 ### 6.2 可选原生 AOT 编译（`vitro-codegen`）
 
 - 提供 `emit_program_rust(&LoadedProgram)` 与 `build_program_binary(&LoadedProgram, output_path)`（通过 `--backend native` 启用）；
-- 每个 `.vt` 模块编译为独立的 `pub mod __vt_mod_<idx>_<slug>`，解析 `ImportItems::{Module, All, Named}`、跨模块类型/函数/能力/精化校验，并由根 `fn main()` 委托调用入口模块的 `main()`；
-- 泛型声明根据方法体需求自动推导 `Clone`、`Send`、`Sync`、`PartialEq`、`PartialOrd`、`Ord` 等约束及 `'static` 生命周期；含 `Fn` 字段的结构体跳过 `Debug`/`PartialEq` 派生以免无法编译；
-- 闭包与高阶函数降级为 `std::sync::Arc<dyn Fn(...) -> ... + Send + Sync>`，并在捕获自由变量时按值语义自动克隆，从而支持直接跨 `task.spawn`、`task.parallel_map` 与并发 `http.serve` 线程安全传递；`Task<T>` 与 `Channel<T>` 分别降级为基于纯 `std` 的 `VitroTask<T>` 与 `VitroChannel<T>`。
+- 每个 `.vt` 模块编译为独立的 `pub mod __vt_mod_<idx>_<slug>`，解析 `ImportItems::{Module, All, Named}`、跨模块类型/Trait/函数/能力/精化校验，并由根 `fn main()` 委托调用入口模块的 `main()`（支持 `async fn main()` 自动驱动等待）；
+- 泛型声明根据方法体需求与用户显式 `<T: TraitA + TraitB>` 约束自动合并 Rust trait 约束及 `'static` 生命周期；含 `Fn` 或 `Future<T>` 字段的结构体跳过不兼容派生以免无法编译；
+- 闭包与高阶函数降级为 `std::sync::Arc<dyn Fn(...) -> ... + Send + Sync>`，并在捕获自由变量时按值语义自动克隆，从而支持直接跨 `task.spawn`、`task.parallel_map`、`async fn` 与并发 HTTP 服务线程安全传递；`Task<T>`、`Channel<T>` 与 `Future<T>` 分别降级为基于纯 `std` 的 `VitroTask<T>`、`VitroChannel<T>` 与 `VitroFuture<T>`（配合 `__VitroTimerReactor`）。
 
 ### 6.3 Cargo 对齐 CLI 工具链（`vitro-cli`，`vitro 0.0.1`）
 

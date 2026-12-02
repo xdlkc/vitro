@@ -14,6 +14,7 @@ pub enum Ty {
     Map(Box<Ty>, Box<Ty>),
     Task(Box<Ty>),
     Channel(Box<Ty>),
+    Future(Box<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
     Range,
     Unknown,
@@ -39,6 +40,7 @@ impl Ty {
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(), v.display()),
             Ty::Task(inner) => format!("Task<{}>", inner.display()),
             Ty::Channel(inner) => format!("Channel<{}>", inner.display()),
+            Ty::Future(inner) => format!("Future<{}>", inner.display()),
             Ty::Fn(params, ret) => {
                 let inner: Vec<String> = params.iter().map(Ty::display).collect();
                 format!("Fn({}) -> {}", inner.join(", "), ret.display())
@@ -74,6 +76,7 @@ impl Ty {
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
             (Ty::Task(a), Ty::Task(b)) => a.is_compatible(b),
             (Ty::Channel(a), Ty::Channel(b)) => a.is_compatible(b),
+            (Ty::Future(a), Ty::Future(b)) => a.is_compatible(b),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
                     && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_compatible(b))

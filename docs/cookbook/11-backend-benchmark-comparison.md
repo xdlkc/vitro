@@ -150,7 +150,7 @@
 | **内存模型** | 默认不可变值语义（零 `'a` 标注） | 所有权 + 借用检查（零 GC） | 并发三色 GC | G1/ZGC 分代 GC | 引用计数 + 循环 GC |
 | **显式副作用** | **语言强制** `effects [...]`（`E2001`） | 无 | 无 | 仅部分 Checked Exception | 无 |
 | **业务契约** | **内置** `requires`/`ensures` + 模糊测试 | 外部 crate / 断言 | 外部测试 | 注解校验 | 运行期断言 |
-| **多态与生态** | `<T>` 泛型 + `Fn`（**缺 Trait**、零三方库） | 完整 Trait + `crates.io` | 接口 + 丰富标准库 | 成熟 OOP + Maven | 动态鸭子类型 + PyPI |
+| **多态与生态** | `trait` / `impl` 接口 + `<T: Trait>` 约束 + `Fn`（零三方库） | 完整 Trait + `crates.io` | 接口 + 丰富标准库 | 成熟 OOP + Maven | 动态鸭子类型 + PyPI |
 
 ### 2. 操作系统与部署层
 
@@ -158,7 +158,7 @@
 | --- | --- | --- | --- | --- | --- |
 | **部署产物** | Bundle（几 KiB）或 Native（~500 KiB） | 单文件原生二进制 | 单文件静态二进制（2–15 MiB） | `.jar` + JRE | `.py` + `venv` + C 扩展 |
 | **最小容器镜像** | ~2–15 MiB (`scratch`/`distroless`) | ~2–15 MiB | ~5–20 MiB | ~80–250 MiB | ~120–250 MiB+ |
-| **并发调度** | OS 线程 + `Channel`（**尚无异步协程**） | OS 线程 + `tokio` 协程 | **M:N `goroutine`** + `netpoller` | OS 线程 + **虚拟线程** | 受 **GIL** 限制 / `asyncio` |
+| **并发调度** | OS 线程 + `Channel` + `async`/`await` + `async_io` 反应堆 | OS 线程 + `tokio` 协程 | **M:N `goroutine`** + `netpoller` | OS 线程 + **虚拟线程** | 受 **GIL** 限制 / `asyncio` |
 | **系统调用 / FFI** | 全走显式 `capability`（无裸 C FFI） | 一等零开销 C FFI | `cgo`（有切栈成本） | JNI / FFM | C-API 生态极强 |
 
 ### 3. AI Agent 协作体验
@@ -183,15 +183,15 @@
 | 业务场景 | 首选 | 备选 | Vitro `0.0.1` 现阶段是否适合 |
 | --- | --- | --- | --- |
 | **数据库内核、网络代理、极低延迟基建** | **Rust** | C++ / Go | 不建议替代 Rust（缺少零拷贝指针与精细内存布局控制） |
-| **万级并发微服务网关、云原生基础设施** | **Go** | Rust | 轻量服务/多核批处理可用 `--backend native`；高并发 I/O 待异步协程落地 |
+| **万级并发微服务网关、云原生基础设施** | **Go** | Rust | 中小并发可用 `http.serve` 与 `async_io` 反应堆；万级协程仍待 M:N 调度器 |
 | **大型企业级 ERP / 金融中间件集成** | **Java** | Go / Rust | 不适合（缺少 ORM、主流数据库与消息中间件驱动） |
 | **AI 编排、数据分析、快速胶水脚本** | **Python** | TypeScript / Go | 不争抢该场景（Vitro 定位于强静态后端，而非动态脚本） |
 | **AI Agent 主导开发/审计的规则引擎、状态机、账本与合规服务** | **Vitro `0.0.1`** | Rust + 严苛 Lint | **最契合**：`12 ms` 闭环验证、防越权写入、自动契约测试、离线回放 |
 
-### 诚实面对 Vitro `0.0.1` 的 4 个当前短板
+### 诚实面对 Vitro `0.0.1` 的当前短板
 
-1. **缺少 Trait / 接口多态**：已有泛型 `<T>` 和 `Fn`，但尚不支持定义通用行为接口约束。
-2. **暂无 M:N 异步协程运行时**：并发基于 OS 线程 + `Condvar`，适合 CPU 并行与中小并发连接，还扛不住上万并发长连接。
+1. **Trait 为单文件/跨模块精简约束模型**：已支持 `trait`、`impl Trait for Type`、`Self` 与 `<T: TraitA + TraitB>` 静态多态，但尚不支持关联类型、默认方法体或复杂高阶生命周期求解（有意保持局部推理极简）。
+2. **暂无 M:N 无栈/有栈协程池**：已支持 `async fn` / `.await` / `Future<T>` 与纯 `std` 非阻塞 `async_io` 反应堆，但异步任务当前由工作线程池配合定时器/socket 反应堆驱动，吞吐仍不及 Go `goroutine` 或 Rust `tokio` 的万级 M:N 调度。
 3. **值语义集合尚未实现写时复制（CoW）**：`List.push` / `Map.set` 仍会拷贝数组，且原生后端仍依赖本地 `rustc`（未来需引入 Cranelift 独立后端消除构建耗时）。
 4. **公网生态与大模型预训练语料接近空白**：必须配合 `docs/cookbook/`、项目内 `vitro doc` 和毫秒级 `vitro check --json` 反馈闭环来使用。
 

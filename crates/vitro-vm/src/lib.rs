@@ -26,7 +26,8 @@ pub use report::{
     TraceDocument, sanitize_name,
 };
 pub use value::{
-    ChannelHandle, ChannelState, EnumVariantKind, LogEntry, TaskHandle, Value, ValueKey,
+    ChannelHandle, ChannelState, EnumVariantKind, FutureHandle, FutureState, LogEntry, TaskHandle,
+    Value, ValueKey,
 };
 pub use vm::{Program, Vm};
 
@@ -40,7 +41,11 @@ pub fn run_main(file: &str, module: &Module) -> Result<RunReport, RuntimeError> 
     }
 
     let mut vm = Vm::new_live(Arc::clone(&program));
-    let return_value = vm.call_function("main", Vec::new())?;
+    let raw_return = vm.call_function("main", Vec::new())?;
+    let return_value = match raw_return {
+        Value::Future(fut) => fut.await_val()?,
+        other => other,
+    };
     let stdout = vm.take_stdout();
     let logs = vm.take_logs();
     let trace = vm.take_trace();
@@ -77,7 +82,11 @@ pub fn run_program_main_with_args(
 
     let mut vm =
         Vm::new_live_in_module(Arc::clone(&vm_program), entry_idx).with_prog_args(prog_args);
-    let return_value = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
+    let raw_return = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
+    let return_value = match raw_return {
+        Value::Future(fut) => fut.await_val()?,
+        other => other,
+    };
     let stdout = vm.take_stdout();
     let logs = vm.take_logs();
     let trace = vm.take_trace();

@@ -1316,3 +1316,233 @@ fn bad_types(
         "missing task.parallel_map return type mismatch error in {diags:?}"
     );
 }
+
+#[test]
+fn traits_impls_bounded_generics_and_cross_module_work() {
+    let single = r#"
+module test::traits_ok
+
+pub trait Summarizable {
+  fn label(self) -> String
+  fn priority(self, base: Int) -> Int
+}
+
+struct Event {
+  name: String,
+  weight: Int,
+}
+
+impl Summarizable for Event {
+  fn label(self) -> String {
+    self.name
+  }
+
+  fn priority(self, base: Int) -> Int {
+    base + self.weight
+  }
+}
+
+impl Summarizable for Int {
+  fn label(self) -> String {
+    to_string(self)
+  }
+
+  fn priority(self, base: Int) -> Int {
+    base + self
+  }
+}
+
+fn format_item<T: Summarizable>(item: T, base: Int) -> String {
+  item.label() + ":" + to_string(item.priority(base))
+}
+
+fn pass_through<U: Summarizable>(v: U) -> String {
+  format_item(v, 5)
+}
+
+fn demo() -> String {
+  let ev = Event { name: "deploy", weight: 3 }
+  format_item(ev, 10) + "|" + pass_through(7)
+}
+"#;
+    let diags = check_source("traits_ok.vt", single);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    // Multi-module trait & impl
+    let rep = vitro_check::check_files([]);
+    let _ = rep;
+    let ws = TempDir::new("trait_mod");
+    fs::write(
+        ws.path().join("models.vt"),
+        r#"module app::models
+
+pub trait Tag {
+  fn tag(self) -> String
+}
+
+pub struct Order {
+  id: Int,
+}
+
+impl Tag for Order {
+  fn tag(self) -> String {
+    "order#" + to_string(self.id)
+  }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.path().join("main.vt"),
+        r#"module app::main
+
+import app::models::{Tag, Order}
+
+fn show<T: Tag>(x: T) -> String {
+  x.tag()
+}
+
+fn main() -> String {
+  show(Order { id: 9 })
+}
+"#,
+    )
+    .unwrap();
+    let loaded = vitro_check::load_program(&ws.path().join("main.vt")).expect("load trait program");
+    let prog_rep = vitro_check::check_program(&loaded);
+    assert!(
+        prog_rep.is_ok() && prog_rep.diagnostics.is_empty(),
+        "expected 0 diagnostics in multi-module trait check, got:\n{}",
+        prog_rep.to_human()
+    );
+}
+
+#[test]
+fn trait_impl_and_bound_errors_are_detected() {
+    let bad = r#"
+module test::traits_bad
+
+trait Showable {
+  fn show(self) -> String
+  fn code(self) -> Int
+}
+
+struct Good {
+  v: Int,
+}
+
+struct MissingImpl {
+  v: Int,
+}
+
+impl Showable for Good {
+  fn show(self) -> String {
+    to_string(self.v)
+  }
+}
+
+fn render<T: Showable>(x: T) -> String {
+  x.show()
+}
+
+fn caller() -> String {
+  let g = Good { v: 1 }
+  let m = MissingImpl { v: 2 }
+  render(g) + render(m)
+}
+"#;
+    let diags = check_source("traits_bad.vt", bad);
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("missing method `code`")),
+        "expected missing method diagnostic, got: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("does not satisfy trait bound `Showable`")),
+        "expected unsatisfied bound diagnostic, got: {diags:?}"
+    );
+}
+
+#[test]
+fn async_await_and_async_io_checking_work() {
+    let ok = r#"
+module test::async_ok
+
+trait AsyncSource {
+  async fn fetch(self, path: String) -> Result<String, String> effects [async.io]
+}
+
+struct DiskSource {
+  prefix: String,
+}
+
+impl AsyncSource for DiskSource {
+  async fn fetch(self, path: String) -> Result<String, String> effects [async.io] {
+    async_io.sleep_ms(1).await
+    async_io.read_text(self.prefix + path).await
+  }
+}
+
+async fn run_all(src: DiskSource) -> Result<Int, String> effects [async.io] {
+  let f1: Future<Result<String, String>> = src.fetch("a.txt")
+  let f2 = src.fetch("b.txt")
+  let all: List<Result<String, String>> = async_io.join_all([f1, f2]).await
+  let first_fut = async_io.sleep_ms(1)
+  let _r: Result<Unit, String> = async_io.race([first_fut]).await
+  let ready: Bool = async_io.yield_now().is_ready()
+  if ready {
+    Ok(all.len())
+  } else {
+    Ok(all.len())
+  }
+}
+
+fn sync_entry(src: DiskSource) -> Result<Int, String> effects [async.io] {
+  async_io.block_on(run_all(src))
+}
+
+test "await in test works" {
+  let res = async_io.sleep_ms(1).await
+  assert(res == (), "sleep returns unit")
+}
+"#;
+    let ok_diags = check_source("async_ok.vt", ok);
+    assert!(ok_diags.is_empty(), "expected 0 diagnostics, got: {ok_diags:?}");
+
+    let bad = r#"
+module test::async_bad
+
+async fn delayed() -> Int {
+  10
+}
+
+fn bad_sync() -> Int {
+  let x = delayed().await
+  let y = async_io.sleep_ms(5)
+  let _u = 42.await
+  x
+}
+"#;
+    let bad_diags = check_source("async_bad.vt", bad);
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("`.await` is only allowed inside `async fn`")),
+        "expected E2003 for await outside async fn, got: {bad_diags:?}"
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2001" && d.message.contains("async.io")),
+        "expected E2001 for missing async.io effect, got: {bad_diags:?}"
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("`.await` requires `Future<_>`")),
+        "expected E2003 for awaiting Int, got: {bad_diags:?}"
+    );
+}

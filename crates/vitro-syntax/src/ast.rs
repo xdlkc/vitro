@@ -21,6 +21,8 @@ pub enum Item {
     TypeAlias(TypeAliasDecl),
     Struct(StructDecl),
     Enum(EnumDecl),
+    Trait(TraitDecl),
+    Impl(ImplDecl),
     Function(FnDecl),
     Test(TestDecl),
     Mock(MockDecl),
@@ -34,6 +36,8 @@ impl Item {
             Item::TypeAlias(t) => t.span,
             Item::Struct(s) => s.span,
             Item::Enum(e) => e.span,
+            Item::Trait(tr) => tr.span,
+            Item::Impl(im) => im.span,
             Item::Function(f) => f.span,
             Item::Test(t) => t.span,
             Item::Mock(m) => m.span,
@@ -136,10 +140,47 @@ pub enum VariantKind {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct FnDecl {
+pub struct TraitDecl {
     pub is_pub: bool,
     pub name: String,
+    pub methods: Vec<TraitMethod>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TraitMethod {
+    pub is_async: bool,
+    pub name: String,
+    pub has_self: bool,
+    pub params: Vec<Param>,
+    pub return_type: Option<TypeExpr>,
+    pub effects: Vec<EffectRef>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImplDecl {
+    pub trait_name: Option<Vec<String>>,
+    pub target_type: TypeExpr,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TypeBound {
+    pub param: String,
+    pub traits: Vec<Vec<String>>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FnDecl {
+    pub is_pub: bool,
+    pub is_async: bool,
+    pub has_self: bool,
+    pub name: String,
     pub type_params: Vec<String>,
+    pub type_bounds: Vec<TypeBound>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub effects: Vec<EffectRef>,
@@ -282,6 +323,7 @@ pub enum ExprKind {
     },
     ListLit(Vec<Expr>),
     Try(Box<Expr>),
+    Await(Box<Expr>),
     Closure {
         params: Vec<ClosureParam>,
         body: Box<Expr>,

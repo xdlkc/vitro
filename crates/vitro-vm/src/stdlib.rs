@@ -1,7 +1,11 @@
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 use std::fmt::Write as _;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
+use std::time::{Duration, Instant};
 
 use vitro_syntax::Span;
 
@@ -108,6 +112,18 @@ pub fn is_builtin_cap_method(cap: &str, method: &str) -> bool {
             | ("env", "args" | "get")
             | ("hash", "sha256")
             | ("task", "sleep_ms" | "spawn" | "parallel_map")
+            | (
+                "async_io",
+                "sleep_ms"
+                    | "yield_now"
+                    | "read_text"
+                    | "write_text"
+                    | "http_get"
+                    | "http_serve"
+                    | "join_all"
+                    | "race"
+                    | "block_on"
+            )
     )
 }
 
@@ -241,6 +257,442 @@ where
         return Ok(Err(io_err));
     }
 
+    Ok(Ok(served))
+}
+
+struct TimerEntry {
+    deadline: Instant,
+    seq: u64,
+    cb: Box<dyn FnOnce() + Send>,
+}
+
+impl PartialEq for TimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for TimerEntry {}
+
+impl PartialOrd for TimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for TimerEntry {
+    fn cmp(&self, other: &Self) -> Ordering {
+        // Reverse ordering so BinaryHeap behaves as a min-heap on (deadline, seq).
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct TimerReactor {
+    inner: Arc<(Mutex<BinaryHeap<TimerEntry>>, Condvar)>,
+    next_seq: AtomicU64,
+}
+
+impl TimerReactor {
+    fn global() -> &'static Self {
+        static REACTOR: OnceLock<TimerReactor> = OnceLock::new();
+        REACTOR.get_or_init(|| {
+            let inner = Arc::new((Mutex::new(BinaryHeap::<TimerEntry>::new()), Condvar::new()));
+            let bg = Arc::clone(&inner);
+            std::thread::Builder::new()
+                .name("vitro-timer-reactor".to_string())
+                .spawn(move || {
+                    let (lock, cvar) = &*bg;
+                    loop {
+                        let due_cbs = {
+                            let mut heap = lock.lock().unwrap_or_else(|p| p.into_inner());
+                            loop {
+                                let now = Instant::now();
+                                if let Some(top) = heap.peek() {
+                                    if top.deadline <= now {
+                                        let mut ready = Vec::new();
+                                        while let Some(item) = heap.peek() {
+                                            if item.deadline <= now {
+                                                ready.push(heap.pop().unwrap().cb);
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        break ready;
+                                    } else {
+                                        let wait_dur = top.deadline.saturating_duration_since(now);
+                                        let (guard, _) = cvar
+                                            .wait_timeout(heap, wait_dur)
+                                            .unwrap_or_else(|p| p.into_inner());
+                                        heap = guard;
+                                    }
+                                } else {
+                                    heap = cvar.wait(heap).unwrap_or_else(|p| p.into_inner());
+                                }
+                            }
+                        };
+                        for cb in due_cbs {
+                            cb();
+                        }
+                    }
+                })
+                .expect("spawn vitro timer reactor");
+            TimerReactor {
+                inner,
+                next_seq: AtomicU64::new(1),
+            }
+        })
+    }
+
+    fn schedule_ms<F>(&self, ms: i64, cb: F)
+    where
+        F: FnOnce() + Send + 'static,
+    {
+        if ms <= 0 {
+            cb();
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(ms as u64);
+        let seq = self.next_seq.fetch_add(1, AtomicOrdering::Relaxed);
+        let (lock, cvar) = &*self.inner;
+        let mut heap = lock.lock().unwrap_or_else(|p| p.into_inner());
+        heap.push(TimerEntry {
+            deadline,
+            seq,
+            cb: Box::new(cb),
+        });
+        cvar.notify_one();
+    }
+}
+
+pub fn schedule_timer_ms<F>(ms: i64, cb: F)
+where
+    F: FnOnce() + Send + 'static,
+{
+    TimerReactor::global().schedule_ms(ms, cb);
+}
+
+pub fn async_http_get_nonblocking(url: &str) -> Result<String, String> {
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("async_io.http_get only supports http:// URLs, got `{url}`"))?;
+    let (host_port, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if host_port.is_empty() {
+        return Err(format!("invalid URL `{url}`"));
+    }
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut stream = loop {
+        match TcpStream::connect(&addr) {
+            Ok(s) => break s,
+            Err(e) if Instant::now() < deadline && e.kind() == ErrorKind::ConnectionRefused => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(format!("connect `{addr}` failed: {e}")),
+        }
+    };
+    stream
+        .set_nonblocking(true)
+        .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+
+    let req = format!("GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n");
+    let req_bytes = req.as_bytes();
+    let mut written = 0usize;
+    while written < req_bytes.len() {
+        match stream.write(&req_bytes[written..]) {
+            Ok(0) => return Err("unexpected EOF writing HTTP request".to_string()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("timed out writing HTTP request".to_string());
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            Err(e) => return Err(format!("write HTTP request failed: {e}")),
+        }
+    }
+
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err("timed out reading HTTP response".to_string());
+                }
+                std::thread::sleep(Duration::from_micros(250));
+            }
+            Err(e) => return Err(format!("read HTTP response failed: {e}")),
+        }
+    }
+
+    let text = String::from_utf8_lossy(&raw);
+    if let Some(pos) = text.find("\r\n\r\n") {
+        Ok(text[pos + 4..].to_string())
+    } else if let Some(pos) = text.find("\n\n") {
+        Ok(text[pos + 2..].to_string())
+    } else {
+        Ok(text.into_owned())
+    }
+}
+
+pub fn bind_async_http_listener(port: i64, max_requests: i64) -> Result<TcpListener, String> {
+    if !(1..=65535).contains(&port) {
+        return Err(format!("invalid port {port} (must be 1..=65535)"));
+    }
+    if max_requests < 0 {
+        return Err(format!(
+            "invalid max_requests {max_requests} (must be >= 0)"
+        ));
+    }
+    let listener = TcpListener::bind(("127.0.0.1", port as u16))
+        .map_err(|e| format!("failed to bind 127.0.0.1:{port}: {e}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("failed to set non-blocking listener: {e}"))?;
+    Ok(listener)
+}
+
+enum AsyncConn {
+    Reading {
+        stream: TcpStream,
+        buf: Vec<u8>,
+    },
+    Handling {
+        stream: TcpStream,
+        rx: mpsc::Receiver<Result<Result<String, String>, RuntimeError>>,
+    },
+    Writing {
+        stream: TcpStream,
+        resp: Vec<u8>,
+        written: usize,
+    },
+}
+
+pub fn run_async_http_server<F, H>(
+    listener: TcpListener,
+    max_requests: i64,
+    span: Span,
+    mut make_worker: F,
+) -> Result<Result<i64, String>, RuntimeError>
+where
+    F: FnMut() -> H,
+    H: FnOnce(String, String) -> Result<String, RuntimeError> + Send + 'static,
+{
+    if max_requests == 0 {
+        return Ok(Ok(0));
+    }
+
+    let max_req = max_requests as usize;
+    let mut accepted = 0usize;
+    let mut served = 0i64;
+    let mut first_rt_err: Option<RuntimeError> = None;
+    let mut first_io_err: Option<String> = None;
+    let mut conns: Vec<AsyncConn> = Vec::new();
+    let mut tmp = [0u8; 2048];
+
+    while accepted < max_req || !conns.is_empty() {
+        let mut progressed = false;
+
+        while accepted < max_req {
+            match listener.accept() {
+                Ok((stream, _)) => {
+                    progressed = true;
+                    if let Err(e) = stream.set_nonblocking(true) {
+                        if first_io_err.is_none() {
+                            first_io_err = Some(format!("set_nonblocking failed: {e}"));
+                        }
+                        accepted += 1;
+                        continue;
+                    }
+                    conns.push(AsyncConn::Reading {
+                        stream,
+                        buf: Vec::new(),
+                    });
+                    accepted += 1;
+                }
+                Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    if first_io_err.is_none() {
+                        first_io_err = Some(format!("accept failed: {e}"));
+                    }
+                    accepted = max_req;
+                    break;
+                }
+            }
+        }
+
+        let mut next_conns = Vec::with_capacity(conns.len());
+        for conn in conns {
+            match conn {
+                AsyncConn::Reading { mut stream, mut buf } => {
+                    let mut done_reading = false;
+                    let mut io_failed = false;
+                    loop {
+                        match stream.read(&mut tmp) {
+                            Ok(0) => {
+                                done_reading = true;
+                                progressed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                progressed = true;
+                                buf.extend_from_slice(&tmp[..n]);
+                                if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                    || buf.windows(2).any(|w| w == b"\n\n")
+                                    || buf.len() >= 65536
+                                {
+                                    done_reading = true;
+                                    break;
+                                }
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                if first_io_err.is_none() {
+                                    first_io_err = Some(format!("read failed: {e}"));
+                                }
+                                io_failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if io_failed {
+                        continue;
+                    }
+                    if done_reading {
+                        let req_text = String::from_utf8_lossy(&buf);
+                        let first_line = req_text.lines().next().unwrap_or("").trim();
+                        let mut parts = first_line.split_whitespace();
+                        let method = parts.next().unwrap_or("GET").to_string();
+                        let path = parts.next().unwrap_or("/").to_string();
+                        let worker = make_worker();
+                        let (tx, rx) = mpsc::channel();
+                        std::thread::spawn(move || {
+                            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                worker(method, path)
+                            }));
+                            let mapped = match res {
+                                Ok(Ok(body)) => Ok(Ok(body)),
+                                Ok(Err(rt_err)) => Err(rt_err),
+                                Err(_) => Err(RuntimeError::with_span(
+                                    RuntimeErrorKind::ControlFlowError,
+                                    "async_io.http_serve worker panicked",
+                                    span,
+                                )),
+                            };
+                            let _ = tx.send(mapped);
+                        });
+                        next_conns.push(AsyncConn::Handling { stream, rx });
+                    } else {
+                        next_conns.push(AsyncConn::Reading { stream, buf });
+                    }
+                }
+                AsyncConn::Handling { stream, rx } => match rx.try_recv() {
+                    Ok(Ok(Ok(body))) => {
+                        progressed = true;
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .into_bytes();
+                        next_conns.push(AsyncConn::Writing {
+                            stream,
+                            resp,
+                            written: 0,
+                        });
+                    }
+                    Ok(Ok(Err(io_err))) => {
+                        progressed = true;
+                        if first_io_err.is_none() {
+                            first_io_err = Some(io_err);
+                        }
+                    }
+                    Ok(Err(rt_err)) => {
+                        progressed = true;
+                        if first_rt_err.is_none() {
+                            first_rt_err = Some(rt_err);
+                        }
+                    }
+                    Err(mpsc::TryRecvError::Empty) => {
+                        next_conns.push(AsyncConn::Handling { stream, rx });
+                    }
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        progressed = true;
+                        if first_rt_err.is_none() {
+                            first_rt_err = Some(RuntimeError::with_span(
+                                RuntimeErrorKind::ControlFlowError,
+                                "async_io.http_serve worker channel disconnected",
+                                span,
+                            ));
+                        }
+                    }
+                },
+                AsyncConn::Writing {
+                    mut stream,
+                    resp,
+                    mut written,
+                } => {
+                    let mut finished = false;
+                    let mut failed = false;
+                    while written < resp.len() {
+                        match stream.write(&resp[written..]) {
+                            Ok(0) => {
+                                failed = true;
+                                break;
+                            }
+                            Ok(n) => {
+                                progressed = true;
+                                written += n;
+                            }
+                            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                if first_io_err.is_none() {
+                                    first_io_err = Some(format!("write failed: {e}"));
+                                }
+                                failed = true;
+                                break;
+                            }
+                        }
+                    }
+                    if written >= resp.len() {
+                        let _ = stream.flush();
+                        served += 1;
+                        finished = true;
+                    }
+                    if !finished && !failed {
+                        next_conns.push(AsyncConn::Writing {
+                            stream,
+                            resp,
+                            written,
+                        });
+                    }
+                }
+            }
+        }
+        conns = next_conns;
+        if !progressed && (accepted < max_req || !conns.is_empty()) {
+            std::thread::sleep(Duration::from_micros(250));
+        }
+    }
+
+    if let Some(err) = first_rt_err {
+        return Err(err);
+    }
+    if let Some(err) = first_io_err {
+        return Ok(Err(err));
+    }
     Ok(Ok(served))
 }
 

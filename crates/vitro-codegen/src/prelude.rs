@@ -10,14 +10,15 @@ pub const PRELUDE_HEADER: &str = r#"#![allow(
     non_camel_case_types
 )]
 
-use std::collections::{BTreeMap, VecDeque};
-use std::io::{Read, Write};
+use std::cmp::Ordering as CmpOrdering;
+use std::collections::{BTreeMap, BinaryHeap, VecDeque};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub trait VitroLen {
     fn __vt_len(&self) -> i64;
@@ -171,6 +172,236 @@ pub fn __vt_list_fold<T: Clone, U>(
 
 static __VITRO_NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static __VITRO_NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+static __VITRO_NEXT_FUTURE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct __VitroFutureState<T> {
+    result: Option<T>,
+    listeners: Vec<Box<dyn FnOnce(&T) + Send>>,
+}
+
+pub struct VitroFuture<T> {
+    id: u64,
+    inner: Arc<(Mutex<__VitroFutureState<T>>, Condvar)>,
+}
+
+impl<T> Clone for VitroFuture<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for VitroFuture<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VitroFuture").field("id", &self.id).finish()
+    }
+}
+
+impl<T> PartialEq for VitroFuture<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T> VitroFuture<T> {
+    pub fn __pending() -> Self {
+        Self {
+            id: __VITRO_NEXT_FUTURE_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(__VitroFutureState {
+                    result: None,
+                    listeners: Vec::new(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn __ready(val: T) -> Self {
+        Self {
+            id: __VITRO_NEXT_FUTURE_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(__VitroFutureState {
+                    result: Some(val),
+                    listeners: Vec::new(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.result.is_some()
+    }
+}
+
+impl<T: Clone + Send + 'static> VitroFuture<T> {
+    pub fn __resolve(&self, val: T) {
+        let (lock, cv) = &*self.inner;
+        let listeners = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if state.result.is_some() {
+                return;
+            }
+            let listeners = std::mem::take(&mut state.listeners);
+            state.result = Some(val.clone());
+            listeners
+        };
+        cv.notify_all();
+        for cb in listeners {
+            cb(&val);
+        }
+    }
+
+    pub fn __spawn<F>(f: F) -> Self
+    where
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let fut = Self::__pending();
+        let fut_bg = fut.clone();
+        std::thread::spawn(move || {
+            let val = f();
+            fut_bg.__resolve(val);
+        });
+        fut
+    }
+
+    pub fn __on_ready<F>(&self, cb: F)
+    where
+        F: FnOnce(&T) + Send + 'static,
+    {
+        let (lock, _) = &*self.inner;
+        let ready = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(ref v) = state.result {
+                Some(v.clone())
+            } else {
+                state.listeners.push(Box::new(cb));
+                return;
+            }
+        };
+        if let Some(v) = ready {
+            cb(&v);
+        }
+    }
+}
+
+impl<T: Clone> VitroFuture<T> {
+    pub fn __vt_await(&self) -> T {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(ref v) = state.result {
+                return v.clone();
+            }
+            state = cv.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+}
+
+struct __VitroTimerEntry {
+    deadline: Instant,
+    seq: u64,
+    cb: Box<dyn FnOnce() + Send>,
+}
+
+impl PartialEq for __VitroTimerEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.deadline == other.deadline && self.seq == other.seq
+    }
+}
+
+impl Eq for __VitroTimerEntry {}
+
+impl PartialOrd for __VitroTimerEntry {
+    fn partial_cmp(&self, other: &Self) -> Option<CmpOrdering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for __VitroTimerEntry {
+    fn cmp(&self, other: &Self) -> CmpOrdering {
+        other
+            .deadline
+            .cmp(&self.deadline)
+            .then_with(|| other.seq.cmp(&self.seq))
+    }
+}
+
+struct __VitroTimerReactor {
+    inner: Arc<(Mutex<BinaryHeap<__VitroTimerEntry>>, Condvar)>,
+    next_seq: AtomicU64,
+}
+
+impl __VitroTimerReactor {
+    fn global() -> &'static Self {
+        static REACTOR: OnceLock<__VitroTimerReactor> = OnceLock::new();
+        REACTOR.get_or_init(|| {
+            let inner = Arc::new((Mutex::new(BinaryHeap::<__VitroTimerEntry>::new()), Condvar::new()));
+            let bg = Arc::clone(&inner);
+            std::thread::spawn(move || {
+                let (lock, cv) = &*bg;
+                loop {
+                    let due = {
+                        let mut heap = lock.lock().unwrap_or_else(|p| p.into_inner());
+                        loop {
+                            let now = Instant::now();
+                            if let Some(top) = heap.peek() {
+                                if top.deadline <= now {
+                                    let mut ready = Vec::new();
+                                    while let Some(item) = heap.peek() {
+                                        if item.deadline <= now {
+                                            ready.push(heap.pop().unwrap().cb);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    break ready;
+                                } else {
+                                    let wait = top.deadline.saturating_duration_since(now);
+                                    let (g, _) = cv
+                                        .wait_timeout(heap, wait)
+                                        .unwrap_or_else(|p| p.into_inner());
+                                    heap = g;
+                                }
+                            } else {
+                                heap = cv.wait(heap).unwrap_or_else(|p| p.into_inner());
+                            }
+                        }
+                    };
+                    for cb in due {
+                        cb();
+                    }
+                }
+            });
+            Self {
+                inner,
+                next_seq: AtomicU64::new(1),
+            }
+        })
+    }
+
+    fn schedule_ms<F: FnOnce() + Send + 'static>(&self, ms: i64, cb: F) {
+        if ms <= 0 {
+            cb();
+            return;
+        }
+        let deadline = Instant::now() + Duration::from_millis(ms as u64);
+        let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let (lock, cv) = &*self.inner;
+        let mut heap = lock.lock().unwrap_or_else(|p| p.into_inner());
+        heap.push(__VitroTimerEntry {
+            deadline,
+            seq,
+            cb: Box::new(cb),
+        });
+        cv.notify_one();
+    }
+}
 
 pub fn __vitro_panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
     if let Some(s) = payload.downcast_ref::<&str>() {
@@ -374,6 +605,17 @@ pub fn builtin_capability_methods(cap: &str) -> Option<&'static [&'static str]> 
         "env" => Some(&["args", "get"]),
         "hash" => Some(&["sha256"]),
         "task" => Some(&["sleep_ms", "spawn", "parallel_map"]),
+        "async_io" => Some(&[
+            "sleep_ms",
+            "yield_now",
+            "read_text",
+            "write_text",
+            "http_get",
+            "http_serve",
+            "join_all",
+            "race",
+            "block_on",
+        ]),
         _ => None,
     }
 }
@@ -1092,4 +1334,381 @@ pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
             .into_iter()
             .map(|slot| slot.expect("parallel_map slot populated"))
             .collect()
+    }"#;
+
+pub const BUILTIN_CAP_ASYNC_IO_BODY: &str = r#"    pub fn sleep_ms(ms: i64) -> VitroFuture<()> {
+        if ms <= 0 {
+            return VitroFuture::__ready(());
+        }
+        let fut = VitroFuture::__pending();
+        let fut_bg = fut.clone();
+        __VitroTimerReactor::global().schedule_ms(ms, move || {
+            fut_bg.__resolve(());
+        });
+        fut
+    }
+
+    pub fn yield_now() -> VitroFuture<()> {
+        std::thread::yield_now();
+        VitroFuture::__ready(())
+    }
+
+    pub fn read_text(path: String) -> VitroFuture<Result<String, String>> {
+        VitroFuture::__spawn(move || std::fs::read_to_string(&path).map_err(|e| e.to_string()))
+    }
+
+    pub fn write_text(path: String, content: String) -> VitroFuture<Result<(), String>> {
+        VitroFuture::__spawn(move || {
+            std::fs::write(&path, content.as_bytes()).map_err(|e| e.to_string())
+        })
+    }
+
+    pub fn http_get(url: String) -> VitroFuture<Result<String, String>> {
+        VitroFuture::__spawn(move || {
+            let rest = url
+                .strip_prefix("http://")
+                .ok_or_else(|| "only http:// URLs are supported".to_string())?;
+            let (authority, path) = match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/"),
+            };
+            if authority.is_empty() {
+                return Err("missing host in URL".to_string());
+            }
+            let addr = if authority.contains(':') {
+                authority.to_string()
+            } else {
+                format!("{}:80", authority)
+            };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut stream = loop {
+                match TcpStream::connect(&addr) {
+                    Ok(s) => break s,
+                    Err(e)
+                        if Instant::now() < deadline
+                            && e.kind() == ErrorKind::ConnectionRefused =>
+                    {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            };
+            stream.set_nonblocking(true).map_err(|e| e.to_string())?;
+            let req = format!(
+                "GET {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
+                path, authority
+            );
+            let req_bytes = req.as_bytes();
+            let mut written = 0usize;
+            while written < req_bytes.len() {
+                match stream.write(&req_bytes[written..]) {
+                    Ok(0) => return Err("unexpected EOF writing HTTP request".to_string()),
+                    Ok(n) => written += n,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("timed out writing HTTP request".to_string());
+                        }
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err("timed out reading HTTP response".to_string());
+                        }
+                        std::thread::sleep(Duration::from_micros(250));
+                    }
+                    Err(e) => return Err(e.to_string()),
+                }
+            }
+            let text = String::from_utf8_lossy(&raw);
+            if let Some(pos) = text.find("\r\n\r\n") {
+                Ok(text[pos + 4..].to_string())
+            } else if let Some(pos) = text.find("\n\n") {
+                Ok(text[pos + 2..].to_string())
+            } else {
+                Ok(text.into_owned())
+            }
+        })
+    }
+
+    enum __VtAsyncConn {
+        Reading {
+            stream: TcpStream,
+            buf: Vec<u8>,
+        },
+        Handling {
+            stream: TcpStream,
+            rx: mpsc::Receiver<Result<String, String>>,
+        },
+        Writing {
+            stream: TcpStream,
+            resp: Vec<u8>,
+            written: usize,
+        },
+    }
+
+    pub fn http_serve(
+        port: i64,
+        max_requests: i64,
+        handler: std::sync::Arc<dyn Fn(String, String) -> String + Send + Sync>,
+    ) -> VitroFuture<Result<i64, String>> {
+        if !(1..=65535).contains(&port) {
+            return VitroFuture::__ready(Err(format!("invalid port: {}", port)));
+        }
+        if max_requests < 0 {
+            return VitroFuture::__ready(Err(format!("invalid max_requests: {}", max_requests)));
+        }
+        let listener = match TcpListener::bind(format!("127.0.0.1:{}", port)) {
+            Ok(l) => l,
+            Err(e) => return VitroFuture::__ready(Err(e.to_string())),
+        };
+        if let Err(e) = listener.set_nonblocking(true) {
+            return VitroFuture::__ready(Err(e.to_string()));
+        }
+        if max_requests == 0 {
+            return VitroFuture::__ready(Ok(0));
+        }
+
+        VitroFuture::__spawn(move || {
+            let max_req = max_requests as usize;
+            let mut accepted = 0usize;
+            let mut served = 0i64;
+            let mut first_err: Option<String> = None;
+            let mut conns: Vec<__VtAsyncConn> = Vec::new();
+            let mut tmp = [0u8; 2048];
+
+            while accepted < max_req || !conns.is_empty() {
+                let mut progressed = false;
+                while accepted < max_req {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            progressed = true;
+                            if let Err(e) = stream.set_nonblocking(true) {
+                                if first_err.is_none() {
+                                    first_err = Some(e.to_string());
+                                }
+                                accepted += 1;
+                                continue;
+                            }
+                            conns.push(__VtAsyncConn::Reading {
+                                stream,
+                                buf: Vec::new(),
+                            });
+                            accepted += 1;
+                        }
+                        Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some(e.to_string());
+                            }
+                            accepted = max_req;
+                            break;
+                        }
+                    }
+                }
+
+                let mut next_conns = Vec::with_capacity(conns.len());
+                for conn in conns {
+                    match conn {
+                        __VtAsyncConn::Reading { mut stream, mut buf } => {
+                            let mut done = false;
+                            let mut failed = false;
+                            loop {
+                                match stream.read(&mut tmp) {
+                                    Ok(0) => {
+                                        done = true;
+                                        progressed = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        progressed = true;
+                                        buf.extend_from_slice(&tmp[..n]);
+                                        if buf.windows(4).any(|w| w == b"\r\n\r\n")
+                                            || buf.windows(2).any(|w| w == b"\n\n")
+                                            || buf.len() >= 65536
+                                        {
+                                            done = true;
+                                            break;
+                                        }
+                                    }
+                                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e.to_string());
+                                        }
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if failed {
+                                continue;
+                            }
+                            if done {
+                                let req_text = String::from_utf8_lossy(&buf);
+                                let first_line = req_text.lines().next().unwrap_or("").trim();
+                                let mut parts = first_line.split_whitespace();
+                                let method = parts.next().unwrap_or("GET").to_string();
+                                let path = parts.next().unwrap_or("/").to_string();
+                                let h = Arc::clone(&handler);
+                                let (tx, rx) = mpsc::channel();
+                                std::thread::spawn(move || {
+                                    let res = catch_unwind(AssertUnwindSafe(|| h(method, path)))
+                                        .map_err(__vitro_panic_payload_to_string);
+                                    let _ = tx.send(res);
+                                });
+                                next_conns.push(__VtAsyncConn::Handling { stream, rx });
+                            } else {
+                                next_conns.push(__VtAsyncConn::Reading { stream, buf });
+                            }
+                        }
+                        __VtAsyncConn::Handling { stream, rx } => match rx.try_recv() {
+                            Ok(Ok(body)) => {
+                                progressed = true;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                )
+                                .into_bytes();
+                                next_conns.push(__VtAsyncConn::Writing {
+                                    stream,
+                                    resp,
+                                    written: 0,
+                                });
+                            }
+                            Ok(Err(e)) => {
+                                progressed = true;
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                            }
+                            Err(mpsc::TryRecvError::Empty) => {
+                                next_conns.push(__VtAsyncConn::Handling { stream, rx });
+                            }
+                            Err(mpsc::TryRecvError::Disconnected) => {
+                                progressed = true;
+                                if first_err.is_none() {
+                                    first_err = Some("http_serve handler disconnected".to_string());
+                                }
+                            }
+                        },
+                        __VtAsyncConn::Writing {
+                            mut stream,
+                            resp,
+                            mut written,
+                        } => {
+                            let mut finished = false;
+                            let mut failed = false;
+                            while written < resp.len() {
+                                match stream.write(&resp[written..]) {
+                                    Ok(0) => {
+                                        failed = true;
+                                        break;
+                                    }
+                                    Ok(n) => {
+                                        progressed = true;
+                                        written += n;
+                                    }
+                                    Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+                                    Err(e) => {
+                                        if first_err.is_none() {
+                                            first_err = Some(e.to_string());
+                                        }
+                                        failed = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if written >= resp.len() {
+                                let _ = stream.flush();
+                                served += 1;
+                                finished = true;
+                            }
+                            if !finished && !failed {
+                                next_conns.push(__VtAsyncConn::Writing {
+                                    stream,
+                                    resp,
+                                    written,
+                                });
+                            }
+                        }
+                    }
+                }
+                conns = next_conns;
+                if !progressed && (accepted < max_req || !conns.is_empty()) {
+                    std::thread::sleep(Duration::from_micros(250));
+                }
+            }
+
+            if let Some(err) = first_err {
+                Err(err)
+            } else {
+                Ok(served)
+            }
+        })
+    }
+
+    pub fn join_all<T: Clone + Send + 'static>(
+        futures: Vec<VitroFuture<T>>,
+    ) -> VitroFuture<Vec<T>> {
+        if futures.is_empty() {
+            return VitroFuture::__ready(Vec::new());
+        }
+        let out = VitroFuture::__pending();
+        let count = futures.len();
+        let state = Arc::new(Mutex::new((count, (0..count).map(|_| None).collect::<Vec<Option<T>>>())));
+        for (idx, f) in futures.into_iter().enumerate() {
+            let state_c = Arc::clone(&state);
+            let out_c = out.clone();
+            f.__on_ready(move |val| {
+                let done = {
+                    let mut guard = state_c.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.1[idx] = Some(val.clone());
+                    guard.0 -= 1;
+                    if guard.0 == 0 {
+                        Some(std::mem::take(&mut guard.1))
+                    } else {
+                        None
+                    }
+                };
+                if let Some(slots) = done {
+                    let vals: Vec<T> = slots.into_iter().map(|s| s.unwrap()).collect();
+                    out_c.__resolve(vals);
+                }
+            });
+        }
+        out
+    }
+
+    pub fn race<T: Clone + Send + 'static>(
+        futures: Vec<VitroFuture<T>>,
+    ) -> VitroFuture<Result<T, String>> {
+        if futures.is_empty() {
+            return VitroFuture::__ready(Err("async_io.race called with empty list".to_string()));
+        }
+        let out = VitroFuture::__pending();
+        let claimed = Arc::new(AtomicBool::new(false));
+        for f in futures {
+            let claimed_c = Arc::clone(&claimed);
+            let out_c = out.clone();
+            f.__on_ready(move |val| {
+                if !claimed_c.swap(true, Ordering::AcqRel) {
+                    out_c.__resolve(Ok(val.clone()));
+                }
+            });
+        }
+        out
+    }
+
+    pub fn block_on<T: Clone + Send + 'static>(future: VitroFuture<T>) -> T {
+        future.__vt_await()
     }"#;

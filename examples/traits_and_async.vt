@@ -1,0 +1,122 @@
+module demo::traits_and_async
+
+// Trait interface for types that can summarize themselves cleanly.
+pub trait Summarizable {
+  fn label(self) -> String
+  fn score(self, boost: Int) -> Int
+}
+
+// Async trait interface declaring explicit async.io capability effect.
+pub trait AsyncFetcher {
+  async fn fetch(self, key: String) -> Result<String, String> effects [async.io]
+}
+
+pub struct ServiceEvent {
+  service: String,
+  latency_ms: Int,
+}
+
+impl Summarizable for ServiceEvent {
+  fn label(self) -> String {
+    self.service + "(" + to_string(self.latency_ms) + "ms)"
+  }
+  fn score(self, boost: Int) -> Int {
+    self.latency_ms + boost
+  }
+}
+
+impl Summarizable for Int {
+  fn label(self) -> String {
+    "code#" + to_string(self)
+  }
+  fn score(self, boost: Int) -> Int {
+    self + boost
+  }
+}
+
+impl ServiceEvent {
+  pub fn is_fast(self, budget_ms: Int) -> Bool {
+    self.latency_ms <= budget_ms
+  }
+}
+
+pub struct TimedWorker {
+  delay_ms: Int,
+  tag: String,
+}
+
+impl AsyncFetcher for TimedWorker {
+  async fn fetch(self, key: String) -> Result<String, String>
+    effects [async.io] {
+    async_io.sleep_ms(self.delay_ms).await
+    Ok(self.tag + ":" + key)
+  }
+}
+
+pub fn render_summary<T: Summarizable>(item: T, boost: Int) -> String {
+  item.label() + " -> " + to_string(item.score(boost))
+}
+
+async fn run_async_batch() -> Result<String, String> effects [async.io] {
+  let w1 = TimedWorker { delay_ms: 5, tag: "alpha" }
+  let w2 = TimedWorker { delay_ms: 5, tag: "beta" }
+  let joined = async_io.join_all([w1.fetch("k1"), w2.fetch("k2")]).await
+  let first = joined[0]?
+  let second = joined[1]?
+  let fast = TimedWorker { delay_ms: 5, tag: "fast" }
+  let slow = TimedWorker { delay_ms: 300, tag: "slow" }
+  let winner = async_io.race([slow.fetch("w"), fast.fetch("w")]).await??
+  Ok(first + "+" + second + "|winner=" + winner)
+}
+
+async fn main() -> Result<Unit, String> effects [async.io, io.write] {
+  let ev = ServiceEvent { service: "auth-gw", latency_ms: 12 }
+  io.println("summary=" + render_summary(ev, 8))
+  io.println("primitive=" + render_summary(200, 1))
+  io.println("fast=" + to_string(ev.is_fast(20)))
+  let _ = async_io.write_text("/tmp/vitro_traits_async_demo.txt", "async-file-ok").await?
+  let file_text = async_io.read_text("/tmp/vitro_traits_async_demo.txt").await?
+  io.println("file=" + file_text)
+  let batch = run_async_batch().await?
+  io.println("batch=" + batch)
+  let srv = async_io.http_serve(18765, 2, |method, path| method + ":" + path)
+  let r1 = async_io.http_get("http://127.0.0.1:18765/health").await?
+  let r2 = async_io.http_get("http://127.0.0.1:18765/ready").await?
+  let served = srv.await?
+  io.println("http=" + r1 + "," + r2 + "(" + to_string(served) + ")")
+  Ok(())
+}
+
+test "traits and bounded generics summarize structs and primitives" {
+  let ev = ServiceEvent { service: "edge", latency_ms: 7 }
+  assert(render_summary(ev, 3) == "edge(7ms) -> 10", "struct trait summary matches")
+  assert(render_summary(50, 5) == "code#50 -> 55", "primitive Int trait summary matches")
+  assert(ev.is_fast(10), "inherent impl method works")
+}
+
+test "mock async_io tests async trait fetcher deterministically" {
+  mock async_io {
+    async fn sleep_ms(_ms: Int) -> Unit {
+      ()
+    }
+    async fn read_text(path: String) -> Result<String, String> {
+      Ok("mocked:" + path)
+    }
+  }
+  let worker = TimedWorker { delay_ms: 50, tag: "unit" }
+  let fetched = worker.fetch("cfg").await
+  let txt = async_io.read_text("app.env").await
+  assert(fetched == Ok("unit:cfg"), "async trait fetch resolves cleanly under mock")
+  assert(txt == Ok("mocked:app.env"), "mocked async_io.read_text resolves")
+}
+
+test "live async_io join_all and race resolve concurrently" {
+  let w1 = TimedWorker { delay_ms: 5, tag: "p1" }
+  let w2 = TimedWorker { delay_ms: 5, tag: "p2" }
+  let both = async_io.join_all([w1.fetch("a"), w2.fetch("b")]).await
+  assert(both == [Ok("p1:a"), Ok("p2:b")], "join_all preserves future order")
+  let slow = TimedWorker { delay_ms: 250, tag: "slow" }
+  let fast = TimedWorker { delay_ms: 5, tag: "fast" }
+  let first = async_io.race([slow.fetch("x"), fast.fetch("x")]).await
+  assert(first == Ok(Ok("fast:x")), "race returns fastest future")
+}

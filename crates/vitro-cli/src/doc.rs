@@ -7,7 +7,7 @@ use std::process::ExitCode;
 use vitro_check::{LoadedModule, LoadedProgram};
 use vitro_syntax::{
     CapabilityDecl, Comment, EffectRef, EnumDecl, Expr, FnDecl, Item, Param, StructDecl,
-    TypeAliasDecl, TypeExpr, VariantKind,
+    TraitDecl, TypeAliasDecl, TypeBound, TypeExpr, VariantKind,
 };
 
 use crate::load_program_for_cmd;
@@ -195,6 +195,7 @@ fn render_module_doc(lm: &LoadedModule) -> (String, usize) {
     let mut types = Vec::new();
     let mut structs = Vec::new();
     let mut enums = Vec::new();
+    let mut traits = Vec::new();
     let mut fns = Vec::new();
 
     let mut prev_end_line = lm.module.span.line;
@@ -206,13 +207,15 @@ fn render_module_doc(lm: &LoadedModule) -> (String, usize) {
             Item::TypeAlias(t) if t.is_pub => types.push((t, docs)),
             Item::Struct(s) if s.is_pub => structs.push((s, docs)),
             Item::Enum(e) if e.is_pub => enums.push((e, docs)),
+            Item::Trait(tr) if tr.is_pub => traits.push((tr, docs)),
             Item::Function(f) if f.is_pub => fns.push((f, docs)),
             _ => {}
         }
         prev_end_line = item_span.end_line;
     }
 
-    let total_pub = caps.len() + types.len() + structs.len() + enums.len() + fns.len();
+    let total_pub =
+        caps.len() + types.len() + structs.len() + enums.len() + traits.len() + fns.len();
     if total_pub == 0 {
         out.push_str("_No public items exported._\n");
         return (out, 0);
@@ -240,6 +243,12 @@ fn render_module_doc(lm: &LoadedModule) -> (String, usize) {
         out.push_str("## Enums\n\n");
         for (en, docs) in enums {
             render_enum_doc(&mut out, en, &docs);
+        }
+    }
+    if !traits.is_empty() {
+        out.push_str("## Traits\n\n");
+        for (tr, docs) in traits {
+            render_trait_doc(&mut out, tr, &docs);
         }
     }
     if !fns.is_empty() {
@@ -380,9 +389,39 @@ fn render_enum_doc(out: &mut String, en: &EnumDecl, docs: &str) {
     out.push_str("}\n```\n\n");
 }
 
+fn render_trait_doc(out: &mut String, tr: &TraitDecl, docs: &str) {
+    let _ = writeln!(out, "### `trait {}`\n", tr.name);
+    if !docs.is_empty() {
+        let _ = writeln!(out, "{docs}\n");
+    }
+    out.push_str("```vitro\n");
+    let _ = writeln!(out, "pub trait {} {{", tr.name);
+    for m in &tr.methods {
+        let async_kw = if m.is_async { "async " } else { "" };
+        let eff = format_effects_clause(&m.effects);
+        let mut param_parts = Vec::new();
+        if m.has_self {
+            param_parts.push("self".to_string());
+        }
+        for p in &m.params {
+            param_parts.push(format!("{}: {}", p.name, format_type(&p.ty)));
+        }
+        let _ = writeln!(
+            out,
+            "  {async_kw}fn {}({}){}{}",
+            m.name,
+            param_parts.join(", "),
+            format_ret(m.return_type.as_ref()),
+            eff
+        );
+    }
+    out.push_str("}\n```\n\n");
+}
+
 fn render_fn_doc(out: &mut String, source: &str, func: &FnDecl, docs: &str) {
-    let tp = format_type_params(&func.type_params);
-    let _ = writeln!(out, "### `fn {}{tp}`\n", func.name);
+    let async_kw = if func.is_async { "async " } else { "" };
+    let tp = format_type_params_with_bounds(&func.type_params, &func.type_bounds);
+    let _ = writeln!(out, "### `{async_kw}fn {}{tp}`\n", func.name);
     if !docs.is_empty() {
         let _ = writeln!(out, "{docs}\n");
     }
@@ -390,7 +429,7 @@ fn render_fn_doc(out: &mut String, source: &str, func: &FnDecl, docs: &str) {
     out.push_str("```vitro\n");
     let _ = writeln!(
         out,
-        "pub fn {}{}({}){}{}",
+        "pub {async_kw}fn {}{}({}){}{}",
         func.name,
         tp,
         format_params(&func.params),
@@ -437,6 +476,26 @@ fn format_type_params(params: &[String]) -> String {
     } else {
         format!("<{}>", params.join(", "))
     }
+}
+
+fn format_type_params_with_bounds(params: &[String], bounds: &[TypeBound]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let rendered: Vec<String> = params
+        .iter()
+        .map(|tp| {
+            if let Some(b) = bounds.iter().find(|b| &b.param == tp)
+                && !b.traits.is_empty()
+            {
+                let trs: Vec<String> = b.traits.iter().map(|segs| segs.join("::")).collect();
+                format!("{tp}: {}", trs.join(" + "))
+            } else {
+                tp.clone()
+            }
+        })
+        .collect();
+    format!("<{}>", rendered.join(", "))
 }
 
 fn format_type(ty: &TypeExpr) -> String {

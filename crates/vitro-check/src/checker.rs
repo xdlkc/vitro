@@ -41,9 +41,41 @@ struct EnumInfo {
 #[derive(Debug, Clone)]
 struct FnInfo {
     type_params: Vec<String>,
+    type_bounds: HashMap<String, Vec<String>>,
     params: Vec<(String, Ty)>,
     return_type: Ty,
     effects: Vec<(String, Span)>,
+}
+
+#[derive(Debug, Clone)]
+struct TraitMethodInfo {
+    is_async: bool,
+    has_self: bool,
+    params: Vec<(String, Ty)>,
+    return_type: Ty,
+    effects: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct TraitInfo {
+    methods: HashMap<String, TraitMethodInfo>,
+    method_order: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ImplMethodInfo {
+    is_async: bool,
+    has_self: bool,
+    params: Vec<(String, Ty)>,
+    return_type: Ty,
+    effects: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct ImplInfo {
+    trait_name: Option<String>,
+    target_type_key: String,
+    methods: HashMap<String, ImplMethodInfo>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +96,7 @@ enum TopSymbolKind {
     TypeAlias,
     Struct,
     Enum,
+    Trait,
     Function,
 }
 
@@ -80,9 +113,12 @@ struct ModuleExports {
     capabilities: HashMap<String, CapabilityInfo>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
+    traits: HashMap<String, TraitInfo>,
     functions: HashMap<String, FnInfo>,
     known_structs: HashMap<String, StructInfo>,
     known_enums: HashMap<String, EnumInfo>,
+    known_traits: HashMap<String, TraitInfo>,
+    impls: Vec<ImplInfo>,
 }
 
 pub fn check_module(file: &str, module: &Module) -> Vec<Diagnostic> {
@@ -166,12 +202,15 @@ struct Checker<'a> {
     capabilities: HashMap<String, CapabilityInfo>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
+    traits: HashMap<String, TraitInfo>,
     functions: HashMap<String, FnInfo>,
+    impls: Vec<ImplInfo>,
 
     imported_modules: HashMap<String, usize>,
     imported_exports: HashMap<usize, ModuleExports>,
     known_structs: HashMap<String, StructInfo>,
     known_enums: HashMap<String, EnumInfo>,
+    known_traits: HashMap<String, TraitInfo>,
 }
 
 impl<'a> Checker<'a> {
@@ -188,11 +227,14 @@ impl<'a> Checker<'a> {
             capabilities: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
+            traits: HashMap::new(),
             functions: HashMap::new(),
+            impls: Vec::new(),
             imported_modules: HashMap::new(),
             imported_exports: HashMap::new(),
             known_structs: HashMap::new(),
             known_enums: HashMap::new(),
+            known_traits: HashMap::new(),
         };
         checker.register_builtin_capabilities();
         checker
@@ -211,9 +253,12 @@ impl<'a> Checker<'a> {
             capabilities: self.capabilities.clone(),
             structs: self.structs.clone(),
             enums: self.enums.clone(),
+            traits: self.traits.clone(),
             functions: self.functions.clone(),
             known_structs: self.known_structs.clone(),
             known_enums: self.known_enums.clone(),
+            known_traits: self.known_traits.clone(),
+            impls: self.impls.clone(),
         }
     }
 
@@ -467,6 +512,104 @@ impl<'a> Checker<'a> {
                 methods: task_methods,
             },
         );
+
+        let mut async_io_methods = HashMap::new();
+        async_io_methods.insert(
+            "sleep_ms".to_string(),
+            cap_method(
+                vec![("ms", Ty::Int)],
+                Ty::Future(Box::new(Ty::Unit)),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "yield_now".to_string(),
+            cap_method(vec![], Ty::Future(Box::new(Ty::Unit)), vec!["async.io"]),
+        );
+        async_io_methods.insert(
+            "read_text".to_string(),
+            cap_method(
+                vec![("path", Ty::String)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::String),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "write_text".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("content", Ty::String)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Unit),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "http_get".to_string(),
+            cap_method(
+                vec![("url", Ty::String)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::String),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "http_serve".to_string(),
+            cap_method(
+                vec![
+                    ("port", Ty::Int),
+                    ("max_requests", Ty::Int),
+                    (
+                        "handler",
+                        Ty::Fn(vec![Ty::String, Ty::String], Box::new(Ty::String)),
+                    ),
+                ],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Int),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "join_all".to_string(),
+            cap_method(
+                vec![("futures", Ty::List(Box::new(Ty::Future(Box::new(Ty::Unknown)))))],
+                Ty::Future(Box::new(Ty::List(Box::new(Ty::Unknown)))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "race".to_string(),
+            cap_method(
+                vec![("futures", Ty::List(Box::new(Ty::Future(Box::new(Ty::Unknown)))))],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Unknown),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "block_on".to_string(),
+            cap_method(
+                vec![("future", Ty::Future(Box::new(Ty::Unknown)))],
+                Ty::Unknown,
+                vec!["async.io"],
+            ),
+        );
+        self.capabilities.insert(
+            "async_io".to_string(),
+            CapabilityInfo {
+                methods: async_io_methods,
+            },
+        );
     }
 
     fn emit(
@@ -551,6 +694,12 @@ impl<'a> Checker<'a> {
                     self.known_enums.insert(name.to_string(), e.clone());
                 }
             }
+            TopSymbolKind::Trait => {
+                if let Some(tr) = target.traits.get(name) {
+                    self.traits.insert(name.to_string(), tr.clone());
+                    self.known_traits.insert(name.to_string(), tr.clone());
+                }
+            }
             TopSymbolKind::Capability => {
                 if let Some(c) = target.capabilities.get(name) {
                     self.capabilities.insert(name.to_string(), c.clone());
@@ -610,6 +759,12 @@ impl<'a> Checker<'a> {
             }
             for (k, v) in &target.known_enums {
                 self.known_enums.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for (k, v) in &target.known_traits {
+                self.known_traits.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for im in &target.impls {
+                self.impls.push(im.clone());
             }
 
             match &imp.items {
@@ -679,7 +834,7 @@ impl<'a> Checker<'a> {
         // 1b. Reserve local top-level names & collect type aliases
         for item in &module.items {
             match item {
-                Item::Import(_) | Item::Test(_) | Item::Mock(_) => {}
+                Item::Import(_) | Item::Impl(_) | Item::Test(_) | Item::Mock(_) => {}
                 Item::Capability(c) => {
                     self.register_top_symbol(&c.name, TopSymbolKind::Capability, c.is_pub, c.span);
                 }
@@ -701,6 +856,9 @@ impl<'a> Checker<'a> {
                             .insert(e.name.clone(), e.type_params.clone());
                     }
                 }
+                Item::Trait(tr) => {
+                    self.register_top_symbol(&tr.name, TopSymbolKind::Trait, tr.is_pub, tr.span);
+                }
                 Item::Function(f) => {
                     self.register_top_symbol(&f.name, TopSymbolKind::Function, f.is_pub, f.span);
                 }
@@ -714,7 +872,7 @@ impl<'a> Checker<'a> {
             self.resolve_alias(&name, &mut visiting);
         }
 
-        // 1d. Populate structs, enums, capabilities, and function signatures
+        // 1d. Populate structs, enums, capabilities, and traits
         for item in &module.items {
             match item {
                 Item::Struct(s) => {
@@ -852,8 +1010,90 @@ impl<'a> Checker<'a> {
                         },
                     );
                 }
+                Item::Trait(tr) => {
+                    let mut methods = HashMap::new();
+                    let mut method_order = Vec::new();
+                    let self_tp = vec!["Self".to_string()];
+                    for m in &tr.methods {
+                        if methods.contains_key(&m.name) {
+                            self.emit(
+                                "E1002",
+                                Severity::Error,
+                                m.span,
+                                format!("duplicate method `{}` in trait `{}`", m.name, tr.name),
+                                None,
+                                None,
+                            );
+                            continue;
+                        }
+                        let mut seen_params = HashSet::new();
+                        let mut params = Vec::new();
+                        for p in &m.params {
+                            if !seen_params.insert(p.name.clone()) {
+                                self.emit(
+                                    "E1002",
+                                    Severity::Error,
+                                    p.span,
+                                    format!(
+                                        "duplicate parameter `{}` in trait method `{}.{}`",
+                                        p.name, tr.name, m.name
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                            params.push((p.name.clone(), self.resolve_type_expr(&p.ty, &self_tp)));
+                        }
+                        let inner_ret = m
+                            .return_type
+                            .as_ref()
+                            .map(|t| self.resolve_type_expr(t, &self_tp))
+                            .unwrap_or(Ty::Unit);
+                        let effects = m.effects.iter().map(EffectRef::as_dotted).collect();
+                        methods.insert(
+                            m.name.clone(),
+                            TraitMethodInfo {
+                                is_async: m.is_async,
+                                has_self: m.has_self,
+                                params,
+                                return_type: inner_ret,
+                                effects,
+                            },
+                        );
+                        method_order.push(m.name.clone());
+                    }
+                    let info = TraitInfo {
+                        methods,
+                        method_order,
+                    };
+                    self.traits.insert(tr.name.clone(), info.clone());
+                    self.known_traits.insert(tr.name.clone(), info);
+                }
+                _ => {}
+            }
+        }
+
+        // 1e. Populate functions and validate trait/inherent impls
+        for item in &module.items {
+            match item {
                 Item::Function(f) => {
                     self.check_unique_type_params(&f.type_params, &f.name, f.span);
+                    let mut type_bounds: HashMap<String, Vec<String>> = HashMap::new();
+                    for bound in &f.type_bounds {
+                        let mut resolved = Vec::new();
+                        for trait_segs in &bound.traits {
+                            if let Some((canon_name, _)) =
+                                self.resolve_trait_ref(trait_segs, bound.span)
+                                && !resolved.contains(&canon_name)
+                            {
+                                resolved.push(canon_name);
+                            }
+                        }
+                        type_bounds
+                            .entry(bound.param.clone())
+                            .or_default()
+                            .extend(resolved);
+                    }
                     let mut seen_params = HashSet::new();
                     let mut params = Vec::new();
                     for p in &f.params {
@@ -869,11 +1109,16 @@ impl<'a> Checker<'a> {
                         }
                         params.push((p.name.clone(), self.resolve_type_expr(&p.ty, &f.type_params)));
                     }
-                    let return_type = f
+                    let inner_ret = f
                         .return_type
                         .as_ref()
                         .map(|t| self.resolve_type_expr(t, &f.type_params))
                         .unwrap_or(Ty::Unit);
+                    let return_type = if f.is_async {
+                        Ty::Future(Box::new(inner_ret))
+                    } else {
+                        inner_ret
+                    };
                     let effects = f
                         .effects
                         .iter()
@@ -883,15 +1128,330 @@ impl<'a> Checker<'a> {
                         f.name.clone(),
                         FnInfo {
                             type_params: f.type_params.clone(),
+                            type_bounds,
                             params,
                             return_type,
                             effects,
                         },
                     );
                 }
-                Item::Import(_) | Item::TypeAlias(_) | Item::Test(_) | Item::Mock(_) => {}
+                Item::Impl(im) => {
+                    self.collect_impl_decl(im);
+                }
+                _ => {}
             }
         }
+    }
+
+    fn resolve_trait_ref(&mut self, segments: &[String], span: Span) -> Option<(String, TraitInfo)> {
+        if segments.len() == 1 {
+            let name = &segments[0];
+            if self.top_symbols.get(name).map(|e| e.kind) == Some(TopSymbolKind::Trait)
+                && let Some(tr) = self.traits.get(name)
+            {
+                return Some((name.clone(), tr.clone()));
+            }
+            self.emit(
+                "E1001",
+                Severity::Error,
+                span,
+                format!("undefined trait `{name}`"),
+                None,
+                None,
+            );
+            return None;
+        }
+        if segments.len() >= 2 {
+            let mod_key = segments[..segments.len() - 1].join("::");
+            let tr_name = segments.last().unwrap();
+            if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+            {
+                if let Some(entry) = target.top_symbols.get(tr_name) {
+                    if !entry.is_pub {
+                        self.emit(
+                            "E1004",
+                            Severity::Error,
+                            span,
+                            format!("trait `{tr_name}` in module `{mod_key}` is private"),
+                            Some(format!("Mark `{tr_name}` with `pub` in `{mod_key}`.")),
+                            None,
+                        );
+                    }
+                    if entry.kind == TopSymbolKind::Trait
+                        && let Some(tr) = target.traits.get(tr_name)
+                    {
+                        return Some((tr_name.clone(), tr.clone()));
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        span,
+                        format!("module `{mod_key}` has no trait `{tr_name}`"),
+                        None,
+                        None,
+                    );
+                    return None;
+                }
+            }
+        }
+        self.emit(
+            "E1001",
+            Severity::Error,
+            span,
+            format!("undefined trait `{}`", segments.join("::")),
+            None,
+            None,
+        );
+        None
+    }
+
+    fn collect_impl_decl(&mut self, im: &ImplDecl) {
+        let target_ty = self.resolve_type_expr(&im.target_type, &[]);
+        let Some(target_key) = type_key_for_ty(&target_ty) else {
+            if target_ty != Ty::Unknown {
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    im.target_type.span(),
+                    format!("cannot define `impl` for type `{}`", target_ty.display()),
+                    None,
+                    None,
+                );
+            }
+            return;
+        };
+
+        let resolved_trait = im
+            .trait_name
+            .as_ref()
+            .and_then(|segs| self.resolve_trait_ref(segs, im.span));
+        let canonical_trait_name = resolved_trait.as_ref().map(|(n, _)| n.clone());
+
+        if let Some(tr_name) = &canonical_trait_name
+            && self
+                .impls
+                .iter()
+                .any(|existing| existing.trait_name.as_deref() == Some(tr_name.as_str()) && existing.target_type_key == target_key)
+        {
+            self.emit(
+                "E1002",
+                Severity::Error,
+                im.span,
+                format!("duplicate implementation of trait `{tr_name}` for `{target_key}`"),
+                None,
+                None,
+            );
+        }
+
+        let mut self_subst = HashMap::new();
+        self_subst.insert("Self".to_string(), target_ty.clone());
+        let self_tp = vec!["Self".to_string()];
+
+        let mut methods = HashMap::new();
+        for m in &im.methods {
+            if methods.contains_key(&m.name) {
+                self.emit(
+                    "E1002",
+                    Severity::Error,
+                    m.span,
+                    format!("duplicate method `{}` in `impl` block", m.name),
+                    None,
+                    None,
+                );
+                continue;
+            }
+            if canonical_trait_name.is_none()
+                && self.impls.iter().any(|existing| {
+                    existing.trait_name.is_none()
+                        && existing.target_type_key == target_key
+                        && existing.methods.contains_key(&m.name)
+                })
+            {
+                self.emit(
+                    "E1002",
+                    Severity::Error,
+                    m.span,
+                    format!("duplicate inherent method `{}` for `{target_key}`", m.name),
+                    None,
+                    None,
+                );
+            }
+
+            let mut tp_with_self = m.type_params.clone();
+            if !tp_with_self.iter().any(|t| t == "Self") {
+                tp_with_self.push("Self".to_string());
+            }
+
+            let mut seen_params = HashSet::new();
+            let mut params = Vec::new();
+            for p in &m.params {
+                if !seen_params.insert(p.name.clone()) {
+                    self.emit(
+                        "E1002",
+                        Severity::Error,
+                        p.span,
+                        format!("duplicate parameter `{}` in method `{}`", p.name, m.name),
+                        None,
+                        None,
+                    );
+                }
+                let raw = self.resolve_type_expr(&p.ty, &tp_with_self);
+                let resolved = substitute_ty(&raw, &self_subst);
+                params.push((p.name.clone(), resolved));
+            }
+            let inner_ret = m
+                .return_type
+                .as_ref()
+                .map(|t| {
+                    let raw = self.resolve_type_expr(t, &tp_with_self);
+                    substitute_ty(&raw, &self_subst)
+                })
+                .unwrap_or(Ty::Unit);
+            let effects: Vec<String> = m.effects.iter().map(EffectRef::as_dotted).collect();
+
+            if let Some((tr_name, tr_info)) = &resolved_trait {
+                if let Some(req_m) = tr_info.methods.get(&m.name) {
+                    if m.is_async != req_m.is_async {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            m.span,
+                            format!(
+                                "method `{}` in `impl {tr_name} for {target_key}` has mismatched `async` modifier",
+                                m.name
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    if m.has_self != req_m.has_self {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            m.span,
+                            format!(
+                                "method `{}` in `impl {tr_name} for {target_key}` does not match trait `self` receiver",
+                                m.name
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    if params.len() != req_m.params.len() {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            m.span,
+                            format!(
+                                "method `{}` in `impl {tr_name} for {target_key}` expects {} parameter(s), found {}",
+                                m.name,
+                                req_m.params.len(),
+                                params.len()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    for ((p_name, actual_p), (_, trait_p)) in
+                        params.iter().zip(req_m.params.iter())
+                    {
+                        let expected_p = substitute_ty(trait_p, &self_subst);
+                        if !actual_p.is_compatible(&expected_p) {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                m.span,
+                                format!(
+                                    "parameter `{p_name}` of `{tr_name}.{}` expects `{}`, found `{}`",
+                                    m.name,
+                                    expected_p.display(),
+                                    actual_p.display()
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    let expected_ret = substitute_ty(&req_m.return_type, &self_subst);
+                    if !inner_ret.is_compatible(&expected_ret) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            m.span,
+                            format!(
+                                "return type of `{tr_name}.{}` expects `{}`, found `{}`",
+                                m.name,
+                                expected_ret.display(),
+                                inner_ret.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    for eff in &effects {
+                        if !req_m.effects.contains(eff) {
+                            self.emit(
+                                "E2001",
+                                Severity::Error,
+                                m.span,
+                                format!(
+                                    "method `{}` in `impl {tr_name} for {target_key}` declares effect `{eff}` not permitted by trait `{tr_name}`",
+                                    m.name
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        m.span,
+                        format!("method `{}` is not a member of trait `{tr_name}`", m.name),
+                        None,
+                        None,
+                    );
+                }
+            }
+
+            let _ = &self_tp;
+            methods.insert(
+                m.name.clone(),
+                ImplMethodInfo {
+                    is_async: m.is_async,
+                    has_self: m.has_self,
+                    params,
+                    return_type: inner_ret,
+                    effects,
+                },
+            );
+        }
+
+        if let Some((tr_name, tr_info)) = &resolved_trait {
+            for req_name in &tr_info.method_order {
+                if !methods.contains_key(req_name) {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        im.span,
+                        format!(
+                            "missing method `{req_name}` in `impl {tr_name} for {target_key}`"
+                        ),
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+
+        self.impls.push(ImplInfo {
+            trait_name: canonical_trait_name,
+            target_type_key: target_key,
+            methods,
+        });
     }
 
     fn check_unique_type_params(&mut self, type_params: &[String], owner: &str, span: Span) {
@@ -1095,6 +1655,24 @@ impl<'a> Checker<'a> {
                         }
                         let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
                         Ty::Channel(Box::new(inner))
+                    }
+                    "Future"
+                        if !self.top_symbols.contains_key("Future")
+                            && !self.raw_aliases.contains_key("Future") =>
+                    {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Future` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Future(Box::new(Ty::Unknown));
+                        }
+                        let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::Future(Box::new(inner))
                     }
                     other => {
                         if let Some((mod_alias, item_name)) = other.rsplit_once("::") {
@@ -1337,6 +1915,7 @@ impl<'a> Checker<'a> {
         for item in &module.items {
             match item {
                 Item::Function(func) => self.check_function(func),
+                Item::Impl(im) => self.check_impl(im),
                 Item::Test(test) => self.check_test(test),
                 Item::Mock(mock) => self.check_mock(mock),
                 _ => {}
@@ -1349,10 +1928,22 @@ impl<'a> Checker<'a> {
             return;
         };
 
+        let expected_body_ret = if func.is_async {
+            match &fn_info.return_type {
+                Ty::Future(inner) => (**inner).clone(),
+                other => other.clone(),
+            }
+        } else {
+            fn_info.return_type.clone()
+        };
+
         let mut ctx = FnCtx {
             fn_name: func.name.clone(),
-            ret_ty: fn_info.return_type.clone(),
+            ret_ty: expected_body_ret.clone(),
             type_params: func.type_params.clone(),
+            type_bounds: fn_info.type_bounds.clone(),
+            is_async: func.is_async,
+            allow_await: func.is_async,
             declared_effects: fn_info
                 .effects
                 .iter()
@@ -1368,11 +1959,11 @@ impl<'a> Checker<'a> {
             ctx.insert_binding(p_name, p_ty.clone(), false);
         }
 
-        self.check_contracts(&func.requires, &func.ensures, &fn_info.return_type, &mut ctx);
+        self.check_contracts(&func.requires, &func.ensures, &expected_body_ret, &mut ctx);
 
-        let body_ty = self.check_block_expected(&func.body, Some(&fn_info.return_type), &mut ctx);
+        let body_ty = self.check_block_expected(&func.body, Some(&expected_body_ret), &mut ctx);
         let diverges = block_diverges(&func.body);
-        if !diverges && !body_ty.is_compatible(&fn_info.return_type) {
+        if !diverges && !body_ty.is_compatible(&expected_body_ret) {
             let err_span = func
                 .body
                 .tail
@@ -1383,13 +1974,13 @@ impl<'a> Checker<'a> {
                 format!(
                     "function `{}` expects return type `{}`, but not all control paths return a value",
                     func.name,
-                    fn_info.return_type.display()
+                    expected_body_ret.display()
                 )
             } else {
                 format!(
                     "function `{}` expects return type `{}`, found `{}`",
                     func.name,
-                    fn_info.return_type.display(),
+                    expected_body_ret.display(),
                     body_ty.display()
                 )
             };
@@ -1413,11 +2004,119 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_impl(&mut self, im: &ImplDecl) {
+        let target_ty = self.resolve_type_expr(&im.target_type, &[]);
+        let target_key = type_key_for_ty(&target_ty).unwrap_or_else(|| target_ty.display());
+        let mut self_subst = HashMap::new();
+        self_subst.insert("Self".to_string(), target_ty.clone());
+
+        for m in &im.methods {
+            let mut tp_with_self = m.type_params.clone();
+            if !tp_with_self.iter().any(|t| t == "Self") {
+                tp_with_self.push("Self".to_string());
+            }
+            let mut type_bounds: HashMap<String, Vec<String>> = HashMap::new();
+            for bound in &m.type_bounds {
+                let mut resolved = Vec::new();
+                for trait_segs in &bound.traits {
+                    if let Some((canon_name, _)) = self.resolve_trait_ref(trait_segs, bound.span)
+                        && !resolved.contains(&canon_name)
+                    {
+                        resolved.push(canon_name);
+                    }
+                }
+                type_bounds
+                    .entry(bound.param.clone())
+                    .or_default()
+                    .extend(resolved);
+            }
+            let params: Vec<(String, Ty)> = m
+                .params
+                .iter()
+                .map(|p| {
+                    let raw = self.resolve_type_expr(&p.ty, &tp_with_self);
+                    (p.name.clone(), substitute_ty(&raw, &self_subst))
+                })
+                .collect();
+            let inner_ret = m
+                .return_type
+                .as_ref()
+                .map(|t| {
+                    let raw = self.resolve_type_expr(t, &tp_with_self);
+                    substitute_ty(&raw, &self_subst)
+                })
+                .unwrap_or(Ty::Unit);
+            let declared_effects: HashSet<String> =
+                m.effects.iter().map(EffectRef::as_dotted).collect();
+            let method_label = format!("{target_key}.{}", m.name);
+
+            let mut ctx = FnCtx {
+                fn_name: method_label.clone(),
+                ret_ty: inner_ret.clone(),
+                type_params: m.type_params.clone(),
+                type_bounds,
+                is_async: m.is_async,
+                allow_await: m.is_async,
+                declared_effects,
+                used_effects: HashSet::new(),
+                allow_all_effects: false,
+                loop_depth: 0,
+                scopes: vec![HashMap::new()],
+            };
+
+            if m.has_self {
+                ctx.insert_binding("self", target_ty.clone(), false);
+            }
+            for (p_name, p_ty) in &params {
+                ctx.insert_binding(p_name, p_ty.clone(), false);
+            }
+
+            self.check_contracts(&m.requires, &m.ensures, &inner_ret, &mut ctx);
+            let body_ty = self.check_block_expected(&m.body, Some(&inner_ret), &mut ctx);
+            if !block_diverges(&m.body) && !body_ty.is_compatible(&inner_ret) {
+                let err_span = m.body.tail.as_ref().map(|e| e.span).unwrap_or(m.body.span);
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    err_span,
+                    format!(
+                        "method `{method_label}` expects return type `{}`, found `{}`",
+                        inner_ret.display(),
+                        body_ty.display()
+                    ),
+                    None,
+                    None,
+                );
+            }
+
+            for eff in &m.effects {
+                let eff_name = eff.as_dotted();
+                if !ctx.used_effects.contains(&eff_name) {
+                    self.emit(
+                        "W3001",
+                        Severity::Warning,
+                        eff.span,
+                        format!(
+                            "declared effect `{eff_name}` is never used in method `{method_label}`"
+                        ),
+                        Some(format!(
+                            "Remove `{eff_name}` from `effects [...]` if no longer needed."
+                        )),
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
     fn check_test(&mut self, test: &TestDecl) {
         let mut ctx = FnCtx {
             fn_name: format!("test \"{}\"", test.name),
             ret_ty: Ty::Unit,
             type_params: Vec::new(),
+            type_bounds: HashMap::new(),
+            is_async: false,
+            allow_await: true,
             declared_effects: HashSet::new(),
             used_effects: HashSet::new(),
             allow_all_effects: true,
@@ -1474,11 +2173,16 @@ impl<'a> Checker<'a> {
                 }
                 params.push((p.name.clone(), self.resolve_type_expr(&p.ty, &[])));
             }
-            let ret_ty = method
+            let inner_ret_ty = method
                 .return_type
                 .as_ref()
                 .map(|t| self.resolve_type_expr(t, &[]))
                 .unwrap_or(Ty::Unit);
+            let ret_ty = if method.is_async {
+                Ty::Future(Box::new(inner_ret_ty.clone()))
+            } else {
+                inner_ret_ty.clone()
+            };
 
             if let Some(cap) = &cap_opt {
                 if let Some(cap_method) = cap.methods.get(&method.name) {
@@ -1551,8 +2255,11 @@ impl<'a> Checker<'a> {
 
             let mut ctx = FnCtx {
                 fn_name: format!("{}.{} (mock)", mock.capability, method.name),
-                ret_ty: ret_ty.clone(),
+                ret_ty: inner_ret_ty.clone(),
                 type_params: Vec::new(),
+                type_bounds: HashMap::new(),
+                is_async: method.is_async,
+                allow_await: method.is_async,
                 declared_effects: method.effects.iter().map(EffectRef::as_dotted).collect(),
                 used_effects: HashSet::new(),
                 allow_all_effects: false,
@@ -1562,9 +2269,9 @@ impl<'a> Checker<'a> {
             for (p_name, p_ty) in &params {
                 ctx.insert_binding(p_name, p_ty.clone(), false);
             }
-            self.check_contracts(&method.requires, &method.ensures, &ret_ty, &mut ctx);
-            let body_ty = self.check_block_expected(&method.body, Some(&ret_ty), &mut ctx);
-            if !block_diverges(&method.body) && !body_ty.is_compatible(&ret_ty) {
+            self.check_contracts(&method.requires, &method.ensures, &inner_ret_ty, &mut ctx);
+            let body_ty = self.check_block_expected(&method.body, Some(&inner_ret_ty), &mut ctx);
+            if !block_diverges(&method.body) && !body_ty.is_compatible(&inner_ret_ty) {
                 let err_span = method
                     .body
                     .tail
@@ -1579,7 +2286,7 @@ impl<'a> Checker<'a> {
                         "mock `{}.{}` expects return type `{}`, found `{}`",
                         mock.capability,
                         method.name,
-                        ret_ty.display(),
+                        inner_ret_ty.display(),
                         body_ty.display()
                     ),
                     None,
@@ -2268,6 +2975,41 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+            ExprKind::Await(inner) => {
+                if !ctx.is_async && !ctx.allow_await {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        expr.span,
+                        format!(
+                            "`.await` is only allowed inside `async fn` or `test` blocks (found in `{}`)",
+                            ctx.fn_name
+                        ),
+                        Some("Mark this function `async fn`, or call `async_io.block_on(fut)`.".into()),
+                        None,
+                    );
+                }
+                let exp_fut = expected.map(|e| Ty::Future(Box::new(e.clone())));
+                let inner_ty = self.check_expr(inner, ctx, in_contract, exp_fut.as_ref());
+                match inner_ty {
+                    Ty::Future(t) => *t,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            expr.span,
+                            format!(
+                                "`.await` requires `Future<_>`, found `{}`",
+                                other.display()
+                            ),
+                            None,
+                            None,
+                        );
+                        Ty::Unknown
+                    }
+                }
+            }
             ExprKind::Closure { params, body } => {
                 self.check_closure_expr(params, body, expr.span, ctx, in_contract, expected)
             }
@@ -2861,6 +3603,32 @@ impl<'a> Checker<'a> {
 
         self.check_call_args(callee_name, &concrete_params, &arg_tys, args, call_span);
 
+        for (tp, req_traits) in &fn_info.type_bounds {
+            if let Some(bound_ty) = subst.get(tp)
+                && *bound_ty != Ty::Unknown
+            {
+                for req_trait in req_traits {
+                    if !self.check_type_satisfies_trait(bound_ty, req_trait, &ctx.type_bounds) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            call_span,
+                            format!(
+                                "type `{}` does not satisfy trait bound `{req_trait}` for `{callee_name}`",
+                                bound_ty.display()
+                            ),
+                            Some(format!(
+                                "Implement `{req_trait}` for `{}` with `impl {req_trait} for {}`.",
+                                bound_ty.display(),
+                                bound_ty.display()
+                            )),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
         let effects: Vec<String> = fn_info.effects.iter().map(|(e, _)| e.clone()).collect();
         self.record_and_check_effects(&effects, call_span, ctx, in_contract);
 
@@ -2996,6 +3764,16 @@ impl<'a> Checker<'a> {
         ) {
             return ret_ty;
         }
+        if let Some(ret_ty) = self.check_trait_or_impl_method(
+            &recv_ty,
+            method,
+            args,
+            call_span,
+            ctx,
+            in_contract,
+        ) {
+            return ret_ty;
+        }
         self.emit(
             "E1001",
             Severity::Error,
@@ -3005,6 +3783,133 @@ impl<'a> Checker<'a> {
             None,
         );
         Ty::Unknown
+    }
+
+    fn check_type_satisfies_trait(
+        &self,
+        ty: &Ty,
+        trait_name: &str,
+        outer_bounds: &HashMap<String, Vec<String>>,
+    ) -> bool {
+        match ty {
+            Ty::Unknown => true,
+            Ty::TypeVar(tp) => outer_bounds
+                .get(tp)
+                .is_some_and(|bounds| bounds.iter().any(|b| b == trait_name)),
+            other => {
+                let Some(type_key) = type_key_for_ty(other) else {
+                    return false;
+                };
+                self.impls.iter().any(|im| {
+                    im.trait_name.as_deref() == Some(trait_name) && im.target_type_key == type_key
+                })
+            }
+        }
+    }
+
+    fn check_trait_or_impl_method(
+        &mut self,
+        recv_ty: &Ty,
+        method: &str,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+    ) -> Option<Ty> {
+        if let Ty::TypeVar(tp) = recv_ty {
+            let bound_traits = ctx.type_bounds.get(tp).cloned().unwrap_or_default();
+            for tr_name in bound_traits {
+                if let Some(tr) = self
+                    .traits
+                    .get(&tr_name)
+                    .or_else(|| self.known_traits.get(&tr_name))
+                    .cloned()
+                    && let Some(m_info) = tr.methods.get(method)
+                {
+                    if !m_info.has_self {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            call_span,
+                            format!(
+                                "method `{tr_name}.{method}` has no `self` parameter and cannot be called on a value"
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    let mut self_subst = HashMap::new();
+                    self_subst.insert("Self".to_string(), recv_ty.clone());
+                    let params: Vec<(String, Ty)> = m_info
+                        .params
+                        .iter()
+                        .map(|(n, t)| (n.clone(), substitute_ty(t, &self_subst)))
+                        .collect();
+                    let exp_opts: Vec<Option<&Ty>> = params.iter().map(|(_, t)| Some(t)).collect();
+                    let arg_tys =
+                        self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
+                    self.check_call_args(
+                        &format!("{tr_name}.{method}"),
+                        &params,
+                        &arg_tys,
+                        args,
+                        call_span,
+                    );
+                    self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                    let ret = substitute_ty(&m_info.return_type, &self_subst);
+                    return Some(if m_info.is_async {
+                        Ty::Future(Box::new(ret))
+                    } else {
+                        ret
+                    });
+                }
+            }
+            for a in args {
+                self.check_expr(a, ctx, in_contract, None);
+            }
+            return None;
+        }
+
+        let type_key = type_key_for_ty(recv_ty)?;
+        let found = self
+            .impls
+            .iter()
+            .filter(|im| im.target_type_key == type_key)
+            .find_map(|im| im.methods.get(method).cloned());
+        if let Some(m_info) = found {
+            if !m_info.has_self {
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    call_span,
+                    format!(
+                        "method `{type_key}.{method}` has no `self` parameter and cannot be called on a value"
+                    ),
+                    None,
+                    None,
+                );
+            }
+            let exp_opts: Vec<Option<&Ty>> = m_info.params.iter().map(|(_, t)| Some(t)).collect();
+            let arg_tys = self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
+            self.check_call_args(
+                &format!("{type_key}.{method}"),
+                &m_info.params,
+                &arg_tys,
+                args,
+                call_span,
+            );
+            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+            return Some(if m_info.is_async {
+                Ty::Future(Box::new(m_info.return_type))
+            } else {
+                m_info.return_type
+            });
+        }
+
+        for a in args {
+            self.check_expr(a, ctx, in_contract, None);
+        }
+        None
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3140,6 +4045,151 @@ impl<'a> Checker<'a> {
                 }
                 self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
                 return Ty::List(Box::new(out_elem));
+            }
+            if cap_name == "async_io" && method == "join_all" {
+                self.check_arity("async_io.join_all", 1, args.len(), call_span);
+                let exp_elem = match expected {
+                    Some(Ty::Future(inner)) => match inner.as_ref() {
+                        Ty::List(elem) => Some(Ty::List(Box::new(Ty::Future(elem.clone())))),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let inner_ty = if let Some(arg) = args.first() {
+                    let arg_ty = self.check_expr(arg, ctx, in_contract, exp_elem.as_ref());
+                    match arg_ty {
+                        Ty::List(item_ty) => match *item_ty {
+                            Ty::Future(f_inner) => *f_inner,
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    arg.span,
+                                    format!(
+                                        "argument `futures` of `async_io.join_all` expects `List<Future<_>>`, found `List<{}>`",
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                                Ty::Unknown
+                            }
+                        },
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                arg.span,
+                                format!(
+                                    "argument `futures` of `async_io.join_all` expects `List<Future<_>>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                for extra in args.iter().skip(1) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return Ty::Future(Box::new(Ty::List(Box::new(inner_ty))));
+            }
+            if cap_name == "async_io" && method == "race" {
+                self.check_arity("async_io.race", 1, args.len(), call_span);
+                let exp_arg = match expected {
+                    Some(Ty::Future(inner)) => match inner.as_ref() {
+                        Ty::Result(ok, _) => Some(Ty::List(Box::new(Ty::Future(ok.clone())))),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let inner_ty = if let Some(arg) = args.first() {
+                    let arg_ty = self.check_expr(arg, ctx, in_contract, exp_arg.as_ref());
+                    match arg_ty {
+                        Ty::List(item_ty) => match *item_ty {
+                            Ty::Future(f_inner) => *f_inner,
+                            Ty::Unknown => Ty::Unknown,
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    arg.span,
+                                    format!(
+                                        "argument `futures` of `async_io.race` expects `List<Future<_>>`, found `List<{}>`",
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                                Ty::Unknown
+                            }
+                        },
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                arg.span,
+                                format!(
+                                    "argument `futures` of `async_io.race` expects `List<Future<_>>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                for extra in args.iter().skip(1) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return Ty::Future(Box::new(Ty::Result(
+                    Box::new(inner_ty),
+                    Box::new(Ty::String),
+                )));
+            }
+            if cap_name == "async_io" && method == "block_on" {
+                self.check_arity("async_io.block_on", 1, args.len(), call_span);
+                let exp_fut = expected.map(|e| Ty::Future(Box::new(e.clone())));
+                let inner_ty = if let Some(arg) = args.first() {
+                    let arg_ty = self.check_expr(arg, ctx, in_contract, exp_fut.as_ref());
+                    match arg_ty {
+                        Ty::Future(inner) => *inner,
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                arg.span,
+                                format!(
+                                    "argument `future` of `async_io.block_on` expects `Future<_>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                for extra in args.iter().skip(1) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return inner_ty;
             }
             let full_name = format!("{cap_name}.{method}");
             let exp_opts: Vec<Option<&Ty>> = m_info.params.iter().map(|(_, t)| Some(t)).collect();
@@ -4620,6 +5670,14 @@ impl<'a> Checker<'a> {
                 }
                 _ => None,
             },
+            Ty::Future(_) => match method {
+                "is_ready" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Future.is_ready", 0, args.len(), call_span);
+                    Some(Ty::Bool)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -4709,11 +5767,33 @@ struct FnCtx {
     fn_name: String,
     ret_ty: Ty,
     type_params: Vec<String>,
+    type_bounds: HashMap<String, Vec<String>>,
+    is_async: bool,
+    allow_await: bool,
     declared_effects: HashSet<String>,
     used_effects: HashSet<String>,
     allow_all_effects: bool,
     loop_depth: usize,
     scopes: Vec<HashMap<String, Binding>>,
+}
+
+fn type_key_for_ty(ty: &Ty) -> Option<String> {
+    match ty {
+        Ty::Int => Some("Int".to_string()),
+        Ty::Float => Some("Float".to_string()),
+        Ty::Bool => Some("Bool".to_string()),
+        Ty::String => Some("String".to_string()),
+        Ty::Unit => Some("Unit".to_string()),
+        Ty::Named(name) | Ty::Applied(name, _) => Some(name.clone()),
+        Ty::List(_) => Some("List".to_string()),
+        Ty::Option(_) => Some("Option".to_string()),
+        Ty::Result(_, _) => Some("Result".to_string()),
+        Ty::Map(_, _) => Some("Map".to_string()),
+        Ty::Task(_) => Some("Task".to_string()),
+        Ty::Channel(_) => Some("Channel".to_string()),
+        Ty::Future(_) => Some("Future".to_string()),
+        _ => None,
+    }
 }
 
 impl FnCtx {
@@ -4777,6 +5857,7 @@ fn substitute_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
         ),
         Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, subst))),
         Ty::Channel(inner) => Ty::Channel(Box::new(substitute_ty(inner, subst))),
+        Ty::Future(inner) => Ty::Future(Box::new(substitute_ty(inner, subst))),
         Ty::Fn(params, ret) => Ty::Fn(
             params.iter().map(|p| substitute_ty(p, subst)).collect(),
             Box::new(substitute_ty(ret, subst)),
@@ -4812,6 +5893,9 @@ fn replace_type_vars_with_unknown(ty: &Ty, type_params: &[String]) -> Ty {
         Ty::Task(inner) => Ty::Task(Box::new(replace_type_vars_with_unknown(inner, type_params))),
         Ty::Channel(inner) => {
             Ty::Channel(Box::new(replace_type_vars_with_unknown(inner, type_params)))
+        }
+        Ty::Future(inner) => {
+            Ty::Future(Box::new(replace_type_vars_with_unknown(inner, type_params)))
         }
         Ty::Fn(params, ret) => Ty::Fn(
             params
@@ -4858,6 +5942,7 @@ fn unify_ty(
         }
         (Ty::Task(f), Ty::Task(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Channel(f), Ty::Channel(a)) => unify_ty(f, a, quantified, subst),
+        (Ty::Future(f), Ty::Future(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Applied(fn1, fa), Ty::Applied(an1, aa)) if fn1 == an1 && fa.len() == aa.len() => {
             for (f, a) in fa.iter().zip(aa.iter()) {
                 unify_ty(f, a, quantified, subst);
@@ -4888,6 +5973,7 @@ fn merge_more_specific(a: &Ty, b: &Ty) -> Ty {
         ),
         (Ty::Task(x), Ty::Task(y)) => Ty::Task(Box::new(merge_more_specific(x, y))),
         (Ty::Channel(x), Ty::Channel(y)) => Ty::Channel(Box::new(merge_more_specific(x, y))),
+        (Ty::Future(x), Ty::Future(y)) => Ty::Future(Box::new(merge_more_specific(x, y))),
         (Ty::Applied(na, xa), Ty::Applied(nb, ya)) if na == nb && xa.len() == ya.len() => {
             Ty::Applied(
                 na.clone(),

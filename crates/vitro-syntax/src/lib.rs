@@ -348,4 +348,60 @@ fn empty_with_comment() -> Unit { // empty body
             );
         }
     }
+
+    #[test]
+    fn parses_and_formats_traits_impls_bounds_and_async_await() {
+        let src = r#"module app::traits_async
+
+// Trait comment
+pub trait Summarizable {
+  fn label(self) -> String
+  async fn fetch(self, key: String) -> Result<String, String> effects [async.io]
+}
+
+struct Event {
+  id: Int,
+  msg: String,
+}
+
+impl Summarizable for Event {
+  fn label(self) -> String {
+    self.msg
+  }
+
+  async fn fetch(self, key: String) -> Result<String, String> effects [async.io] {
+    let body = async_io.read_text(key).await?
+    Ok(body)
+  }
+}
+
+impl Event {
+  pub fn id_plus(self, n: Int) -> Int {
+    self.id + n
+  }
+}
+
+pub fn render_both<T: Summarizable + Show, U>(item: T, _extra: U) -> String {
+  item.label()
+}
+
+pub async fn run_flow(e: Event) -> Result<String, String> effects [async.io] {
+  let a = e.fetch("a.txt").await?
+  let b = (await async_io.read_text("b.txt"))?
+  Ok(a + b)
+}
+"#;
+        let m1 = parse_module(src).expect("traits, impls, bounds, and async/await should parse");
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse formatted traits/async");
+        let f2 = format_module(&m2);
+        assert_eq!(f1, f2, "traits/async formatting must be idempotent:\n{f1}");
+        assert!(f1.contains("pub trait Summarizable"));
+        assert!(f1.contains("async fn fetch(self, key: String) -> Result<String, String> effects [async.io]"));
+        assert!(f1.contains("impl Summarizable for Event"));
+        assert!(f1.contains("impl Event"));
+        assert!(f1.contains("pub fn render_both<T: Summarizable + Show, U>"));
+        assert!(f1.contains("async_io.read_text(\"b.txt\").await?"));
+        assert!(f1.contains("// Trait comment"));
+    }
 }

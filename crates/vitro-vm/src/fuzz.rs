@@ -91,7 +91,7 @@ fn should_fuzz_function(
     mod_idx: usize,
     mocks: &HashMap<MockKey, MockEntry>,
 ) -> bool {
-    if !func.type_params.is_empty() {
+    if func.is_async || !func.type_params.is_empty() {
         return false;
     }
 
@@ -207,7 +207,10 @@ fn expr_pure_or_mocked(
             expr_pure_or_mocked(left, program, mod_idx, mocks, visited_fns)
                 && expr_pure_or_mocked(right, program, mod_idx, mocks, visited_fns)
         }
-        ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Field { object: expr, .. } => {
+        ExprKind::Unary { expr, .. }
+        | ExprKind::Try(expr)
+        | ExprKind::Await(expr)
+        | ExprKind::Field { object: expr, .. } => {
             expr_pure_or_mocked(expr, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::Index { target, index } => {
@@ -320,7 +323,15 @@ fn expr_pure_or_mocked(
                 });
                 let is_std_cap = matches!(
                     cap_name.as_str(),
-                    "io" | "sys_clock" | "fs" | "log" | "json" | "http" | "env" | "hash" | "task"
+                    "io" | "sys_clock"
+                        | "fs"
+                        | "log"
+                        | "json"
+                        | "http"
+                        | "env"
+                        | "hash"
+                        | "task"
+                        | "async_io"
                 );
                 if is_user_cap || is_std_cap {
                     if matches!(cap_name.as_str(), "json" | "hash" | "io" | "log") {

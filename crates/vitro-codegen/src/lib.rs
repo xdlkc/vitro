@@ -1400,4 +1400,182 @@ pub fn make_task(id: Int) -> Task {
 "#;
         compile_rlib_no_warnings(shadowed_src, "shadowed_task");
     }
+
+    #[test]
+    fn compiles_and_runs_traits_bounded_generics_and_multimodule_impls() {
+        let dir = unique_test_path("cg_traits");
+        let _dir_guard = TempDirGuard { path: dir.clone() };
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("models.vt"),
+            r##"module app::models
+
+pub trait Showable {
+  fn show(self) -> String
+}
+
+pub trait HasLen {
+  fn get(self, idx: Int) -> Option<String>
+}
+
+pub struct Order {
+  id: Int,
+  note: String,
+}
+
+impl Showable for Order {
+  fn show(self) -> String {
+    self.note + ":" + to_string(self.id)
+  }
+}
+
+impl HasLen for Order {
+  fn get(self, idx: Int) -> Option<String> {
+    if idx == 0 {
+      Some(self.note)
+    } else {
+      None
+    }
+  }
+}
+
+impl Showable for Int {
+  fn show(self) -> String {
+    "#" + to_string(self)
+  }
+}
+
+impl Order {
+  pub fn double_id(self) -> Int {
+    self.id * 2
+  }
+}
+"##,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join("main.vt"),
+            r#"module app::main
+
+import app::models::{Showable, Order}
+
+fn wrap_show<T: Showable>(x: T) -> String {
+  "[" + x.show() + "]"
+}
+
+fn main() -> Result<Unit, String> effects [io.write] {
+  let ord = Order { id: 7, note: "pay" }
+  let g = match ord.get(0) {
+    Some(s) => s,
+    None => "none",
+  }
+  io.println(wrap_show(ord) + "|" + wrap_show(9) + "|" + to_string(ord.double_id()) + "|" + g)
+  Ok(())
+}
+"#,
+        )
+        .unwrap();
+
+        let loaded = vitro_check::load_program(&dir.join("main.vt")).expect("load trait program");
+        let rep = vitro_check::check_program(&loaded);
+        assert!(rep.is_ok(), "check errors:\n{}", rep.to_human());
+
+        let bin_path = unique_test_path("cg_traits_bin");
+        let _bin_guard = TempFileGuard {
+            path: bin_path.clone(),
+        };
+        build_program_binary(&loaded, &bin_path).expect("build traits binary");
+        let out = Command::new(&bin_path).output().expect("run traits binary");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "[pay:7]|[#9]|14|pay"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_async_await_and_async_io_binary() {
+        use std::net::TcpListener;
+
+        let dir = unique_test_path("cg_async");
+        let _dir_guard = TempDirGuard { path: dir.clone() };
+        fs::create_dir_all(&dir).unwrap();
+        let txt_path = dir.join("native_async.txt");
+        let path_str = txt_path.to_string_lossy().replace('\\', "/");
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        let src = format!(
+            r#"
+module demo::async_native
+
+trait AsyncWorker {{
+  async fn run(self, name: String) -> String effects [async.io]
+}}
+
+struct DelayWorker {{
+  ms: Int,
+}}
+
+impl AsyncWorker for DelayWorker {{
+  async fn run(self, name: String) -> String effects [async.io] {{
+    async_io.sleep_ms(self.ms).await
+    "ok:" + name
+  }}
+}}
+
+async fn main() -> Result<Unit, String> effects [async.io, io.write] {{
+  let _ = async_io.write_text("{path_str}", "native-io").await?
+  let content = async_io.read_text("{path_str}").await?
+
+  let fast = DelayWorker {{ ms: 5 }}.run("fast")
+  let slow = DelayWorker {{ ms: 800 }}.run("slow")
+  let winner = async_io.race([slow, fast]).await?
+
+  let pair = async_io.join_all([
+    DelayWorker {{ ms: 5 }}.run("a"),
+    DelayWorker {{ ms: 5 }}.run("b"),
+  ]).await
+
+  let srv = async_io.http_serve({port}, 2, |m, p| m + ":" + p)
+  let r1 = async_io.http_get("http://127.0.0.1:{port}/alpha").await?
+  let r2 = async_io.http_get("http://127.0.0.1:{port}/beta").await?
+  let served = srv.await?
+  assert(served == 2, "served 2")
+
+  io.println(content + "|" + winner + "|" + pair.join("+") + "|" + r1 + "," + r2)
+  Ok(())
+}}
+"#
+        );
+
+        let diags = check_source("async_native.vt", &src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let t0 = std::time::Instant::now();
+        let out = compile_and_run(&src, "async_native");
+        let elapsed = t0.elapsed();
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "native-io|ok:fast|ok:a+ok:b|GET:/alpha,GET:/beta"
+        );
+        let _ = elapsed;
+    }
 }

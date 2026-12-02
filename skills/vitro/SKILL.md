@@ -89,14 +89,16 @@ fn calc_net(amount: Int) -> Int
 }
 ```
 
-### Control Flow, Error Handling & Concurrency
+### Control Flow, Error Handling, Traits & Concurrency
 
 - **No `null`**: use `Option<T>` (`Some(v)`, `None`) and `Result<T, E>` (`Ok(v)`, `Err(e)`) with `?` propagation and exhaustive `match` (`Enum::Variant` required in both expressions and `match` patterns).
 - **Mutability**: `let` bindings are immutable (`E2004` on reassign); use `let mut x = 0` for local mutable variables.
 - **Value-semantics collections**: `List.push` returns a new list, so write `xs = xs.push(v)`.
 - **Loops**: `while cond { ... }`, `for x in xs { ... }`, `for i in 0..n { ... }`, `break`, `continue`.
 - **Closures**: `|x| x * 2`, `|x: Int| x + 1`, `|| compute()`.
+- **Traits & Bounded Generics**: declare interfaces with `[pub] trait Name { fn method(self) -> Self }` (`Self` refers to the implementing type), implement them on structs, enums, or primitives (`Int`, `Float`, `Bool`, `String`) via `impl Name for Type { ... }` (or inherent `impl Type { ... }`), and constrain generic functions with `<T: TraitA + TraitB>`.
 - **Concurrency (`effects [task.spawn]`)**: `task.spawn(|| ...) -> Task<T>`, `t.join() -> Result<T, String>`, `task.parallel_map(xs, |x| ...) -> List<R>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`.
+- **Async I/O (`effects [async.io]`)**: `async fn name(...) -> T` returns `Future<T>`; unwrap futures via postfix `fut.await` (canonical) or prefix `await fut` inside `async fn` / `test`, check completion with `fut.is_ready()`, or block synchronously with `async_io.block_on(fut)`. Standard async capabilities: `async_io.sleep_ms`, `yield_now`, `read_text`, `write_text`, `http_get`, `http_serve`, `join_all`, `race`. In `mock async_io`, remember `async fn` already wraps its return type in `Future<...>`.
 
 ### Mocks & Tests
 
@@ -125,7 +127,7 @@ test "process refund succeeds for paid order" {
 | **`String`** | `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)` |
 | **`List<T>`** | `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(f)`, `.fold(init, f)`, `.join(sep)` |
 | **`Map<K, V>`** | `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()` |
-| **Standard Capabilities** | `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.read_text`/`exists` (`fs.read`), `fs.write_text` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `http.get`/`respond_once`/`serve` (`net.http`), pure `json.*`, pure `hash.sha256` |
+| **Standard Capabilities** | `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.read_text`/`exists` (`fs.read`), `fs.write_text` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `http.get`/`respond_once`/`serve` (`net.http`), `async_io.sleep_ms`/`yield_now`/`read_text`/`write_text`/`http_get`/`http_serve`/`join_all`/`race`/`block_on` (`async.io`), pure `json.*`, pure `hash.sha256` |
 
 ## 4. Common Pitfalls & Diagnostic Codes
 

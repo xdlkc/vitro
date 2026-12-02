@@ -1340,3 +1340,164 @@ fn main() -> Result<String, String> effects [net.http, task.spawn, clock.sleep] 
         ))))
     );
 }
+
+#[test]
+fn traits_bounded_generics_inherent_and_primitive_impls_execute_cleanly() {
+    let dir = unique_temp_dir("traits_vm");
+    fs::write(
+        dir.join("models.vt"),
+        r##"module app::models
+
+pub trait Printable {
+  fn show(self) -> String
+}
+
+pub struct Account {
+  name: String,
+  balance: Int,
+}
+
+impl Printable for Account {
+  fn show(self) -> String {
+    self.name + ":" + to_string(self.balance)
+  }
+}
+
+impl Printable for Int {
+  fn show(self) -> String {
+    "#" + to_string(self)
+  }
+}
+
+impl Account {
+  pub fn bonus(self, delta: Int) -> Int {
+    self.balance + delta
+  }
+}
+"##,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("main.vt"),
+        r#"module app::main
+
+import app::models::{Printable, Account}
+
+fn format_any<T: Printable>(x: T) -> String {
+  "[" + x.show() + "]"
+}
+
+fn main() -> String {
+  let acc = Account { name: "alice", balance: 100 }
+  format_any(acc) + "|" + format_any(42) + "|" + to_string(acc.bonus(25))
+}
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_program(&dir.join("main.vt")).expect("load trait program");
+    let check_rep = check_program(&loaded);
+    assert!(
+        check_rep.is_ok() && check_rep.diagnostics.is_empty(),
+        "expected 0 diagnostics, got:\n{}",
+        check_rep.to_human()
+    );
+
+    let rep = run_program_main(&loaded).expect("trait program runs");
+    assert_eq!(
+        rep.return_value,
+        Value::String("[alice:100]|[#42]|125".to_string())
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn async_await_timer_race_join_all_file_http_and_mocks_work_in_vm() {
+    let dir = unique_temp_dir("async_io_vm");
+    let test_file = dir.join("greeting.txt");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let path_str = test_file.to_string_lossy().replace('\\', "/");
+    let src = format!(
+        r#"module app::async_demo
+
+trait AsyncLoader {{
+  async fn load_step(self, tag: String) -> String effects [async.io]
+}}
+
+struct TagLoader {{
+  delay_ms: Int,
+}}
+
+impl AsyncLoader for TagLoader {{
+  async fn load_step(self, tag: String) -> String effects [async.io] {{
+    async_io.sleep_ms(self.delay_ms).await
+    "loaded:" + tag
+  }}
+}}
+
+async fn load_pair(a: TagLoader, b: TagLoader) -> String effects [async.io] {{
+  let f1 = a.load_step("alpha")
+  let f2 = b.load_step("beta")
+  let results = async_io.join_all([f1, f2]).await
+  results.join("+")
+}}
+
+async fn main() -> Result<String, String> effects [async.io] {{
+  let write_res = async_io.write_text("{path_str}", "hello-async").await
+  let _ = write_res?
+  let content = async_io.read_text("{path_str}").await?
+
+  let fast = TagLoader {{ delay_ms: 5 }}.load_step("fast")
+  let slow = TagLoader {{ delay_ms: 800 }}.load_step("slow")
+  let winner = async_io.race([slow, fast]).await?
+
+  let srv = async_io.http_serve({port}, 2, |method, path| method + ":" + path)
+  let r1 = async_io.http_get("http://127.0.0.1:{port}/one").await?
+  let r2 = async_io.http_get("http://127.0.0.1:{port}/two").await?
+  let served = srv.await?
+  assert(served == 2, "served 2 async HTTP requests")
+
+  let pair = load_pair(TagLoader {{ delay_ms: 5 }}, TagLoader {{ delay_ms: 5 }}).await
+  Ok(content + "|" + winner + "|" + r1 + "," + r2 + "|" + pair)
+}}
+
+test "mock async_io works cleanly" {{
+  mock async_io {{
+    async fn read_text(path: String) -> Result<String, String> {{
+      Ok("mocked:" + path)
+    }}
+  }}
+  let res = async_io.read_text("virtual.txt").await
+  assert(res == Ok("mocked:virtual.txt"), "mocked async_io.read_text matches")
+}}
+"#
+    );
+
+    let diags = vitro_check::check_source("async_demo.vt", &src);
+    assert!(
+        diags.is_empty(),
+        "expected 0 check diagnostics, got: {diags:?}"
+    );
+
+    let module = parse_module(&src).expect("should parse");
+    let t0 = std::time::Instant::now();
+    let rep = run_main("async_demo.vt", &module).expect("async main succeeds");
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed.as_millis() < 500,
+        "async_io.race should return fast branch without waiting 800ms for slow branch, took {elapsed:?}"
+    );
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::String(
+            "hello-async|loaded:fast|GET:/one,GET:/two|loaded:alpha+loaded:beta".to_string()
+        ))))
+    );
+
+    let test_rep = run_tests("async_demo.vt", &src, &module, None);
+    assert!(test_rep.all_passed(), "{}", test_rep.to_human());
+    let _ = fs::remove_dir_all(&dir);
+}

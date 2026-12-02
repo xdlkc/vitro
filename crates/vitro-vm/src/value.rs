@@ -6,8 +6,118 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use vitro_syntax::Expr;
 
+use crate::error::RuntimeError;
+
 static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_FUTURE_ID: AtomicU64 = AtomicU64::new(1);
+
+pub type FutureWaiter = Box<dyn FnOnce(&Result<Value, RuntimeError>) + Send>;
+
+pub struct FutureState {
+    pub result: Option<Result<Value, RuntimeError>>,
+    pub listeners: Vec<FutureWaiter>,
+}
+
+#[derive(Clone)]
+pub struct FutureHandle {
+    pub id: u64,
+    pub inner: Arc<(Mutex<FutureState>, Condvar)>,
+}
+
+impl FutureHandle {
+    pub fn new_pending() -> Self {
+        Self {
+            id: NEXT_FUTURE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(FutureState {
+                    result: None,
+                    listeners: Vec::new(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn ready(val: Value) -> Self {
+        Self {
+            id: NEXT_FUTURE_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(FutureState {
+                    result: Some(Ok(val)),
+                    listeners: Vec::new(),
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn resolve(&self, res: Result<Value, RuntimeError>) {
+        let (lock, cvar) = &*self.inner;
+        let listeners = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if state.result.is_some() {
+                return;
+            }
+            state.result = Some(res.clone());
+            std::mem::take(&mut state.listeners)
+        };
+        cvar.notify_all();
+        for cb in listeners {
+            cb(&res);
+        }
+    }
+
+    pub fn is_ready(&self) -> bool {
+        let (lock, _) = &*self.inner;
+        let state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        state.result.is_some()
+    }
+
+    pub fn await_val(&self) -> Result<Value, RuntimeError> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(res) = &state.result {
+                return res.clone();
+            }
+            state = cvar.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+    }
+
+    pub fn on_ready<F>(&self, cb: F)
+    where
+        F: FnOnce(&Result<Value, RuntimeError>) + Send + 'static,
+    {
+        let (lock, _) = &*self.inner;
+        let ready_res = {
+            let mut state = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(res) = &state.result {
+                Some(res.clone())
+            } else {
+                state.listeners.push(Box::new(cb));
+                return;
+            }
+        };
+        if let Some(res) = ready_res {
+            cb(&res);
+        }
+    }
+}
+
+impl PartialEq for FutureHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for FutureHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FutureHandle")
+            .field("id", &self.id)
+            .finish()
+    }
+}
 
 pub type TaskJoinState = Arc<Mutex<Option<JoinHandle<Result<Value, String>>>>>;
 
@@ -248,9 +358,30 @@ pub enum Value {
     },
     Task(TaskHandle),
     Channel(ChannelHandle),
+    Future(FutureHandle),
 }
 
 impl Value {
+    pub fn impl_type_name(&self) -> Option<&str> {
+        match self {
+            Value::Int(_) => Some("Int"),
+            Value::Float(_) => Some("Float"),
+            Value::Bool(_) => Some("Bool"),
+            Value::String(_) => Some("String"),
+            Value::Unit => Some("Unit"),
+            Value::List(_) => Some("List"),
+            Value::Map(_) => Some("Map"),
+            Value::Option(_) => Some("Option"),
+            Value::Result(_) => Some("Result"),
+            Value::Task(_) => Some("Task"),
+            Value::Channel(_) => Some("Channel"),
+            Value::Future(_) => Some("Future"),
+            Value::Struct { name, .. } => Some(name.as_str()),
+            Value::EnumVariant { enum_name, .. } => Some(enum_name.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Int(_) => "Int",
@@ -269,6 +400,7 @@ impl Value {
             Value::Function { .. } => "Function",
             Value::Task(_) => "Task",
             Value::Channel(_) => "Channel",
+            Value::Future(_) => "Future",
         }
     }
 
@@ -385,6 +517,7 @@ impl fmt::Display for Value {
             Value::Function { name, .. } => write!(f, "<fn {name}>"),
             Value::Task(t) => write!(f, "<task #{}>", t.id),
             Value::Channel(c) => write!(f, "<channel #{}>", c.id),
+            Value::Future(fut) => write!(f, "<future #{}>", fut.id),
         }
     }
 }

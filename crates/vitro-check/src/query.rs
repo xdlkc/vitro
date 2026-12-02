@@ -156,6 +156,89 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
                     });
                 }
             }
+            Item::Trait(tr) => {
+                if matches_filter(&tr.name, filter) {
+                    let members = tr
+                        .methods
+                        .iter()
+                        .map(|m| {
+                            let async_kw = if m.is_async { "async " } else { "" };
+                            let eff = if m.effects.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" effects [{}]", format_effects(&m.effects))
+                            };
+                            format!(
+                                "{async_kw}fn {}({}){}{}",
+                                m.name,
+                                format_params_with_self(m.has_self, &m.params),
+                                format_ret(m.return_type.as_ref()),
+                                eff
+                            )
+                        })
+                        .collect();
+                    symbols.push(SymbolEntry {
+                        kind: "trait",
+                        name: tr.name.clone(),
+                        signature: format!("trait {}", tr.name),
+                        effects: Vec::new(),
+                        contracts: 0,
+                        members,
+                        impact: collect_impact(module, &tr.name),
+                        line: tr.span.line,
+                    });
+                }
+            }
+            Item::Impl(im) => {
+                let target_str = format_type(&im.target_type);
+                let header = match &im.trait_name {
+                    Some(tr) => format!("impl {} for {target_str}", tr.join("::")),
+                    None => format!("impl {target_str}"),
+                };
+                let trait_match = im
+                    .trait_name
+                    .as_ref()
+                    .is_some_and(|tr| tr.join("::") == filter.unwrap_or(""));
+                if filter.is_none()
+                    || matches_filter(&target_str, filter)
+                    || trait_match
+                    || matches_filter(&header, filter)
+                {
+                    let members = im
+                        .methods
+                        .iter()
+                        .map(|m| {
+                            let async_kw = if m.is_async { "async " } else { "" };
+                            let eff = if m.effects.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" effects [{}]", format_effects(&m.effects))
+                            };
+                            format!(
+                                "{async_kw}fn {}({}){}{}",
+                                m.name,
+                                format_params_with_self(m.has_self, &m.params),
+                                format_ret(m.return_type.as_ref()),
+                                eff
+                            )
+                        })
+                        .collect();
+                    symbols.push(SymbolEntry {
+                        kind: "impl",
+                        name: header.clone(),
+                        signature: header,
+                        effects: Vec::new(),
+                        contracts: im
+                            .methods
+                            .iter()
+                            .map(|m| m.requires.len() + m.ensures.len())
+                            .sum(),
+                        members,
+                        impact: Vec::new(),
+                        line: im.span.line,
+                    });
+                }
+            }
             Item::Function(f) => {
                 if matches_filter(&f.name, filter) {
                     let effects: Vec<String> = f.effects.iter().map(EffectRef::as_dotted).collect();
@@ -164,12 +247,13 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
                     } else {
                         format!(" effects [{}]", effects.join(", "))
                     };
-                    let tp = format_type_params(&f.type_params);
+                    let async_kw = if f.is_async { "async " } else { "" };
+                    let tp = format_type_params_with_bounds(&f.type_params, &f.type_bounds);
                     symbols.push(SymbolEntry {
                         kind: "fn",
                         name: f.name.clone(),
                         signature: format!(
-                            "fn {}{}({}){}{}",
+                            "{async_kw}fn {}{}({}){}{}",
                             f.name,
                             tp,
                             format_params(&f.params),
@@ -373,6 +457,13 @@ fn collect_impact(module: &Module, symbol: &str) -> Vec<String> {
             Item::Enum(e) if e.name != symbol && enum_references(e, symbol) => {
                 Some(e.name.clone())
             }
+            Item::Trait(tr) if tr.name != symbol && trait_references(tr, symbol) => {
+                Some(tr.name.clone())
+            }
+            Item::Impl(im) if impl_references(im, symbol) => Some(match &im.trait_name {
+                Some(tr) => format!("impl {} for {}", tr.join("::"), format_type(&im.target_type)),
+                None => format!("impl {}", format_type(&im.target_type)),
+            }),
             Item::Function(f) if fn_references(f, symbol) => Some(f.name.clone()),
             Item::Test(t) if block_references(&t.body, symbol) => {
                 Some(format!("test \"{}\"", t.name))
@@ -423,10 +514,34 @@ fn enum_references(en: &EnumDecl, symbol: &str) -> bool {
     })
 }
 
+fn trait_references(tr: &TraitDecl, symbol: &str) -> bool {
+    tr.methods.iter().any(|m| {
+        m.params
+            .iter()
+            .any(|p| type_expr_references(&p.ty, symbol))
+            || m.return_type
+                .as_ref()
+                .is_some_and(|r| type_expr_references(r, symbol))
+            || m.effects.iter().any(|e| e.as_dotted() == symbol)
+    })
+}
+
+fn impl_references(im: &ImplDecl, symbol: &str) -> bool {
+    im.trait_name
+        .as_ref()
+        .is_some_and(|segs| segs.last().map(String::as_str) == Some(symbol) || segs.join("::") == symbol)
+        || type_expr_references(&im.target_type, symbol)
+        || im.methods.iter().any(|m| fn_references(m, symbol))
+}
+
 fn fn_references(func: &FnDecl, symbol: &str) -> bool {
-    func.params
+    func.type_bounds
         .iter()
-        .any(|p| type_expr_references(&p.ty, symbol))
+        .any(|b| b.traits.iter().any(|t| t.join("::") == symbol || t.last().map(String::as_str) == Some(symbol)))
+        || func
+            .params
+            .iter()
+            .any(|p| type_expr_references(&p.ty, symbol))
         || func
             .return_type
             .as_ref()
@@ -494,9 +609,9 @@ fn expr_references(expr: &Expr, symbol: &str) -> bool {
         ExprKind::Binary { left, right, .. } => {
             expr_references(left, symbol) || expr_references(right, symbol)
         }
-        ExprKind::Unary { expr: inner, .. } | ExprKind::Try(inner) => {
-            expr_references(inner, symbol)
-        }
+        ExprKind::Unary { expr: inner, .. }
+        | ExprKind::Try(inner)
+        | ExprKind::Await(inner) => expr_references(inner, symbol),
         ExprKind::Call { callee, args } => {
             expr_references(callee, symbol) || args.iter().any(|a| expr_references(a, symbol))
         }
@@ -601,6 +716,26 @@ fn format_type_params(params: &[String]) -> String {
     }
 }
 
+fn format_type_params_with_bounds(params: &[String], bounds: &[TypeBound]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let rendered: Vec<String> = params
+        .iter()
+        .map(|tp| {
+            if let Some(b) = bounds.iter().find(|b| &b.param == tp)
+                && !b.traits.is_empty()
+            {
+                let trs: Vec<String> = b.traits.iter().map(|segs| segs.join("::")).collect();
+                format!("{tp}: {}", trs.join(" + "))
+            } else {
+                tp.clone()
+            }
+        })
+        .collect();
+    format!("<{}>", rendered.join(", "))
+}
+
 fn format_type(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named { name, args, .. } => {
@@ -628,6 +763,17 @@ fn format_params(params: &[Param]) -> String {
         .map(|p| format!("{}: {}", p.name, format_type(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn format_params_with_self(has_self: bool, params: &[Param]) -> String {
+    let mut parts = Vec::new();
+    if has_self {
+        parts.push("self".to_string());
+    }
+    for p in params {
+        parts.push(format!("{}: {}", p.name, format_type(&p.ty)));
+    }
+    parts.join(", ")
 }
 
 fn format_ret(ret: Option<&TypeExpr>) -> String {

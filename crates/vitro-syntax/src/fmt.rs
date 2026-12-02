@@ -111,6 +111,8 @@ impl<'a> Formatter<'a> {
             Item::TypeAlias(ta) => self.format_type_alias(ta, indent),
             Item::Struct(st) => self.format_struct(st, indent),
             Item::Enum(en) => self.format_enum(en, indent),
+            Item::Trait(tr) => self.format_trait(tr, indent),
+            Item::Impl(im) => self.format_impl(im, indent),
             Item::Function(func) => self.format_fn(func, indent),
             Item::Test(test) => self.format_test(test, indent),
             Item::Mock(mock) => self.format_mock(mock, indent),
@@ -251,21 +253,104 @@ impl<'a> Formatter<'a> {
         self.out.push('}');
     }
 
+    fn format_trait(&mut self, tr: &TraitDecl, indent: usize) {
+        self.push_indent(indent);
+        let vis = if tr.is_pub { "pub " } else { "" };
+        let has_inside = self.has_comments_in_range(tr.span.start, tr.span.end);
+        if tr.methods.is_empty() && !has_inside {
+            let _ = write!(self.out, "{vis}trait {} {{}}", tr.name);
+            return;
+        }
+        let _ = write!(self.out, "{vis}trait {} {{", tr.name);
+        self.emit_trailing_comment(tr.span.line, tr.span.start);
+        self.out.push('\n');
+        for m in &tr.methods {
+            self.emit_comments_before(m.span.start, indent + 1);
+            self.format_trait_method(m, indent + 1);
+            self.emit_trailing_comment(m.span.end_line, m.span.end);
+            self.out.push('\n');
+        }
+        self.emit_comments_before(tr.span.end, indent + 1);
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_trait_method(&mut self, m: &TraitMethod, indent: usize) {
+        let async_kw = if m.is_async { "async " } else { "" };
+        let params_inline = format_params_inline_with_self(m.has_self, &m.params);
+        let ret = format_ret_opt(m.return_type.as_ref());
+        let eff = format_effects_opt(&m.effects);
+        let single_line = format!("{async_kw}fn {}({params_inline}){ret}{eff}", m.name);
+        self.push_indent(indent);
+        if indent * 2 + single_line.len() <= 80 || m.params.is_empty() {
+            self.out.push_str(&single_line);
+        } else {
+            let _ = writeln!(self.out, "{async_kw}fn {}(", m.name);
+            if m.has_self {
+                self.push_indent(indent + 1);
+                self.out.push_str("self,\n");
+            }
+            for p in &m.params {
+                self.push_indent(indent + 1);
+                let _ = writeln!(self.out, "{}: {},", p.name, format_type_expr(&p.ty));
+            }
+            self.push_indent(indent);
+            let _ = write!(self.out, "){}{}", ret, eff);
+        }
+    }
+
+    fn format_impl(&mut self, im: &ImplDecl, indent: usize) {
+        self.push_indent(indent);
+        let header = match &im.trait_name {
+            Some(tr) => format!(
+                "impl {} for {}",
+                tr.join("::"),
+                format_type_expr(&im.target_type)
+            ),
+            None => format!("impl {}", format_type_expr(&im.target_type)),
+        };
+        let has_inside = self.has_comments_in_range(im.span.start, im.span.end);
+        if im.methods.is_empty() && !has_inside {
+            let _ = write!(self.out, "{header} {{}}");
+            return;
+        }
+        let _ = write!(self.out, "{header} {{");
+        self.emit_trailing_comment(im.span.line, im.span.start);
+        self.out.push('\n');
+        for m in &im.methods {
+            self.emit_comments_before(m.span.start, indent + 1);
+            self.format_fn(m, indent + 1);
+            self.emit_trailing_comment(m.span.end_line, m.span.end);
+            self.out.push('\n');
+        }
+        self.emit_comments_before(im.span.end, indent + 1);
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
     fn format_fn(&mut self, func: &FnDecl, indent: usize) {
         self.push_indent(indent);
         let vis = if func.is_pub { "pub " } else { "" };
-        let tp = format_type_params(&func.type_params);
-        let params_inline = format_params_inline(&func.params);
+        let async_kw = if func.is_async { "async " } else { "" };
+        let tp = format_type_params_with_bounds(&func.type_params, &func.type_bounds);
+        let params_inline = format_params_inline_with_self(func.has_self, &func.params);
         let ret = format_ret_opt(func.return_type.as_ref());
         let eff = format_effects_opt(&func.effects);
         let has_contracts = !func.requires.is_empty() || !func.ensures.is_empty();
 
-        let header_single = format!("{vis}fn {}{}({}){}", func.name, tp, params_inline, ret);
+        let header_single = format!(
+            "{vis}{async_kw}fn {}{}({}){}",
+            func.name, tp, params_inline, ret
+        );
         let multiline_params = !func.params.is_empty()
             && (indent * 2 + header_single.len() + eff.len() > 80);
 
         if multiline_params {
-            let _ = writeln!(self.out, "{vis}fn {}{}(", func.name, tp);
+            let _ = writeln!(self.out, "{vis}{async_kw}fn {}{}(", func.name, tp);
+            if func.has_self {
+                self.push_indent(indent + 1);
+                self.out.push_str("self,\n");
+            }
             for p in &func.params {
                 self.push_indent(indent + 1);
                 let _ = writeln!(self.out, "{}: {},", p.name, format_type_expr(&p.ty));
@@ -566,6 +651,10 @@ impl<'a> Formatter<'a> {
                 self.format_postfix_target(inner, indent, allow_struct_lit);
                 self.out.push('?');
             }
+            ExprKind::Await(inner) => {
+                self.format_postfix_target(inner, indent, allow_struct_lit);
+                self.out.push_str(".await");
+            }
             ExprKind::Closure { params, body } => {
                 if params.is_empty() {
                     self.out.push_str("|| ");
@@ -779,6 +868,26 @@ fn format_type_params(params: &[String]) -> String {
     }
 }
 
+fn format_type_params_with_bounds(params: &[String], bounds: &[TypeBound]) -> String {
+    if params.is_empty() {
+        return String::new();
+    }
+    let rendered: Vec<String> = params
+        .iter()
+        .map(|tp| {
+            if let Some(b) = bounds.iter().find(|b| &b.param == tp)
+                && !b.traits.is_empty()
+            {
+                let trs: Vec<String> = b.traits.iter().map(|segs| segs.join("::")).collect();
+                format!("{tp}: {}", trs.join(" + "))
+            } else {
+                tp.clone()
+            }
+        })
+        .collect();
+    format!("<{}>", rendered.join(", "))
+}
+
 fn format_type_expr(ty: &TypeExpr) -> String {
     match ty {
         TypeExpr::Named { name, args, .. } => {
@@ -806,6 +915,17 @@ fn format_params_inline(params: &[Param]) -> String {
         .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
         .collect::<Vec<_>>()
         .join(", ")
+}
+
+fn format_params_inline_with_self(has_self: bool, params: &[Param]) -> String {
+    let mut parts = Vec::new();
+    if has_self {
+        parts.push("self".to_string());
+    }
+    for p in params {
+        parts.push(format!("{}: {}", p.name, format_type_expr(&p.ty)));
+    }
+    parts.join(", ")
 }
 
 fn format_ret_opt(ret: Option<&TypeExpr>) -> String {
@@ -859,6 +979,7 @@ fn expr_prec(kind: &ExprKind) -> u8 {
         ExprKind::Binary { op, .. } => binop_prec(*op),
         ExprKind::Unary { .. } => 8,
         ExprKind::Try(_)
+        | ExprKind::Await(_)
         | ExprKind::Call { .. }
         | ExprKind::MethodCall { .. }
         | ExprKind::Field { .. }

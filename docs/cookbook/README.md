@@ -15,7 +15,7 @@
 | **内存与语义模型** | 默认不可变值语义 + `let mut` 局部可变性，**无需手写生命周期 `'a`** | 显式所有权、借用检查器与生命周期标注 | 垃圾回收（GC）+ 引用共享可变状态 |
 | **副作用与权限边界** | 函数签名强制声明 `effects [...]`，外部资源抽象为 `capability` | 副作用隐式存在于任意函数体内 | 任意函数可随时读写文件、网络或全局变量 |
 | **空值与错误处理** | 零 `null`，原生 `Option<T>` / `Result<T, E>` + `?` 传播 + 穷尽 `match` | 同样采用 `Option` / `Result` + `?` + 穷尽匹配 | Go 多返回值 `err`（易忽略）；TS 需依赖运行时或严格空检查 |
-| **抽象能力（0.0.1）** | 泛型 `<T>`、一等公民 `Fn(A) -> B` 与闭包、`vitro.toml` 多文件 `import` / `pub` | Trait + 泛型 + 闭包 + Cargo 模块体系 | Go 泛型/接口或 TS 结构化类型 |
+| **抽象能力（0.0.1）** | 泛型 `<T>` / `<T: Trait>`、`trait` / `impl` 接口、`Self`、一等公民 `Fn(A) -> B` 与闭包、`async`/`await` + `Future<T>`、`import` / `pub` | Trait + 泛型 + async/await + Cargo 模块体系 | Go 泛型/接口或 TS 结构化类型 |
 | **契约与验证** | 一等公民精化类型（`Int(1..=100)`）、`requires`/`ensures` 与 `SplitMix64` 自动模糊测试 | 主要依赖外部库或手动编写单元测试 | 主要依赖运行期断言或第三方校验库 |
 | **沙箱与故障复现** | 语言级 `mock` + 确定性 VM + `--trace-dir` 录制与 `vitro replay` | 需通过 Trait DI 手工搭 Mock 框架，默认无内置轨迹回放 | 依赖接口 Mock 或录制回放代理工具 |
 | **AI Agent 友好性** | 幂等保留注释格式化（`vitro fmt`）、`query --impact`、AST 级 `vitro edit` 与 JSON 诊断 | 语法糖与过程宏较多，局部推理成本相对更高 | 缺少语言内置的契约边界与确定性沙箱 |
@@ -31,16 +31,16 @@ flowchart LR
   P1["第 1-3 章：语法、值语义与代数类型"] --> P2["第 4-5 章：泛型、闭包与副作用边界"]
   P2 --> P3["第 6-7 章：精化契约与 In Vitro 沙箱回放"]
   P3 --> P4["第 8-9 章：多文件工程、标准库与双后端构建"]
-  P4 --> P5["第 10-12 章：Task Hub 实战、横评与结构化并发"]
+  P4 --> P5["第 10-13 章：Task Hub 实战、横评、并发与 Trait/异步"]
 ```
 
 - **初识 Vitro（约 1 小时）**：按顺序阅读第 1 章至第 3 章，跑通环境搭建、基础控制流与穷尽 `match`。
 - **掌握安全与抽象核心（约 2 小时）**：深入第 4 章至第 7 章，理解泛型、闭包、副作用、精化契约以及离线轨迹回放。
-- **工程化落地、并发与架构选型（约 3 小时）**：阅读第 8 章至第 12 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析、与 Rust/Go/Java/Python 的实测基准对照，以及基于 `Task<T>`、`Channel<T>`、`task.parallel_map` 与并发 `http.serve` 的多核并发编程。
+- **工程化落地、并发与架构选型（约 3.5 小时）**：阅读第 8 章至第 13 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析、与 Rust/Go/Java/Python 的实测基准对照、基于 `Task<T>`/`Channel<T>`/`task.parallel_map` 的多核并发编程，以及 `trait`/`impl` 约束泛型和 `async`/`await` 异步 I/O。
 
 ---
 
-## 全书目录（12 章）
+## 全书目录（13 章）
 
 | 章节 | 标题 | 核心内容 |
 | --- | --- | --- |
@@ -56,6 +56,7 @@ flowchart LR
 | 第 10 章 | [综合实战：`examples/task_hub` 多文件服务剖析](./10-capstone-task-hub.md) | 逐文件剖析多模块后端工程 `examples/task_hub` 的建模、存储、服务、测试与双后端部署 |
 | 第 11 章 | [后端语言深度横评与实测基准报告（Vitro 0.0.1 vs Rust / Go / Java / Python）](./11-backend-benchmark-comparison.md) | 五大维度深度对比 + 本机 5 组可复现基准实测（工具链延迟、CPU/SHA-256、JSON 流水线、Agent 12 ms 闭环、12 核并发加速比）与选型矩阵 |
 | 第 12 章 | [结构化并发、多核并行与消息通道](./12-concurrency.md) | 零生命周期并发模型、`Task<T>`（`task.spawn`/`.join`）、保序 `task.parallel_map`、`Channel<T>` 通道、并发 `http.serve` 与 VM/Native 行为对照 |
+| 第 13 章 | [Trait 接口、约束泛型与 `async`/`await` 异步 I/O](./13-traits-and-async-io.md) | `trait`/`impl` 与原生类型扩展、`<T: TraitA + TraitB>` 静态多态、`async fn`/`.await`/`Future<T>`、`async_io` 反应堆原语与确定性 `mock async_io` 实战 |
 
 ---
 

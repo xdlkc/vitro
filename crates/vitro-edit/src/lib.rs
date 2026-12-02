@@ -940,6 +940,53 @@ pub fn run(x: Int) -> Int {
         assert_eq!(format_source(formatted).expect("reformat"), *formatted);
     }
 
+    #[test]
+    fn formats_and_edits_traits_impls_bounds_and_async_await() {
+        let src = r#"// Traits & Async
+module app::traits_edit
+
+pub trait Printable {
+  fn show(self) -> String
+}
+
+struct Job {
+  id: Int,
+}
+
+impl Printable for Job {
+  fn show(self) -> String {
+    "job#" + to_string(self.id)
+  }
+}
+
+fn render<T: Printable>(x: T) -> String {
+  x.show()
+}
+
+async fn run(j: Job) -> String {
+  let _ = async_io.sleep_ms(1).await
+  render(j)
+}
+"#;
+        let res = apply_add_effect("traits_edit.vt", src, "run", "async.io");
+        assert!(res.applied);
+        assert!(res.ok, "expected ok after add_effect: {:?}", res.diagnostics);
+        let formatted = res.formatted_source.as_ref().expect("formatted source");
+        assert!(formatted.contains("async fn run(j: Job) -> String effects [async.io]"));
+        assert!(formatted.contains("fn render<T: Printable>(x: T) -> String"));
+        assert!(formatted.contains("impl Printable for Job"));
+        assert_eq!(format_source(formatted).expect("reformat"), *formatted);
+
+        let body_res = replace_fn_body(
+            "traits_edit.vt",
+            formatted,
+            "run",
+            "{\n  let u = async_io.yield_now().await\n  let _ = u\n  render(j)\n}",
+        );
+        assert!(body_res.applied);
+        assert!(body_res.ok, "expected ok after replace_fn_body: {:?}", body_res.diagnostics);
+    }
+
     /// Minimal strict RFC 8259 JSON validator so tests verify `to_json()` without external deps.
     fn validate_json(input: &str) -> Result<(), String> {
         let mut p = JsonParser {

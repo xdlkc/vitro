@@ -69,7 +69,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     );
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human_out.contains("OK: checked 9 file(s), 0 errors, 0 warnings"),
+        human_out.contains("OK: checked 10 file(s), 0 errors, 0 warnings"),
         "unexpected human output: {human_out}"
     );
 
@@ -81,7 +81,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     assert!(json.status.success());
     let json_out = String::from_utf8_lossy(&json.stdout);
     assert!(json_out.contains("\"ok\": true"));
-    assert!(json_out.contains("\"files_checked\": 9"));
+    assert!(json_out.contains("\"files_checked\": 10"));
     assert!(json_out.contains("\"error_count\": 0"));
 }
 
@@ -191,7 +191,7 @@ fn cli_test_and_replay_examples_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"ok\": true"));
-    assert!(stdout.contains("\"files_tested\": 6"));
+    assert!(stdout.contains("\"files_tested\": 7"));
     assert!(stdout.contains("\"failed\": 0"));
 
     // Find a generated trace JSON file and replay it via `vitro replay`
@@ -1344,6 +1344,151 @@ fn cli_concurrent_pipeline_check_test_run_bundle_and_native_e2e() {
         String::from_utf8_lossy(&exec_native.stdout).trim(),
         "mapped=11,21,31,41,51,61\nstream_sum=216\nworker=worker-ok"
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_traits_and_async_check_test_run_doc_query_bundle_and_native_e2e() {
+    use std::net::TcpListener;
+
+    let src_file = repo_root().join("examples").join("traits_and_async.vt");
+    let dir = unique_temp_dir("traits_and_async");
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+
+    let tmp_txt = dir.join("demo_async.txt");
+    let raw = fs::read_to_string(&src_file).expect("read traits_and_async.vt");
+    let custom_src = raw
+        .replace("18765", &port.to_string())
+        .replace(
+            "/tmp/vitro_traits_async_demo.txt",
+            &tmp_txt.to_string_lossy().replace('\\', "/"),
+        );
+    let custom_file = dir.join("traits_and_async.vt");
+    fs::write(&custom_file, &custom_src).expect("write temp traits_and_async.vt");
+
+    let bundle_bin = dir.join("traits_async_bundle");
+    let native_bin = dir.join("traits_async_native");
+
+    // 1. `vitro check --json` & `fmt --check`
+    let check = Command::new(vitro_bin())
+        .args(["check", "--json"])
+        .arg(&src_file)
+        .output()
+        .expect("run vitro check on traits_and_async.vt");
+    assert!(
+        check.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(check_out.contains("\"error_count\": 0"), "{check_out}");
+
+    let fmt_check = Command::new(vitro_bin())
+        .args(["fmt", "--check"])
+        .arg(&src_file)
+        .output()
+        .expect("run vitro fmt --check");
+    assert!(
+        fmt_check.status.success(),
+        "fmt --check failed:\n{}",
+        String::from_utf8_lossy(&fmt_check.stdout)
+    );
+
+    // 2. `vitro query` & `vitro doc`
+    let query = Command::new(vitro_bin())
+        .args(["query", "--json"])
+        .arg(&src_file)
+        .output()
+        .expect("run vitro query");
+    assert!(query.status.success());
+    let query_out = String::from_utf8_lossy(&query.stdout);
+    assert!(query_out.contains("\"kind\": \"trait\""), "{query_out}");
+    assert!(query_out.contains("\"kind\": \"impl\""), "{query_out}");
+
+    let doc_dir = dir.join("doc_out");
+    let doc = Command::new(vitro_bin())
+        .args(["doc", "-o"])
+        .arg(&doc_dir)
+        .arg(&src_file)
+        .output()
+        .expect("run vitro doc");
+    assert!(doc.status.success());
+    let mut doc_out = String::new();
+    for entry in fs::read_dir(&doc_dir).expect("read doc_out") {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|s| s.to_str()) == Some("md") {
+            doc_out.push_str(&fs::read_to_string(&path).unwrap());
+        }
+    }
+    assert!(doc_out.contains("## Traits"), "{doc_out}");
+    assert!(doc_out.contains("async fn fetch"), "{doc_out}");
+    assert!(doc_out.contains("<T: Summarizable>"), "{doc_out}");
+
+    // 3. `vitro test --json`
+    let test = Command::new(vitro_bin())
+        .args(["test", "--json"])
+        .arg(&custom_file)
+        .output()
+        .expect("run vitro test");
+    assert!(
+        test.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let test_out = String::from_utf8_lossy(&test.stdout);
+    assert!(test_out.contains("\"passed\": 3"), "{test_out}");
+    assert!(test_out.contains("\"failed\": 0"), "{test_out}");
+
+    // 4. `vitro build` (zero-rustc bundle) + execute
+    let build_bundle = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&bundle_bin)
+        .arg(&custom_file)
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .expect("run vitro build bundle");
+    assert!(build_bundle.status.success());
+
+    let exec_bundle = Command::new(&bundle_bin)
+        .env("PATH", "/bin:/usr/bin")
+        .env("VITRO_BIN", vitro_bin())
+        .output()
+        .expect("execute bundle");
+    assert!(
+        exec_bundle.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_bundle.stderr)
+    );
+    let bundle_out = String::from_utf8_lossy(&exec_bundle.stdout);
+    assert!(bundle_out.contains("summary=auth-gw(12ms) -> 20"), "{bundle_out}");
+    assert!(bundle_out.contains("primitive=code#200 -> 201"), "{bundle_out}");
+    assert!(bundle_out.contains("http=GET:/health,GET:/ready(2)"), "{bundle_out}");
+
+    // 5. `vitro build --backend native` + execute
+    let build_native = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&native_bin)
+        .arg(&custom_file)
+        .output()
+        .expect("run vitro build --backend native");
+    assert!(
+        build_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_native.stderr)
+    );
+    let exec_native = Command::new(&native_bin).output().expect("run native binary");
+    assert!(
+        exec_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_native.stderr)
+    );
+    let native_out = String::from_utf8_lossy(&exec_native.stdout);
+    assert_eq!(native_out.trim(), bundle_out.trim());
 
     let _ = fs::remove_dir_all(&dir);
 }
