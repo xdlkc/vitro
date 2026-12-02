@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 360" width="960" height="360" role="img">
   <rect x="0.5" y="0.5" width="959" height="359" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">基准 4：AI Agent 5 步自动修复闭环耗时分解（总计 12.44 ms，全程零 rustc）</text>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">场景 5：AI Agent 5 步自动修复闭环耗时分解（总计 12.44 ms，全程零 rustc）</text>
   <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">实际执行路径：发现 E2001 副作用缺失 → AST 级修复 → 二次核验 → 沙箱测试录制 → 离线零 I/O 回放</text>
   <rect x="28.0" y="84" width="208.2" height="46" rx="6" fill="#ef4444"/>
   <text x="133.1" y="104" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="12" font-weight="700" fill="#ffffff">2.89 ms</text>

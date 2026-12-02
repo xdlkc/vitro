@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 580" width="960" height="580" role="img">
   <rect x="0.5" y="0.5" width="959" height="579" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">基准 2 &amp; 3：CPU 计算与后端 JSON 业务流水线实测对比（越短越好，单位：ms）</text>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">场景 2 &amp; 3：CPU 计算与后端 JSON 业务流水线实测对比（越短越好，单位：ms）</text>
   <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">Vitro Native AOT 接近 Rust -O；Vitro VM 适合单元测试与沙箱拦截，重计算应使用 --backend native</text>
   <rect x="24" y="76" width="448" height="232" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
   <text x="38" y="100" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">2A. 纯整数素数计数 N=10,000</text>

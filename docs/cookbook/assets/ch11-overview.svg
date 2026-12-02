@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 270" width="960" height="270" role="img">
+  <rect x="0.5" y="0.5" width="959" height="269" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">Vitro 0.0.1 本机实测成绩速览（Apple M6 · 12 核 · macOS 27.2.1）</text>
+  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">4 项核心指标一目了然：日常开发靠极速零 rustc 沙箱，上线重计算切换 --backend native 跑满多核</text>
+
+  <!-- Card 1 -->
+  <rect x="28" y="78" width="214" height="166" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="28" y="78" width="214" height="6" rx="3" fill="#2563eb"/>
+  <text x="44" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">开发查错速度</text>
+  <text x="44" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="800" fill="#1d4ed8">2.85 ms</text>
+  <rect x="44" y="168" width="148" height="22" rx="11" fill="#dbeafe"/>
+  <text x="118" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#1e40af">快 Rust 10.2× · 零 rustc</text>
+  <text x="44" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">默认 bundle 打包仅 2.19 ms</text>
+
+  <!-- Card 2 -->
+  <rect x="258" y="78" width="214" height="166" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="258" y="78" width="214" height="6" rx="3" fill="#0891b2"/>
+  <text x="274" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">单核算力 (Native)</text>
+  <text x="274" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="800" fill="#0e7490">11.98 ms</text>
+  <rect x="274" y="168" width="176" height="22" rx="11" fill="#cffafe"/>
+  <text x="362" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#155e75">追平 Rust · 快 Python 40.9×</text>
+  <text x="274" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">50 万以内素数计数实测</text>
+
+  <!-- Card 3 -->
+  <rect x="488" y="78" width="214" height="166" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="488" y="78" width="214" height="6" rx="3" fill="#16a34a"/>
+  <text x="504" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">12 核并行 (parallel_map)</text>
+  <text x="504" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="800" fill="#15803d">21.64 ms</text>
+  <rect x="504" y="168" width="176" height="22" rx="11" fill="#dcfce7"/>
+  <text x="592" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#166534">4.40× 加速 · 快 Python 274×</text>
+  <text x="504" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">无 Send/Sync/生命周期标注</text>
+
+  <!-- Card 4 -->
+  <rect x="718" y="78" width="214" height="166" rx="10" fill="#f8fafc" stroke="#cbd5e1" stroke-width="1"/>
+  <rect x="718" y="78" width="214" height="6" rx="3" fill="#7c3aed"/>
+  <text x="734" y="108" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#1e293b">Agent 5 步自愈闭环</text>
+  <text x="734" y="152" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="28" font-weight="800" fill="#6d28d9">12.44 ms</text>
+  <rect x="734" y="168" width="176" height="22" rx="11" fill="#ede9fe"/>
+  <text x="822" y="183" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#5b21b6">报错 → AST 修复 → 离线回放</text>
+  <text x="734" y="218" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" fill="#475569">全程 JSON 交互 · 零 rustc</text>
+</svg>

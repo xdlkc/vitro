@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img">
   <rect x="0.5" y="0.5" width="959" height="539" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">基准 1：开发反馈、构建耗时与冷启动延迟对比（越短越好，单位：ms）</text>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">场景 1：开发反馈、构建耗时与冷启动延迟对比（越短越好，单位：ms）</text>
   <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">Apple M6 · macOS 27.2.1 arm64 · 1 次预热 + 5 次取中位数（Go / Java 未在本机安装，不绘柱状值）</text>
   <rect x="24" y="76" width="912" height="138" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
   <text x="38" y="98" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">1A. 静态检查延迟（越快越适合高频 Agent 循环）</text>
