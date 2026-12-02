@@ -1768,4 +1768,92 @@ fn main() -> Int effects [io.write] {
         );
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "10000|5000");
     }
+
+    #[test]
+    fn compiles_and_runs_p2_default_trait_methods_assoc_types_and_dyn_trait() {
+        let src = r#"
+module p2_traits_native
+
+pub trait Drawable {
+  fn area(self) -> Int
+  fn label(self) -> String {
+    "area=" + to_string(self.area())
+  }
+}
+
+pub trait Container {
+  type Item
+  fn get(self) -> Self::Item
+  fn kind(self) -> String {
+    "container"
+  }
+}
+
+struct Rect { w: Int, h: Int }
+struct Circle { r: Int }
+struct Boxed { val: Int }
+
+impl Drawable for Rect {
+  fn area(self) -> Int { self.w * self.h }
+}
+
+impl Drawable for Circle {
+  fn area(self) -> Int { 3 * self.r * self.r }
+  fn label(self) -> String { "circle:" + to_string(self.area()) }
+}
+
+impl Container for Boxed {
+  type Item = Int
+  fn get(self) -> Self::Item { self.val }
+}
+
+fn first_item<T: Container>(c: T) -> T::Item {
+  c.get()
+}
+
+fn sum_areas(items: List<dyn Drawable>) -> Int {
+  let mut total = 0
+  for item in items {
+    total = total + item.area()
+  }
+  total
+}
+
+fn main() -> Int effects [io.write] {
+  let r = Rect { w: 3, h: 4 }
+  let c = Circle { r: 2 }
+  let d_single: dyn Drawable = r
+  let mut shapes: List<dyn Drawable> = [r, c]
+  shapes = shapes.push(Rect { w: 2, h: 5 })
+  shapes = shapes.push(d_single)
+
+  let mut labels: List<String> = []
+  for item in shapes {
+    labels = labels.push(item.label())
+  }
+
+  let b = Boxed { val: 7 }
+  let v: Int = first_item(b)
+  io.println(to_string(sum_areas(shapes)) + "|" + labels.join(",") + "|" + to_string(v) + "|" + b.kind())
+  0
+}
+"#;
+        let diags = check_source("p2_traits_native.vt", src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let out = compile_and_run(src, "p2_traits_native");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "46|area=12,circle:12,area=10,area=12|7|container"
+        );
+    }
 }

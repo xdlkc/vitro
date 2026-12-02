@@ -116,7 +116,9 @@ test "mock inside test" {
 
     #[test]
     fn rejects_new_keywords_as_identifiers() {
-        for kw in ["while", "for", "in", "break", "continue", "test", "mock"] {
+        for kw in [
+            "while", "for", "in", "break", "continue", "test", "mock", "dyn",
+        ] {
             let src = format!("module kw::check\nfn f() -> Int {{\n  let {kw} = 1\n  1\n}}");
             assert!(
                 parse_module(&src).is_err(),
@@ -423,5 +425,48 @@ pub fn run(raw: String) -> Result<User, String> {
         let m2 = parse_module(&f1).expect("re-parse turbofish");
         assert_eq!(f1, format_module(&m2));
         assert!(f1.contains("json.decode::<User>(raw)"));
+    }
+
+    #[test]
+    fn parses_and_formats_trait_default_methods_assoc_types_and_dyn() {
+        let src = r#"module app::traits_p2
+
+pub trait Container {
+  type Item
+  fn get(self) -> Self::Item
+  fn describe(self) -> String {
+    "container"
+  }
+}
+
+pub trait Drawable {
+  fn area(self) -> Int
+  fn label(self) -> String {
+    "shape:" + to_string(self.area())
+  }
+}
+
+struct Boxed { val: Int }
+impl Container for Boxed {
+  type Item = Int
+  fn get(self) -> Self::Item { self.val }
+}
+
+pub fn render_all(items: List<dyn Drawable>) -> Int {
+  let mut sum = 0
+  for item in items {
+    sum = sum + item.area()
+  }
+  sum
+}
+"#;
+        let m1 = parse_module(src).expect("parse P2 traits");
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse P2 traits");
+        assert_eq!(f1, format_module(&m2));
+        assert!(f1.contains("type Item"));
+        assert!(f1.contains("type Item = Int"));
+        assert!(f1.contains("fn describe(self) -> String {"));
+        assert!(f1.contains("items: List<dyn Drawable>"));
     }
 }

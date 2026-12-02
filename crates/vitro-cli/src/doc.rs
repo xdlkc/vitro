@@ -396,6 +396,9 @@ fn render_trait_doc(out: &mut String, tr: &TraitDecl, docs: &str) {
     }
     out.push_str("```vitro\n");
     let _ = writeln!(out, "pub trait {} {{", tr.name);
+    for assoc in &tr.assoc_types {
+        let _ = writeln!(out, "  type {}", assoc.name);
+    }
     for m in &tr.methods {
         let async_kw = if m.is_async { "async " } else { "" };
         let eff = format_effects_clause(&m.effects);
@@ -516,6 +519,7 @@ fn format_type(ty: &TypeExpr) -> String {
             let params: Vec<String> = params.iter().map(format_type).collect();
             format!("Fn({}) -> {}", params.join(", "), format_type(return_type))
         }
+        TypeExpr::DynTrait { path, .. } => format!("dyn {}", path.join("::")),
     }
 }
 

@@ -50,6 +50,8 @@ pub struct ModuleEnv {
     pub capabilities: HashMap<String, CapabilityDecl>,
     pub functions: HashMap<String, FnDecl>,
     pub impl_methods: HashMap<(String, String), FnDecl>,
+    pub traits: HashMap<String, TraitDecl>,
+    pub trait_impls: Vec<(Vec<String>, String)>,
     pub tests: Vec<TestDecl>,
     pub module_mocks: HashMap<(String, String), FnDecl>,
     pub imported_modules: HashMap<String, usize>,
@@ -59,7 +61,7 @@ pub struct ModuleEnv {
 fn target_type_key_from_expr(ty: &TypeExpr) -> Option<String> {
     match ty {
         TypeExpr::Named { name, .. } => Some(name.rsplit("::").next().unwrap_or(name).to_string()),
-        TypeExpr::Fn { .. } => None,
+        TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => None,
     }
 }
 
@@ -71,14 +73,22 @@ impl ModuleEnv {
         let mut capabilities = HashMap::new();
         let mut functions = HashMap::new();
         let mut impl_methods = HashMap::new();
+        let mut traits = HashMap::new();
+        let mut trait_impls = Vec::new();
         let mut tests = Vec::new();
         let mut module_mocks = HashMap::new();
 
         for item in &module.items {
             match item {
-                Item::Import(_) | Item::Trait(_) => {}
+                Item::Import(_) => {}
+                Item::Trait(tr) => {
+                    traits.insert(tr.name.clone(), tr.clone());
+                }
                 Item::Impl(im) => {
                     if let Some(tkey) = target_type_key_from_expr(&im.target_type) {
+                        if let Some(tr_path) = &im.trait_name {
+                            trait_impls.push((tr_path.clone(), tkey.clone()));
+                        }
                         for m in &im.methods {
                             impl_methods.insert((tkey.clone(), m.name.clone()), m.clone());
                         }
@@ -121,6 +131,8 @@ impl ModuleEnv {
             capabilities,
             functions,
             impl_methods,
+            traits,
+            trait_impls,
             tests,
             module_mocks,
             imported_modules: HashMap::new(),
@@ -163,6 +175,72 @@ pub struct Program {
     pub resolved_mocks: HashMap<MockKey, MockEntry>,
     pub compiled_fns: HashMap<(usize, String), crate::bytecode::CompiledFn>,
     pub compiled_impls: HashMap<(usize, String, String), crate::bytecode::CompiledFn>,
+}
+
+fn synth_default_method_fn(m: &TraitMethod, body: &Block) -> FnDecl {
+    FnDecl {
+        is_pub: true,
+        is_async: m.is_async,
+        has_self: m.has_self,
+        name: m.name.clone(),
+        type_params: Vec::new(),
+        type_bounds: Vec::new(),
+        params: m.params.clone(),
+        return_type: m.return_type.clone(),
+        effects: m.effects.clone(),
+        requires: Vec::new(),
+        ensures: Vec::new(),
+        body: body.clone(),
+        span: m.span,
+    }
+}
+
+fn resolve_trait_for_impl(modules: &[ModuleEnv], mod_idx: usize, tr_path: &[String]) -> Option<(usize, TraitDecl)> {
+    let cur = modules.get(mod_idx)?;
+    if tr_path.len() == 1 {
+        let name = &tr_path[0];
+        if let Some(tr) = cur.traits.get(name) {
+            return Some((mod_idx, tr.clone()));
+        }
+        if let Some(&(target_idx, ref orig_name)) = cur.imported_items.get(name)
+            && let Some(tr) = modules.get(target_idx).and_then(|tm| tm.traits.get(orig_name))
+        {
+            return Some((target_idx, tr.clone()));
+        }
+        return None;
+    }
+    let mod_key = tr_path[..tr_path.len() - 1].join("::");
+    let item_name = tr_path.last()?;
+    let &target_idx = cur.imported_modules.get(&mod_key)?;
+    let tr = modules.get(target_idx)?.traits.get(item_name)?.clone();
+    Some((target_idx, tr))
+}
+
+fn synthesize_trait_defaults(modules: &mut [ModuleEnv]) {
+    for mod_idx in 0..modules.len() {
+        let trait_impls = modules[mod_idx].trait_impls.clone();
+        for (tr_path, tkey) in trait_impls {
+            let Some((trait_mod_idx, tr_decl)) = resolve_trait_for_impl(modules, mod_idx, &tr_path)
+            else {
+                continue;
+            };
+            for m in &tr_decl.methods {
+                let Some(body) = &m.default_body else {
+                    continue;
+                };
+                if modules[mod_idx]
+                    .impl_methods
+                    .contains_key(&(tkey.clone(), m.name.clone()))
+                {
+                    continue;
+                }
+                modules[trait_mod_idx]
+                    .impl_methods
+                    .entry((tkey.clone(), m.name.clone()))
+                    .or_insert_with(|| synth_default_method_fn(m, body));
+            }
+        }
+    }
 }
 
 pub type CompiledFnMap = HashMap<(usize, String), crate::bytecode::CompiledFn>;
@@ -213,12 +291,14 @@ impl Program {
             }
         }
 
-        let impl_methods = env
+        let mut modules = vec![env];
+        synthesize_trait_defaults(&mut modules);
+        let impl_methods = modules[0]
             .impl_methods
             .iter()
             .map(|(k, v)| (k.clone(), (0, v.clone())))
             .collect();
-        let modules = vec![env.clone()];
+        let env = &modules[0];
         let (compiled_fns, compiled_impls) = compile_program_bytecode(&modules);
 
         Self {
@@ -232,7 +312,7 @@ impl Program {
             impl_methods,
             tests: env.tests.clone(),
             module_mocks: env.module_mocks.clone(),
-            modules,
+            modules: vec![env.clone()],
             entry_module_idx: 0,
             deps: vec![Vec::new()],
             resolved_mocks,
@@ -334,6 +414,8 @@ impl Program {
                 }
             }
         }
+
+        synthesize_trait_defaults(&mut modules);
 
         let mut impl_methods = HashMap::new();
         for (idx, m_env) in modules.iter().enumerate() {

@@ -139,10 +139,24 @@ pub enum VariantKind {
     Struct(Vec<FieldDecl>),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssocTypeDecl {
+    pub name: String,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssocTypeBinding {
+    pub name: String,
+    pub ty: TypeExpr,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct TraitDecl {
     pub is_pub: bool,
     pub name: String,
+    pub assoc_types: Vec<AssocTypeDecl>,
     pub methods: Vec<TraitMethod>,
     pub span: Span,
 }
@@ -155,6 +169,7 @@ pub struct TraitMethod {
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub effects: Vec<EffectRef>,
+    pub default_body: Option<Block>,
     pub span: Span,
 }
 
@@ -162,6 +177,7 @@ pub struct TraitMethod {
 pub struct ImplDecl {
     pub trait_name: Option<Vec<String>>,
     pub target_type: TypeExpr,
+    pub assoc_types: Vec<AssocTypeBinding>,
     pub methods: Vec<FnDecl>,
     pub span: Span,
 }
@@ -209,12 +225,18 @@ pub enum TypeExpr {
         return_type: Box<TypeExpr>,
         span: Span,
     },
+    DynTrait {
+        path: Vec<String>,
+        span: Span,
+    },
 }
 
 impl TypeExpr {
     pub fn span(&self) -> Span {
         match self {
-            TypeExpr::Named { span, .. } | TypeExpr::Fn { span, .. } => *span,
+            TypeExpr::Named { span, .. }
+            | TypeExpr::Fn { span, .. }
+            | TypeExpr::DynTrait { span, .. } => *span,
         }
     }
 }

@@ -8,6 +8,11 @@ pub enum Ty {
     Named(String),
     Applied(String, Vec<Ty>),
     TypeVar(String),
+    AssocProj {
+        base: String,
+        assoc: String,
+    },
+    DynTrait(String),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
@@ -34,6 +39,8 @@ impl Ty {
                 format!("{name}<{}>", inner.join(", "))
             }
             Ty::TypeVar(name) => name.clone(),
+            Ty::AssocProj { base, assoc } => format!("{base}::{assoc}"),
+            Ty::DynTrait(name) => format!("dyn {name}"),
             Ty::Option(inner) => format!("Option<{}>", inner.display()),
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(), err.display()),
             Ty::List(item) => format!("List<{}>", item.display()),
@@ -68,6 +75,17 @@ impl Ty {
                         .all(|(x, y)| x.is_compatible(y))
             }
             (Ty::TypeVar(a), Ty::TypeVar(b)) => a == b,
+            (
+                Ty::AssocProj {
+                    base: b1,
+                    assoc: a1,
+                },
+                Ty::AssocProj {
+                    base: b2,
+                    assoc: a2,
+                },
+            ) => b1 == b2 && a1 == a2,
+            (Ty::DynTrait(a), Ty::DynTrait(b)) => a == b,
             (Ty::Option(a), Ty::Option(b)) => a.is_compatible(b),
             (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
                 ok1.is_compatible(ok2) && err1.is_compatible(err2)

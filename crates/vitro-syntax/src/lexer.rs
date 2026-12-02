@@ -155,6 +155,7 @@ pub fn lex_with_comments(source: &str) -> Result<(Vec<Token>, Vec<Comment>), Vec
                 "struct" => TokenKind::KwStruct,
                 "enum" => TokenKind::KwEnum,
                 "trait" => TokenKind::KwTrait,
+                "dyn" => TokenKind::KwDyn,
                 "impl" => TokenKind::KwImpl,
                 "async" => TokenKind::KwAsync,
                 "await" => TokenKind::KwAwait,

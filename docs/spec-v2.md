@@ -11,12 +11,12 @@
 Vitro `0.0.1` 在保留“零隐式魔法、显式副作用、一等契约、确定性沙箱、纯 `std` 零外部依赖”核心设计的基础上，补齐了构建多文件后端服务与独立包工程所需的完整语言与工具链能力：
 
 1. **多文件工程、本地路径依赖与可见性边界**：支持 `vitro.toml`（`[package]` 与 `[dependencies]`）、`vitro.lock`（`sha256:` 内容校验和）、`import` 语句、`pub` 导出修饰符，以及循环导入检测（`E1003`）与私有符号访问检查（`E1004`）。
-2. **自定义泛型与 Trait 接口**：`struct`、`enum`、`type` 别名与 `fn` 支持类型参数列表 `<T, U>` 与 Trait 约束 `<T: TraitA + TraitB>`；支持 `[pub] trait` 接口定义（含 `Self`）、`impl Trait for Type`（可用于 `struct`/`enum` 以及 `Int`/`Float`/`Bool`/`String` 原生类型）、固有 `impl Type` 以及调用点自动类型推导。
+2. **自定义泛型与 Trait 接口**：`struct`、`enum`、`type` 别名与 `fn` 支持类型参数列表 `<T, U>` 与 Trait 约束 `<T: TraitA + TraitB>`；支持 `[pub] trait` 接口定义（含默认方法体 `fn foo(self) -> ... { ... }`、关联类型 `type Item`、`Self` 与 `Self::Assoc`）、`impl Trait for Type`（含 `type Item = Concrete`，可用于 `struct`/`enum` 以及原生类型）、`dyn Trait` 对象安全动态分发（`List<dyn Trait>`）、固有 `impl Type`、受约束泛型关联类型投影 `T::Assoc` 以及调用点自动类型推导。
 3. **一等公民函数类型、闭包与 `async`/`await` 异步 I/O**：引入 `Fn(A, B) -> R` 与 `Future<T>` 类型语法，支持零参/带参/块体闭包；支持 `async fn`、后缀 `expr.await`（`vitro fmt` 规范写法）与前缀 `await expr`、`Future.is_ready()`、`async fn main()` 自动等待，以及纯 `std` 事件反应堆能力 `async_io.*`（`effects [async.io]`）。
 4. **控制流分析（CFA）**：提供全路径确定返回检查（`E2003`）与不可达代码警告（`W3002`）。
 5. **保留注释的幂等格式化**：词法器与格式化器（`vitro fmt` / `vitro edit`）完整保留 `//` 单行注释与行尾注释，同时保持 `format(format(x)) == format(x)` 的幂等性。
-6. **`0.0.1` 标准库、集合高阶方法、结构化并发与异步 I/O**：提供 `List.{map, filter, fold, join}`、`String.{split, replace}`、`parse_int`、`env.{args, get}`、`json.{parse_object, get_str, get_int}`、`hash.sha256`、`Task<T>`（`task.spawn` / `.join`）、`task.parallel_map`、`Channel<T>`（`Channel::new` / `send` / `recv` / `try_recv` / `close`）、`task.sleep_ms`、并发 `http.serve` 与异步 I/O 能力 `async_io.{sleep_ms, yield_now, read_text, write_text, http_get, http_serve, join_all, race, block_on}`。
-7. **独立 Cargo 对齐 CLI 与双构建后端**：Rust（Edition 2024，纯 `std`）仅作为编译器的自举宿主语言；`vitro` 提供 18 个 Cargo 对齐子命令，默认 `vitro build`（`--backend bundle`）无需 `rustc` 即可产出 `target/debug/<pkg>` 与 `target/release/<pkg>` 可执行 Bundle，同时保留 `--backend native` 用于生成 AOT 原生机器码。
+6. **`0.0.1` 标准库、写时复制（CoW）集合、关系型数据库与异步 I/O**：`List<T>` 与 `Map<K, V>` 采用基于 `Arc::make_mut` 的写时复制值语义并运行于纯 `std` 栈式字节码 VM；提供 `json.{encode, encode_pretty, decode::<T>, parse_object, parse_list, get_str, get_int, get_bool, get_float, get_path}`、HTTPS 支持的 `http.{get, post, request, serve, respond_once}` 与 `async_io.{http_get, http_post, http_request, ...}`、嵌入式 `sqlite.*` 与纯 `std` Wire Protocol v3.0 `pg.*`，以及结构化并发 `Task<T>`/`Channel<T>`/`task.parallel_map`。
+7. **独立 Cargo 对齐 CLI、`vitro lsp` 与双构建后端**：Rust（Edition 2024，纯 `std`）仅作为编译器与字节码 VM 的自举宿主语言；`vitro` 提供 19 个 Cargo 对齐子命令（含 `vitro lsp [--stdio]` 纯 `std` 语言服务器），默认 `vitro build`（`--backend bundle`）无需 `rustc` 即可产出可执行 Bundle，同时保留 `--backend native` 用于生成 AOT 原生机器码。
 
 ---
 
@@ -24,10 +24,10 @@ Vitro `0.0.1` 在保留“零隐式魔法、显式副作用、一等契约、确
 
 ### 2.1 关键字列表
 
-在 v1.0 关键字集合基础上包含模块导入、可见性、Trait 接口与异步关键字 `import`、`pub`、`trait`、`impl`、`async`、`await`：
+在 v1.0 关键字集合基础上包含模块导入、可见性、Trait/动态分发与异步关键字 `import`、`pub`、`trait`、`dyn`、`impl`、`async`、`await`：
 
 ```text
-module  import  pub  capability  type  struct  enum  trait  impl
+module  import  pub  capability  type  struct  enum  trait  dyn  impl
 fn  async  await  effects  requires  ensures  let  mut  if  else
 match  while  for  in  break  continue  return  test  mock  true  false
 ```
@@ -53,13 +53,13 @@ TypeParam      := Ident ( ":" Ident ( "+" Ident )* )?
 TypeAliasDecl  := "type" Ident TypeParams? "=" TypeExpr ( "(" Expr ")" )? ";"?
 StructDecl     := "struct" Ident TypeParams? "{" FieldList? "}"
 EnumDecl       := "enum" Ident TypeParams? "{" VariantList? "}"
-TraitDecl      := "trait" Ident "{" TraitMethod* "}"
+TraitDecl      := "trait" Ident "{" ( AssocTypeDecl | TraitMethod )* "}"
+AssocTypeDecl  := "type" Ident ";"?
 TraitMethod    := "async"? "fn" Ident TypeParams? "(" MethodParamList? ")" ( "->" TypeExpr )?
                   EffectsClause?
-                  ( "requires" Expr )*
-                  ( "ensures" Expr )*
-                  ";"
-ImplDecl       := "impl" ( Ident "for" )? TypeExpr "{" ImplMethod* "}"
+                  ( Block | ";"? )
+ImplDecl       := "impl" ( Ident "for" )? TypeExpr "{" ( AssocTypeBind | ImplMethod )* "}"
+AssocTypeBind  := "type" Ident "=" TypeExpr ";"?
 ImplMethod     := "pub"? "async"? "fn" Ident TypeParams? "(" MethodParamList? ")" ( "->" TypeExpr )?
                   EffectsClause?
                   ( "requires" Expr )*
@@ -82,7 +82,8 @@ FnDecl         := "async"? "fn" Ident TypeParams? "(" ParamList? ")" ( "->" Type
 ### 2.3 一等函数类型与闭包语法
 
 ```text
-TypeExpr       := "Fn" "(" TypeList? ")" ( "->" TypeExpr )?
+TypeExpr       := "dyn" Path
+                | "Fn" "(" TypeList? ")" ( "->" TypeExpr )?
                 | Path ( "<" TypeList ">" )?
 
 ClosureExpr    := "||" Expr
@@ -217,9 +218,11 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 | --- | --- | --- | --- |
 | `env` | `env.args() -> List<String>` | `effects [env.read]` | 获取进程命令行参数列表（支持 `vitro run -- <args...>` 与 Bundle 执行传参覆写） |
 | `env` | `env.get(key: String) -> Option<String>` | `effects [env.read]` | 读取环境变量 |
-| `json` | `json.parse_object(raw: String) -> Result<Map<String, String>, String>` | 无（纯函数） | 递归下降解析 JSON 对象并展平标量/嵌套片段为字符串映射 |
-| `json` | `json.get_str(raw: String, key: String) -> Option<String>` | 无（纯函数） | 从 JSON 对象字符串提取顶层字符串字段 |
-| `json` | `json.get_int(raw: String, key: String) -> Option<Int>` | 无（纯函数） | 从 JSON 对象字符串提取顶层整数字段 |
+| `json` | `json.encode(v)` / `json.encode_pretty(v)` / `json.decode::<T>(raw)` | 无（纯函数） | 结构化 `struct` / `enum` / `List` / `Map` 编解码（支持 Turbofish `::<T>`）；另含 `parse_object` / `parse_list` / `get_str` / `get_int` / `get_bool` / `get_float` / `get_path` |
+| `http` | `http.get(url)` / `http.post(url, body)` / `http.request(m, url, h, b)` / `http.serve(...)` | `effects [net.connect]` / `[net.bind]` / `[net.http]` | 支持 HTTP 与 HTTPS 客户端请求、自定义请求头及响应字典（含 `"status"`/`"body"`）；`http.serve` 每连接独立线程并发处理 |
+| `sqlite` | `sqlite.{query, query_params, exec, exec_params}` | `effects [db.read]` / `[db.write]` | 嵌入式 SQLite 关系型数据库接口 |
+| `pg` | `pg.{query, query_params, exec, exec_params}` | `effects [db.read]` / `[db.write]` | 纯 `std` `TcpStream` PostgreSQL Wire Protocol v3.0 客户端（Simple & Extended Query + MD5/明文认证） |
+| `async_io` | `async_io.{http_get, http_post, http_request, sleep_ms, yield_now, read_text, write_text, http_serve, join_all, race, block_on}` | `effects [async.io]`（及网络/文件对应细粒度权限） | 纯 `std` 非阻塞事件反应堆 + HTTP/HTTPS 异步请求 + `Future<T>` 组合子 |
 | `hash` | `hash.sha256(input: String) -> String` | 无（纯函数） | 基于纯 `std` FIPS 180-4 算法计算 64 位小写十六进制 SHA-256 摘要 |
 | `task` | `task.sleep_ms(ms: Int) -> Unit` | `effects [clock.sleep]` | 休眠指定毫秒数 |
 | `task` | `task.spawn(f: Fn() -> T) -> Task<T>` | `effects [task.spawn]` | 在独立 OS 线程（VM 为独立子 VM 线程）启动任务并返回句柄 |
@@ -256,9 +259,9 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 - 泛型声明根据方法体需求与用户显式 `<T: TraitA + TraitB>` 约束自动合并 Rust trait 约束及 `'static` 生命周期；含 `Fn` 或 `Future<T>` 字段的结构体跳过不兼容派生以免无法编译；
 - 闭包与高阶函数降级为 `std::sync::Arc<dyn Fn(...) -> ... + Send + Sync>`，并在捕获自由变量时按值语义自动克隆，从而支持直接跨 `task.spawn`、`task.parallel_map`、`async fn` 与并发 HTTP 服务线程安全传递；`Task<T>`、`Channel<T>` 与 `Future<T>` 分别降级为基于纯 `std` 的 `VitroTask<T>`、`VitroChannel<T>` 与 `VitroFuture<T>`（配合 `__VitroTimerReactor`）。
 
-### 6.3 Cargo 对齐 CLI 工具链（`vitro-cli`，`vitro 0.0.1`）
+### 6.3 Cargo 对齐 CLI 工具链与内置 LSP（`vitro-cli`，`vitro 0.0.1`）
 
-`vitro` 提供完整的 **18 个 Cargo 对齐子命令**（另含隐藏内部命令 `vitro __exec <bundle_file> [args...]`）。在包含 `vitro.toml` 的目录下省略路径参数时默认作用于 `.`：
+`vitro` 提供完整的 **19 个 Cargo 对齐与开发辅助子命令**（另含隐藏内部命令 `vitro __exec <bundle_file> [args...]`）。在包含 `vitro.toml` 的目录下省略路径参数时默认作用于 `.`：
 
 - **工程与依赖管理**：
   - `vitro new <dir>`：生成 `vitro.toml`（`version = "0.0.1"`）、`src/models.vt`、`src/main.vt` 与 `.gitignore`；
@@ -274,4 +277,5 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 - **构建、安装与语义编辑**：
   - `vitro build [--release] [--backend bundle|native] [--emit-rust] [-o <output>] [path]`：默认 `--backend bundle`（零 `rustc`），工程默认输出到 `target/debug/<pkg>` 或 `target/release/<pkg>`（`--release`）；
   - `vitro install [--backend bundle|native] [--root <dir>] [path]` / `vitro uninstall [--root <dir>] <name>`：安装或卸载产物至 `<root>/bin/<name>`（默认 `$HOME/.vitro`）；
-  - `vitro fmt [--check] [path...]`、`vitro query [--json] [--impact] [path] [symbol]`、`vitro edit [--json] <add-effect|replace-fn|add-variant> [--dry-run] <file.vt> <target> <value>`。
+  - `vitro fmt [--check] [path...]`、`vitro query [--json] [--impact] [path] [symbol]`、`vitro edit [--json] <add-effect|replace-fn|add-variant> [--dry-run] <file.vt> <target> <value>`；
+  - `vitro lsp [--stdio]`：纯 `std` JSON-RPC 2.0（`Content-Length` 帧封装）语言服务器，提供实时诊断、`hover`、跨模块 `definition`、`documentSymbol`、点号能力补全、`formatting` 与 `E2001` 一键 `codeAction`。

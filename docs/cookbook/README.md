@@ -31,20 +31,20 @@ flowchart LR
   P1["第 1-3 章：语法、值语义与代数类型"] --> P2["第 4-5 章：泛型、闭包与副作用边界"]
   P2 --> P3["第 6-7 章：精化契约与 In Vitro 沙箱回放"]
   P3 --> P4["第 8-9 章：多文件工程、标准库与双后端构建"]
-  P4 --> P5["第 10-13 章：Task Hub 实战、横评、并发与 Trait/异步"]
+  P4 --> P5["第 10-14 章：实战横评、并发、Trait/异步与生产级 I/O"]
 ```
 
 - **初识 Vitro（约 1 小时）**：按顺序阅读第 1 章至第 3 章，跑通环境搭建、基础控制流与穷尽 `match`。
 - **掌握安全与抽象核心（约 2 小时）**：深入第 4 章至第 7 章，理解泛型、闭包、副作用、精化契约以及离线轨迹回放。
-- **工程化落地、并发与架构选型（约 3.5 小时）**：阅读第 8 章至第 13 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析、与 Rust/Go/Java/Python 的实测基准对照、基于 `Task<T>`/`Channel<T>`/`task.parallel_map` 的多核并发编程，以及 `trait`/`impl` 约束泛型和 `async`/`await` 异步 I/O。
+- **工程化落地、并发与生产特性（约 4 小时）**：阅读第 8 章至第 14 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析、与主流语言的实测基准对照、多核并发与 `async`/`await`，以及结构化 JSON/HTTPS/SQLite/PostgreSQL、CoW 字节码 VM、`dyn Trait` 与 `vitro lsp`。
 
 ---
 
-## 全书目录（13 章）
+## 全书目录（14 章）
 
 | 章节 | 标题 | 核心内容 |
 | --- | --- | --- |
-| 第 1 章 | [环境准备、Hello Vitro 与 CLI 工具链](./01-getting-started.md) | 独立 `vitro 0.0.1` 安装、第一个 `.vt` 程序、`vitro new`/`init` 工程脚手架与全部 18 个 Cargo 对齐 CLI 子命令 |
+| 第 1 章 | [环境准备、Hello Vitro 与 CLI 工具链](./01-getting-started.md) | 独立 `vitro 0.0.1` 安装、第一个 `.vt` 程序、`vitro new`/`init` 工程脚手架与 Cargo 对齐 CLI 子命令（含 `vitro lsp`） |
 | 第 2 章 | [基础语法、值语义、控制流与集合](./02-syntax-and-types.md) | 不可变绑定与 `let mut`、`if`/`while`/`for`、控制流与不可达警告 `W3002`、`String`/`List`/`Map` |
 | 第 3 章 | [代数数据类型、模式匹配与可恢复错误](./03-algebraic-types-and-matching.md) | `struct`、`enum`、穷尽 `match`（`E2002`）、`Option<T>`、`Result<T, E>` 与 `?` 传播 |
 | 第 4 章 | [自定义泛型、一等函数类型与闭包管道](./04-generics-and-closures.md) | 泛型结构体/枚举/函数 `<T>`、`Fn(A) -> B`、闭包捕获与 `map`/`filter`/`fold` 管道 |
@@ -57,6 +57,7 @@ flowchart LR
 | 第 11 章 | [后端语言深度横评与实测基准报告（Vitro 0.0.1 vs Rust / Go / Java / Python）](./11-backend-benchmark-comparison.md) | 五大维度深度对比 + 本机 5 组可复现基准实测（工具链延迟、CPU/SHA-256、JSON 流水线、Agent 12 ms 闭环、12 核并发加速比）与选型矩阵 |
 | 第 12 章 | [结构化并发、多核并行与消息通道](./12-concurrency.md) | 零生命周期并发模型、`Task<T>`（`task.spawn`/`.join`）、保序 `task.parallel_map`、`Channel<T>` 通道、并发 `http.serve` 与 VM/Native 行为对照 |
 | 第 13 章 | [Trait 接口、约束泛型与 `async`/`await` 异步 I/O](./13-traits-and-async-io.md) | `trait`/`impl` 与原生类型扩展、`<T: TraitA + TraitB>` 静态多态、`async fn`/`.await`/`Future<T>`、`async_io` 反应堆原语与确定性 `mock async_io` 实战 |
+| 第 14 章 | [生产级 I/O（JSON/HTTPS/SQLite/PG）、CoW 虚拟机、`dyn Trait` 与 `vitro lsp`](./14-production-io-cow-and-lsp.md) | `json.encode`/`decode::<T>`、HTTPS `http.request`/`post`、SQLite 与纯 `std` PostgreSQL v3、`Arc::make_mut` CoW + 字节码 VM、默认方法/关联类型/`dyn Trait` 与内置 `vitro lsp` |
 
 ---
 

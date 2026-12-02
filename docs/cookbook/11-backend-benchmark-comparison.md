@@ -188,12 +188,14 @@
 | **AI 编排、数据分析、快速胶水脚本** | **Python** | TypeScript / Go | 不争抢该场景（Vitro 定位于强静态后端，而非动态脚本） |
 | **AI Agent 主导开发/审计的规则引擎、状态机、账本与合规服务** | **Vitro `0.0.1`** | Rust + 严苛 Lint | **最契合**：`12 ms` 闭环验证、防越权写入、自动契约测试、离线回放 |
 
-### 诚实面对 Vitro `0.0.1` 的当前短板
+### 诚实面对 Vitro `0.0.1` 的当前边界与近期演进
 
-1. **Trait 为单文件/跨模块精简约束模型**：已支持 `trait`、`impl Trait for Type`、`Self` 与 `<T: TraitA + TraitB>` 静态多态，但尚不支持关联类型、默认方法体或复杂高阶生命周期求解（有意保持局部推理极简）。
-2. **暂无 M:N 无栈/有栈协程池**：已支持 `async fn` / `.await` / `Future<T>` 与纯 `std` 非阻塞 `async_io` 反应堆，但异步任务当前由工作线程池配合定时器/socket 反应堆驱动，吞吐仍不及 Go `goroutine` 或 Rust `tokio` 的万级 M:N 调度。
-3. **值语义集合尚未实现写时复制（CoW）**：`List.push` / `Map.set` 仍会拷贝数组，且原生后端仍依赖本地 `rustc`（未来需引入 Cranelift 独立后端消除构建耗时）。
-4. **公网生态与大模型预训练语料接近空白**：必须配合 `docs/cookbook/`、项目内 `vitro doc` 和毫秒级 `vitro check --json` 反馈闭环来使用。
+> 下文场景 1–5 保留首次基准采样时刻的实测数字；在随后的 P0–P2 演进中，JSON 结构体编解码（`json.encode`/`decode::<T>`）、HTTPS/`http.request`、嵌入式 SQLite 与纯 `std` PostgreSQL v3 协议客户端、`List`/`Map` 写时复制（CoW）、栈式字节码 VM、Trait 默认方法/关联类型/`dyn Trait` 以及 `vitro lsp` 均已合入同一 `0.0.1` 主干，详见[第 14 章](./14-production-io-cow-and-lsp.md)。
+
+1. **Trait 有意保持无生命周期的局部可推理模型**：已支持 `trait` 默认方法、关联类型（`type Item` / `Self::Item` / `T::Item`）、动态分发对象（`dyn Trait`）与 `<T: TraitA + TraitB>` 静态多态，仍刻意不引入 `'a` 生命周期参数与过程宏。
+2. **暂无 M:N 无栈/有栈协程池**：已支持 `async fn` / `.await` / `Future<T>` 与纯 `std` 非阻塞 `async_io` 反应堆，但异步任务仍由工作线程池配合反应堆驱动，万级以上高扇出协程并发吞吐尚不及 Go `goroutine` 或 Rust `tokio`。
+3. **原生 AOT 后端当前仍调用本地 `rustc`**：`List`/`Map` 已具备 `Arc::make_mut` 写时复制且 VM 已升级为栈式字节码执行器，但 `--backend native` 仍依赖 `rustc`（未来可通过 Cranelift 后端进一步缩短原生构建耗时）。
+4. **公网生态与大模型预训练语料仍在起步期**：已提供 `sqlite`/`pg`/HTTP(S)/JSON 及内置 `vitro lsp`，实际工程仍建议配合 `docs/cookbook/`、`skills/vitro/SKILL.md`、`vitro doc` 与 `vitro check --json` 使用。
 
 ---
 

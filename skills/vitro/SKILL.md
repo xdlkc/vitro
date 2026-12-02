@@ -33,10 +33,11 @@ vitro test --json --trace-dir traces <path>
 # 5. Deterministically replay a recorded trace offline (zero real I/O)
 vitro replay --json --source <file.vt> <traces/trace_....json>
 
-# 6. Format canonically (preserves `//` comments), run, or build
+# 6. Format canonically (preserves `//` comments), run, build, or start LSP
 vitro fmt <path>
 vitro run [--json] <path>
 vitro build [--release] [--backend bundle|native] <path>
+vitro lsp [--stdio]
 ```
 
 ## 2. Exact `.vt` Syntax Quick Reference
@@ -96,7 +97,8 @@ fn calc_net(amount: Int) -> Int
 - **Value-semantics collections**: `List.push` returns a new list, so write `xs = xs.push(v)`.
 - **Loops**: `while cond { ... }`, `for x in xs { ... }`, `for i in 0..n { ... }`, `break`, `continue`.
 - **Closures**: `|x| x * 2`, `|x: Int| x + 1`, `|| compute()`.
-- **Traits & Bounded Generics**: declare interfaces with `[pub] trait Name { fn method(self) -> Self }` (`Self` refers to the implementing type), implement them on structs, enums, or primitives (`Int`, `Float`, `Bool`, `String`) via `impl Name for Type { ... }` (or inherent `impl Type { ... }`), and constrain generic functions with `<T: TraitA + TraitB>`.
+- **Traits, Assoc Types & `dyn Trait`**: declare `[pub] trait Name { type Item; fn method(self) -> Self::Item; fn describe(self) -> String { ... } }` (`Self` is the implementing type; default methods are inherited if omitted), implement via `impl Name for Type { type Item = Concrete; ... }`, constrain generics with `<T: TraitA + TraitB>` (returning/accepting `T::Assoc`), or use object-safe `dyn Trait` (`List<dyn Drawable>`) for dynamic dispatch. Note that object-safe `dyn Trait` forbids associated types and `Self` in method params/return types (`E2003`).
+- **CoW Value Semantics**: `List<T>` (`xs = xs.push(v)`) and `Map<K, V>` (`m = m.set(k, v)`) preserve value semantics with `Arc::make_mut` Copy-on-Write in both the bytecode VM and native Rust codegen.
 - **Concurrency (`effects [task.spawn]`)**: `task.spawn(|| ...) -> Task<T>`, `t.join() -> Result<T, String>`, `task.parallel_map(xs, |x| ...) -> List<R>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`.
 - **Async I/O (`effects [async.io]`)**: `async fn name(...) -> T` returns `Future<T>`; unwrap futures via postfix `fut.await` (canonical) or prefix `await fut` inside `async fn` / `test`, check completion with `fut.is_ready()`, or block synchronously with `async_io.block_on(fut)`. Standard async capabilities: `async_io.sleep_ms`, `yield_now`, `read_text`, `write_text`, `http_get`, `http_serve`, `join_all`, `race`. In `mock async_io`, remember `async fn` already wraps its return type in `Future<...>`.
 
@@ -127,7 +129,7 @@ test "process refund succeeds for paid order" {
 | **`String`** | `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)` |
 | **`List<T>`** | `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(f)`, `.fold(init, f)`, `.join(sep)` |
 | **`Map<K, V>`** | `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()` |
-| **Standard Capabilities** | `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.read_text`/`exists` (`fs.read`), `fs.write_text` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `http.get`/`respond_once`/`serve` (`net.http`), `async_io.sleep_ms`/`yield_now`/`read_text`/`write_text`/`http_get`/`http_serve`/`join_all`/`race`/`block_on` (`async.io`), pure `json.*`, pure `hash.sha256` |
+| **Standard Capabilities** | `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.read_text`/`exists` (`fs.read`), `fs.write_text` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `http.get`/`post`/`request`/`respond_once`/`serve` (`net.connect`/`net.bind`/`net.http`, supports HTTPS), `sqlite.query`/`query_params` (`db.read`) & `exec`/`exec_params` (`db.write`), `pg.query`/`query_params` (`db.read`) & `exec`/`exec_params` (`db.write`), `async_io.sleep_ms`/`yield_now`/`read_text`/`write_text`/`http_get`/`http_post`/`http_request`/`http_serve`/`join_all`/`race`/`block_on` (`async.io`), pure `json.{encode, encode_pretty, decode::<T>, parse_object, parse_list, get_str, get_int, get_bool, get_float, get_path}`, pure `hash.sha256` |
 
 ## 4. Common Pitfalls & Diagnostic Codes
 

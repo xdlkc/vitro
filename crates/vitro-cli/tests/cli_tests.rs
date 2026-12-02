@@ -47,7 +47,7 @@ fn cli_help_lists_all_nine_subcommands() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for cmd in [
-        "check", "query", "run", "test", "replay", "build", "fmt", "edit", "new",
+        "check", "query", "run", "test", "replay", "build", "fmt", "edit", "new", "lsp",
     ] {
         assert!(stdout.contains(cmd), "help missing subcommand `{cmd}`");
     }
@@ -69,7 +69,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     );
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human_out.contains("OK: checked 10 file(s), 0 errors, 0 warnings"),
+        human_out.contains("OK: checked 11 file(s), 0 errors, 0 warnings"),
         "unexpected human output: {human_out}"
     );
 
@@ -81,7 +81,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     assert!(json.status.success());
     let json_out = String::from_utf8_lossy(&json.stdout);
     assert!(json_out.contains("\"ok\": true"));
-    assert!(json_out.contains("\"files_checked\": 10"));
+    assert!(json_out.contains("\"files_checked\": 11"));
     assert!(json_out.contains("\"error_count\": 0"));
 }
 
@@ -191,7 +191,7 @@ fn cli_test_and_replay_examples_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"ok\": true"));
-    assert!(stdout.contains("\"files_tested\": 7"));
+    assert!(stdout.contains("\"files_tested\": 8"));
     assert!(stdout.contains("\"failed\": 0"));
 
     // Find a generated trace JSON file and replay it via `vitro replay`
@@ -1490,5 +1490,127 @@ fn cli_traits_and_async_check_test_run_doc_query_bundle_and_native_e2e() {
     let native_out = String::from_utf8_lossy(&exec_native.stdout);
     assert_eq!(native_out.trim(), bundle_out.trim());
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_lsp_stdio_json_rpc_e2e() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    fn frame(body: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    fn read_msg(reader: &mut BufReader<std::process::ChildStdout>) -> String {
+        let mut len: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read header");
+            assert!(n > 0, "unexpected EOF reading LSP header");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                len = Some(v.trim().parse().expect("parse Content-Length"));
+            }
+        }
+        let n = len.expect("Content-Length header present");
+        let mut buf = vec![0u8; n];
+        reader.read_exact(&mut buf).expect("read LSP body");
+        String::from_utf8(buf).expect("utf8 LSP body")
+    }
+
+    let dir = unique_temp_dir("lsp_e2e");
+    let file_path = dir.join("app.vt");
+    let uri = format!("file://{}", file_path.display());
+    let src = "module app::lsp\n\nfn greet(name: String) -> Unit {\nio.println(\"hi \" + name)\n}\n";
+    fs::write(&file_path, src).unwrap();
+
+    let mut child = Command::new(vitro_bin())
+        .args(["lsp", "--stdio"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn vitro lsp");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. initialize
+    stdin
+        .write_all(frame(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let init_resp = read_msg(&mut reader);
+    assert!(init_resp.contains("\"id\":1"), "{init_resp}");
+    assert!(init_resp.contains("hoverProvider"), "{init_resp}");
+    assert!(init_resp.contains("codeActionProvider"), "{init_resp}");
+
+    // 2. initialized + didOpen (missing effect E2001)
+    let escaped_src = src.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+    let did_open = format!(
+        "{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\",\"languageId\":\"vitro\",\"version\":1,\"text\":\"{escaped_src}\"}}}}}}"
+    );
+    stdin.write_all(frame(r#"{"jsonrpc":"2.0","method":"initialized","params":{}}"#).as_bytes()).unwrap();
+    stdin.write_all(frame(&did_open).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+
+    let diag_msg = read_msg(&mut reader);
+    assert!(diag_msg.contains("textDocument/publishDiagnostics"), "{diag_msg}");
+    assert!(diag_msg.contains("E2001"), "{diag_msg}");
+
+    // 3. codeAction quickfix on E2001 line 3
+    let ca_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/codeAction\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"range\":{{\"start\":{{\"line\":3,\"character\":0}},\"end\":{{\"line\":3,\"character\":20}}}}}}}}"
+    );
+    stdin.write_all(frame(&ca_req).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let ca_resp = read_msg(&mut reader);
+    assert!(ca_resp.contains("\"id\":2"), "{ca_resp}");
+    assert!(ca_resp.contains("Add effect `io.write` to `greet`"), "{ca_resp}");
+
+    // 4. hover on `greet` + documentSymbol + completion + formatting
+    let hover_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"textDocument/hover\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":2,\"character\":4}}}}}}"
+    );
+    let sym_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"textDocument/documentSymbol\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}"
+    );
+    let comp_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"textDocument/completion\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}},\"position\":{{\"line\":3,\"character\":3}}}}}}"
+    );
+    let fmt_req = format!(
+        "{{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"textDocument/formatting\",\"params\":{{\"textDocument\":{{\"uri\":\"{uri}\"}}}}}}"
+    );
+    stdin.write_all(frame(&hover_req).as_bytes()).unwrap();
+    stdin.write_all(frame(&sym_req).as_bytes()).unwrap();
+    stdin.write_all(frame(&comp_req).as_bytes()).unwrap();
+    stdin.write_all(frame(&fmt_req).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+
+    let hover_resp = read_msg(&mut reader);
+    assert!(hover_resp.contains("\"id\":3") && hover_resp.contains("greet"), "{hover_resp}");
+    let sym_resp = read_msg(&mut reader);
+    assert!(sym_resp.contains("\"id\":4") && sym_resp.contains("\"greet\""), "{sym_resp}");
+    let comp_resp = read_msg(&mut reader);
+    assert!(comp_resp.contains("\"id\":5") && comp_resp.contains("println"), "{comp_resp}");
+    let fmt_resp = read_msg(&mut reader);
+    assert!(fmt_resp.contains("\"id\":6") && fmt_resp.contains("newText"), "{fmt_resp}");
+
+    // 5. shutdown + exit
+    stdin.write_all(frame(r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let shut_resp = read_msg(&mut reader);
+    assert!(shut_resp.contains("\"id\":7"), "{shut_resp}");
+    stdin.write_all(frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+
+    let status = child.wait().expect("wait vitro lsp");
+    assert!(status.success(), "vitro lsp exit status: {status}");
     let _ = fs::remove_dir_all(&dir);
 }

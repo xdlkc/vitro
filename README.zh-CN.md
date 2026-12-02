@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-> **当前状态：Vitro 0.0.1** —— 提供完整的 Cargo 对齐独立工具链（18 个子命令）、`vitro.toml` `[dependencies]` 与 `vitro.lock`、零 `rustc` 默认打包后端（`--backend bundle`）与可选原生 AOT 编译（`--backend native`）、`target/debug` 与 `target/release` 构建目录布局、多文件 `import`/`pub` 模块系统、用户自定义泛型与 Trait 接口（`<T: TraitA + TraitB>`、`trait`/`impl`/`Self`）、一等公民 `Fn` 闭包、结构化并发（`Task<T>`、`Channel<T>`、`task.parallel_map`、并发 `http.serve`）、异步 I/O（`async`/`await`、`Future<T>`、`async_io`）、控制流与不可达分析（`W3002`）、保留注释的规范格式化器、确定性沙箱 VM、带种子属性契约测试器、轨迹回放以及 AST 级语义编辑协议；底层自举编译器由 6 个纯 `std` Rust crate 实现（`edition = "2024"`，零外部依赖）。
+> **当前状态：Vitro 0.0.1** —— 提供完整的 Cargo 对齐独立工具链（19 个子命令，含内置 `vitro lsp`）、`vitro.toml` `[dependencies]` 与 `vitro.lock`、基于栈式字节码 VM 与 `Arc::make_mut` 写时复制（CoW）集合的零 `rustc` 默认打包后端（`--backend bundle`）与可选原生 AOT 编译（`--backend native`）、`target/debug` 与 `target/release` 构建目录布局、多文件 `import`/`pub` 模块系统、泛型与 Trait 接口（`trait`/`impl`/默认方法/关联类型/`dyn Trait`）、一等公民 `Fn` 闭包、结构化并发（`Task<T>`、`Channel<T>`、`task.parallel_map`、并发 `http.serve`）、异步 I/O（`async`/`await`、`Future<T>`、`async_io`）、结构化 JSON 编解码（`encode`/`decode::<T>`）、HTTPS `http.request`、嵌入式 SQLite 与纯 `std` PostgreSQL v3、控制流与不可达分析（`W3002`）、保留注释格式化器、带种子属性契约测试器、轨迹回放以及 AST 级语义编辑协议；底层自举编译器由 6 个纯 `std` Rust crate 实现（`edition = "2024"`，零外部依赖）。
 
 **Vitro** 是一门专为 AI Coding Agent 设计的后端与系统编程语言——核心追求**透明的局部可推理性、显式副作用、一等公民契约、毫秒级增量验证、确定性沙箱回放以及极速独立打包或原生编译**。
 
@@ -17,8 +17,8 @@
 
 ## 文档与实战教材
 
-- **[《Vitro 实战指南》（中文教程）](./docs/cookbook/README.md)** —— 共 13 章，涵盖基础语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程与标准库、打包与原生构建、`task_hub` 综合实战、[第 11 章：后端语言深度横评与实测基准报告](./docs/cookbook/11-backend-benchmark-comparison.md)、[第 12 章：结构化并发、多核并行与消息通道](./docs/cookbook/12-concurrency.md) 与 [第 13 章：Trait 接口、约束泛型与 `async`/`await` 异步 I/O](./docs/cookbook/13-traits-and-async-io.md)。
-- **[Vitro 0.0.1 语言规范](./docs/spec-v2.md)** —— 完整定义 `0.0.1` 的多文件工程（`vitro.toml` `[dependencies]`、`vitro.lock`、`import`/`pub`）、泛型与 `trait`/`impl` 接口、`Fn` 闭包、`Task<T>`/`Channel<T>`/`task.parallel_map` 并发原语、`async`/`await`/`Future<T>`/`async_io`、控制流分析（`W3002`）、保留注释格式化、标准库与 18 个 Cargo 对齐 CLI 子命令。
+- **[《Vitro 实战指南》（中文教程）](./docs/cookbook/README.md)** —— 共 14 章，涵盖基础语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程与标准库、打包与原生构建、`task_hub` 综合实战、[第 11 章：后端语言深度横评与实测基准报告](./docs/cookbook/11-backend-benchmark-comparison.md)、[第 12 章：结构化并发、多核并行与消息通道](./docs/cookbook/12-concurrency.md)、[第 13 章：Trait 接口、约束泛型与 `async`/`await` 异步 I/O](./docs/cookbook/13-traits-and-async-io.md) 与 [第 14 章：生产级 I/O、CoW 虚拟机、`dyn Trait` 与 `vitro lsp`](./docs/cookbook/14-production-io-cow-and-lsp.md)。
+- **[Vitro 0.0.1 语言规范](./docs/spec-v2.md)** —— 完整定义 `0.0.1` 的多文件工程（`vitro.toml` `[dependencies]`、`vitro.lock`、`import`/`pub`）、泛型与 Trait 接口（默认方法、关联类型、`dyn Trait`）、`Fn` 闭包、`Task<T>`/`Channel<T>`/`task.parallel_map` 并发原语、`async`/`await`/`Future<T>`/`async_io`、结构化 `json`/`http`/`sqlite`/`pg`、CoW 栈式字节码 VM、控制流分析（`W3002`）、保留注释格式化以及 19 个 CLI 子命令（含 `vitro lsp`）。
 - 历史版本规范：[Vitro v1.0 语言规范](./docs/spec-v1.md) | [Vitro v0.1 语言规范](./docs/spec-v0.md)。
 
 ---
@@ -161,7 +161,7 @@ flowchart LR
   Build -->|"结构化 JSON 诊断与轨迹"| Agent
 ```
 
-### CLI 子命令（共 18 个 Cargo 对齐子命令）
+### CLI 子命令（共 19 个 Cargo 对齐与开发辅助子命令）
 
 在包含 `vitro.toml` 的目录中执行检查、构建或查询类命令时，省略路径参数默认作用于当前目录 `.`。
 
@@ -185,6 +185,7 @@ flowchart LR
 | `vitro clean [path]` | 清理工程 `target/` 构建输出目录（类似 `cargo clean`） |
 | `vitro install [--backend bundle\|native] [--root <dir>] [path]` | 构建并安装可执行产物到 `<root>/bin/<name>`（默认 `$HOME/.vitro`） |
 | `vitro uninstall [--root <dir>] <name>` | 从 `<root>/bin/<name>` 卸载已安装二进制（默认 `$HOME/.vitro`） |
+| `vitro lsp [--stdio]` | 启动纯 `std` JSON-RPC 2.0 stdio 语言服务器协议（LSP）服务端 |
 
 ### 工程清单、锁文件与 `target/` 目录布局
 
@@ -196,12 +197,12 @@ flowchart LR
 
 ## 内建类型、纯函数与标准能力
 
-- **类型**：`Int`、`Float`、`Bool`、`String`、`Unit`、`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Range`、`Fn(P1, ...) -> R`、`Task<T>`、`Channel<T>`、`Future<T>`
+- **类型**：`Int`、`Float`、`Bool`、`String`、`Unit`、`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Range`、`Fn(P1, ...) -> R`、`Task<T>`、`Channel<T>`、`Future<T>`、`dyn Trait`
 - **纯函数与方法**：
   - `assert(cond, msg)`、`to_string(x)`、`min(a, b)`、`max(a, b)`、`parse_int(s)`
   - `String`：`+`、`.len()`、`.contains(s)`、`.starts_with(s)`、`.trim()`、`.to_upper()`、`.to_lower()`、`.split(sep)`、`.replace(from, to)`
-  - `List<T>`：`xs[i]`、`.len()`、`.is_empty()`、`.get(i)`、`.push(v)`、`.map(f)`、`.filter(pred)`、`.fold(init, f)`、`.join(sep)`（限 `List<String>`）
-  - `Map<K, V>`：`Map::new()`、`m[k]`、`.get(k)`、`.set(k, v)`、`.remove(k)`、`.contains_key(k)`、`.len()`
+  - `List<T>`（`Arc::make_mut` CoW）：`xs[i]`、`.len()`、`.is_empty()`、`.get(i)`、`.push(v)`、`.map(f)`、`.filter(pred)`、`.fold(init, f)`、`.join(sep)`（限 `List<String>`）
+  - `Map<K, V>`（`Arc::make_mut` CoW）：`Map::new()`、`m[k]`、`.get(k)`、`.set(k, v)`、`.remove(k)`、`.contains_key(k)`、`.len()`
   - `Task<T>` / `Channel<T>` / `Future<T>`：`task.join() -> Result<T, String>`、`Channel::new()`、`.send(v)`、`.recv()`、`.try_recv()`、`.close()`、`fut.await`、`fut.is_ready()`
 - **标准能力**（隐式内置注册，可被显式 `capability` 声明扩展或覆写）：
   - `io.println`（`io.write`）
@@ -210,10 +211,12 @@ flowchart LR
   - `log.info`、`log.warn`（`log.write`）
   - `env.args`、`env.get`（`env.read`）
   - `task.sleep_ms`（`clock.sleep`）、`task.spawn`、`task.parallel_map`（`task.spawn`）
-  - `async_io.sleep_ms`、`yield_now`、`read_text`、`write_text`、`http_get`、`http_serve`、`join_all`、`race`、`block_on`（`async.io`）
-  - `json.stringify_str`、`json.stringify_int`、`json.pair`、`json.object`、`json.parse_object`、`json.get_str`、`json.get_int`（纯函数，0 副作用）
+  - `async_io.sleep_ms`、`yield_now`、`read_text`、`write_text`、`http_get`、`http_post`、`http_request`、`http_serve`、`join_all`、`race`、`block_on`（`async.io`）
+  - `json.encode`、`json.encode_pretty`、`json.decode::<T>`、`json.stringify_str`、`json.stringify_int`、`json.pair`、`json.object`、`json.parse_object`、`json.parse_list`、`json.get_str`、`json.get_int`、`json.get_bool`、`json.get_float`、`json.get_path`（纯函数，0 副作用）
   - `hash.sha256`（纯函数，0 副作用）
-  - `http.get`、`http.respond_once`、`http.serve(port, max_requests, handler)`（每连接独立 OS 线程并发处理，`net.http`）
+  - `http.get`、`http.post`、`http.request`、`http.respond_once`、`http.serve(port, max_requests, handler)`（支持 HTTPS 与每连接独立 OS 线程并发处理）
+  - `sqlite.query`、`sqlite.query_params`（`db.read`），`sqlite.exec`、`sqlite.exec_params`（`db.write`）
+  - `pg.query`、`pg.query_params`（`db.read`），`pg.exec`、`pg.exec_params`（`db.write`，纯 `std` Wire Protocol v3.0）
 
 ---
 
@@ -239,14 +242,15 @@ vitro/
 │   ├── kv_store.vt                   # WAL 日志 KV 状态机示例（枚举穷尽匹配、Mock 与测试）
 │   ├── concurrent_pipeline.vt        # 多核并发管线示例（`task.parallel_map`、`task.spawn`、`Channel<T>`）
 │   ├── traits_and_async.vt           # Trait 接口、约束泛型（`<T: ...>`）、`async fn`/`.await` 与 `async_io` 示例
+│   ├── p0_p2_showcase.vt             # P0–P2 综合示例（JSON 编解码、SQLite、CoW 集合、默认方法、关联类型与 `dyn Trait`）
 │   └── task_hub/                     # 旗舰多文件工程示例（vitro.toml + models/store/service/main）
 └── crates/
     ├── vitro-syntax/                 # 词法分析器、Span 行列索引、AST、解析器与保留注释格式化器
     ├── vitro-check/                  # 项目与依赖加载器、锁文件、类型/CFA/副作用/可见性检查器与查询
-    ├── vitro-vm/                     # 多模块确定性 VM、零 Rust Bundle 运行时、契约模糊测试与轨迹回放
-    ├── vitro-codegen/                # 多模块 Rust 代码生成与可选 rustc 原生 AOT 编译
+    ├── vitro-vm/                     # 多模块栈式字节码 VM、CoW 集合、零 Rust Bundle 运行时与轨迹回放
+    ├── vitro-codegen/                # 多模块 Rust 代码生成（CoW、Trait、dyn Trait）与可选原生 AOT 编译
     ├── vitro-edit/                   # 保留注释的 AST 级语义编辑原语（`add-effect`、`replace-fn`、`add-variant`）
-    └── vitro-cli/                    # 独立 Cargo 对齐 `vitro` CLI（18 个子命令 + `__exec` Bundle 执行器）
+    └── vitro-cli/                    # 独立 Cargo 对齐 `vitro` CLI（19 个子命令含 `vitro lsp` + `__exec` Bundle 执行器）
 ```
 
-详细文档参见 [skills/vitro/SKILL.md](./skills/vitro/SKILL.md)、[docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt)、[examples/traits_and_async.vt](./examples/traits_and_async.vt) 与 [README.md](./README.md)。
+详细文档参见 [skills/vitro/SKILL.md](./skills/vitro/SKILL.md)、[docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/cookbook/14-production-io-cow-and-lsp.md](./docs/cookbook/14-production-io-cow-and-lsp.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt)、[examples/traits_and_async.vt](./examples/traits_and_async.vt)、[examples/p0_p2_showcase.vt](./examples/p0_p2_showcase.vt) 与 [README.md](./README.md)。

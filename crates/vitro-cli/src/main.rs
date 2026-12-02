@@ -1,4 +1,5 @@
 mod doc;
+mod lsp;
 mod pkg;
 
 use std::collections::HashSet;
@@ -73,6 +74,7 @@ fn main() -> ExitCode {
         "clean" => run_cmd_clean(&args[1..]),
         "install" => run_cmd_install(&args[1..]),
         "uninstall" => run_cmd_uninstall(&args[1..]),
+        "lsp" => lsp::run_cmd_lsp(&args[1..]),
         "__exec" => run_cmd_exec_bundle(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
@@ -106,6 +108,7 @@ USAGE:
   vitro clean [path]
   vitro install [--backend bundle|native] [--root <dir>] [path]
   vitro uninstall [--root <dir>] <name>
+  vitro lsp [--stdio]
   vitro --help | --version
 
 SUBCOMMANDS:
@@ -126,7 +129,8 @@ SUBCOMMANDS:
   metadata   Print package, dependency, resolved module, and entry metadata
   clean      Remove the `target/` build directory
   install    Build and install executable into `<root>/bin/<name>` (default `$HOME/.vitro`)
-  uninstall  Remove an installed binary from `<root>/bin/<name>`"
+  uninstall  Remove an installed binary from `<root>/bin/<name>`
+  lsp        Start a Language Server Protocol (LSP) server over stdio"
     );
 }
 

@@ -1,0 +1,123 @@
+// Showcase of P0 (JSON struct codec, SQLite), P1 (CoW List/Map + bytecode VM),
+// and P2 (trait default methods, associated types, dyn Trait dynamic dispatch).
+module examples::p0_p2_showcase
+
+pub struct EventPayload {
+  id: Int,
+  kind: String,
+  tags: List<String>,
+}
+
+pub trait Shape {
+  fn area(self) -> Int
+  fn describe(self) -> String {
+    "shape(area=" + to_string(self.area()) + ")"
+  }
+}
+
+pub trait Container {
+  type Item
+  fn get(self) -> Self::Item
+  fn summary(self) -> String {
+    "boxed-container"
+  }
+}
+
+struct Rect {
+  w: Int,
+  h: Int,
+}
+
+struct Circle {
+  r: Int,
+}
+
+struct Cell {
+  value: Int,
+}
+
+impl Shape for Rect {
+  fn area(self) -> Int {
+    self.w * self.h
+  }
+}
+
+impl Shape for Circle {
+  fn area(self) -> Int {
+    3 * self.r * self.r
+  }
+  fn describe(self) -> String {
+    "circle(area=" + to_string(self.area()) + ")"
+  }
+}
+
+impl Container for Cell {
+  type Item = Int
+  fn get(self) -> Self::Item {
+    self.value
+  }
+}
+
+fn unwrap_item<T: Container>(box_val: T) -> T::Item {
+  box_val.get()
+}
+
+fn total_area(shapes: List<dyn Shape>) -> Int {
+  let mut sum = 0
+  for s in shapes {
+    sum = sum + s.area()
+  }
+  sum
+}
+
+pub fn run_showcase() -> Result<String, String> effects [db.read] {
+  // P0: Structured JSON encode/decode::<T> + SQLite query
+  let ev = EventPayload { id: 7, kind: "deploy", tags: ["prod", "v2"] }
+  let raw = json.encode(ev)
+  let decoded = json.decode::<EventPayload>(raw)?
+  let rows = sqlite.query(":memory:", "CREATE TABLE logs(k TEXT, v INT); INSERT INTO logs VALUES ('ok', 42); SELECT k, v FROM logs")?
+  assert(rows.len() == 1, "expected 1 sqlite row")
+  // P1: Copy-on-Write aliasing isolation on List and Map
+  let mut xs = [1, 2]
+  let snapshot = xs
+  for i in 2..10 {
+    xs = xs.push(i)
+  }
+  assert(snapshot.len() == 2 && xs.len() == 10, "CoW List isolation")
+  let mut counts: Map<String, Int> = Map::new()
+  counts = counts.set("events", decoded.tags.len())
+  assert(counts["events"] == Some(2), "CoW Map update")
+  // P2: Trait default methods, associated types, and heterogeneous List<dyn Shape>
+  let r = Rect { w: 3, h: 4 }
+  let c = Circle { r: 2 }
+  let shapes: List<dyn Shape> = [r, c]
+  let area_sum = total_area(shapes)
+  let cell = Cell { value: 9 }
+  let item: Int = unwrap_item(cell)
+  Ok(decoded.kind + "|area=" + to_string(area_sum) + "|" + r.describe() + "|" + c.describe() + "|item=" + to_string(item) + "|" + cell.summary())
+}
+
+fn main() -> Result<Unit, String> effects [io.write, db.read] {
+  let summary = run_showcase()?
+  io.println(summary)
+  Ok(())
+}
+
+test "p0_p2_showcase runs deterministically with mocked sqlite" {
+  mock sqlite {
+    fn query(
+      db: String,
+      sql: String,
+    ) -> Result<List<Map<String, String>>, String>
+      effects [db.read]
+    {
+      let row: Map<String, String> = Map::new().set("k", "ok").set("v", "42")
+      Ok([row])
+    }
+  }
+  let res = match run_showcase() {
+    Ok(s) => s,
+    Err(e) => "ERR:" + e,
+  }
+  assert(res == "deploy|area=24|shape(area=12)|circle(area=12)|item=9|boxed-container", "unexpected showcase output: " + res)
+}

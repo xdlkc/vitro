@@ -1800,3 +1800,82 @@ fn main() -> Int {
     let rep = run_main("cow_vm_test.vt", &module).expect("run cow_vm_test");
     assert_eq!(rep.return_value, Value::Int(15_000));
 }
+
+#[test]
+fn p2_default_methods_assoc_types_and_dyn_trait_dispatch_in_vm() {
+    let src = r#"
+module p2_traits_vm
+
+pub trait Drawable {
+  fn area(self) -> Int
+  fn label(self) -> String {
+    "area=" + to_string(self.area())
+  }
+}
+
+pub trait Container {
+  type Item
+  fn get(self) -> Self::Item
+  fn kind(self) -> String {
+    "container"
+  }
+}
+
+struct Rect { w: Int, h: Int }
+struct Circle { r: Int }
+struct Boxed { val: Int }
+
+impl Drawable for Rect {
+  fn area(self) -> Int { self.w * self.h }
+}
+
+impl Drawable for Circle {
+  fn area(self) -> Int { 3 * self.r * self.r }
+  fn label(self) -> String { "circle:" + to_string(self.area()) }
+}
+
+impl Container for Boxed {
+  type Item = Int
+  fn get(self) -> Self::Item { self.val }
+}
+
+fn first_item<T: Container>(c: T) -> T::Item {
+  c.get()
+}
+
+fn sum_areas(items: List<dyn Drawable>) -> Int {
+  let mut total = 0
+  for item in items {
+    total = total + item.area()
+  }
+  total
+}
+
+fn collect_labels(items: List<dyn Drawable>) -> String {
+  let mut out: List<String> = []
+  for item in items {
+    out = out.push(item.label())
+  }
+  out.join("|")
+}
+
+fn main() -> String {
+  let r = Rect { w: 3, h: 4 }
+  let c = Circle { r: 2 }
+  let shapes: List<dyn Drawable> = [r, c]
+  let total = sum_areas(shapes)
+  let labels = collect_labels(shapes)
+  let b = Boxed { val: 7 }
+  let v: Int = first_item(b)
+  to_string(total) + "|" + labels + "|" + to_string(v) + "|" + b.kind()
+}
+"#;
+    let diags = vitro_check::check_source("p2_traits_vm.vt", src);
+    assert!(diags.is_empty(), "diagnostics: {diags:?}");
+    let module = parse_module(src).expect("parse p2_traits_vm");
+    let rep = run_main("p2_traits_vm.vt", &module).expect("run p2_traits_vm");
+    assert_eq!(
+        rep.return_value,
+        Value::String("24|area=12|circle:12|7|container".to_string())
+    );
+}

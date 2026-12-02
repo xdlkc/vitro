@@ -158,25 +158,26 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
             }
             Item::Trait(tr) => {
                 if matches_filter(&tr.name, filter) {
-                    let members = tr
-                        .methods
+                    let mut members: Vec<String> = tr
+                        .assoc_types
                         .iter()
-                        .map(|m| {
-                            let async_kw = if m.is_async { "async " } else { "" };
-                            let eff = if m.effects.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" effects [{}]", format_effects(&m.effects))
-                            };
-                            format!(
-                                "{async_kw}fn {}({}){}{}",
-                                m.name,
-                                format_params_with_self(m.has_self, &m.params),
-                                format_ret(m.return_type.as_ref()),
-                                eff
-                            )
-                        })
+                        .map(|a| format!("type {}", a.name))
                         .collect();
+                    members.extend(tr.methods.iter().map(|m| {
+                        let async_kw = if m.is_async { "async " } else { "" };
+                        let eff = if m.effects.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" effects [{}]", format_effects(&m.effects))
+                        };
+                        format!(
+                            "{async_kw}fn {}({}){}{}",
+                            m.name,
+                            format_params_with_self(m.has_self, &m.params),
+                            format_ret(m.return_type.as_ref()),
+                            eff
+                        )
+                    }));
                     symbols.push(SymbolEntry {
                         kind: "trait",
                         name: tr.name.clone(),
@@ -569,6 +570,9 @@ fn type_expr_references(ty: &TypeExpr, symbol: &str) -> bool {
             params.iter().any(|p| type_expr_references(p, symbol))
                 || type_expr_references(return_type, symbol)
         }
+        TypeExpr::DynTrait { path, .. } => {
+            path.last().map(String::as_str) == Some(symbol) || path.join("::") == symbol
+        }
     }
 }
 
@@ -755,6 +759,7 @@ fn format_type(ty: &TypeExpr) -> String {
             let params: Vec<String> = params.iter().map(format_type).collect();
             format!("Fn({}) -> {}", params.join(", "), format_type(return_type))
         }
+        TypeExpr::DynTrait { path, .. } => format!("dyn {}", path.join("::")),
     }
 }
 

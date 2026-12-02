@@ -1275,6 +1275,7 @@ fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Ty
             return_type: Box::new(substitute_type_expr(return_type, subst)),
             span: *span,
         },
+        TypeExpr::DynTrait { .. } => ty.clone(),
     }
 }
 

@@ -618,8 +618,20 @@ impl Parser {
         let start = pub_span.unwrap_or(kw_span);
         let (name, _) = self.expect_ident()?;
         self.expect(&TokenKind::LBrace)?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.check(&TokenKind::KwType) {
+                let ty_span = self.advance().span; // type
+                let (assoc_name, name_span) = self.expect_ident()?;
+                self.eat(&TokenKind::Semi);
+                let end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                assoc_types.push(AssocTypeDecl {
+                    name: assoc_name,
+                    span: ty_span.merge(end_span.merge(name_span)),
+                });
+                continue;
+            }
             let mut m_start = None;
             let is_async = if self.check(&TokenKind::KwAsync) {
                 m_start = Some(self.advance().span);
@@ -630,7 +642,7 @@ impl Parser {
             if !self.check(&TokenKind::KwFn) {
                 self.error_here(
                     format!(
-                        "expected `fn` inside trait `{name}`, found {}",
+                        "expected `type` or `fn` inside trait `{name}`, found {}",
                         self.peek().kind.describe()
                     ),
                     None,
@@ -652,7 +664,12 @@ impl Parser {
             } else {
                 Vec::new()
             };
-            self.eat(&TokenKind::Semi);
+            let default_body = if self.check(&TokenKind::LBrace) {
+                Some(self.parse_block()?)
+            } else {
+                self.eat(&TokenKind::Semi);
+                None
+            };
             let fn_end = self.tokens[self.pos.saturating_sub(1)].span;
             methods.push(TraitMethod {
                 is_async,
@@ -661,6 +678,7 @@ impl Parser {
                 params,
                 return_type,
                 effects,
+                default_body,
                 span: fn_start.merge(fn_end),
             });
         }
@@ -668,6 +686,7 @@ impl Parser {
         Some(TraitDecl {
             is_pub,
             name,
+            assoc_types,
             methods,
             span: start.merge(end),
         })
@@ -690,7 +709,7 @@ impl Parser {
                     }
                     name.split("::").map(str::to_string).collect()
                 }
-                TypeExpr::Fn { span, .. } => {
+                TypeExpr::Fn { span, .. } | TypeExpr::DynTrait { span, .. } => {
                     self.errors.push(SyntaxError {
                         message: "expected trait name before `for` in `impl`".to_string(),
                         span,
@@ -706,8 +725,23 @@ impl Parser {
         };
 
         self.expect(&TokenKind::LBrace)?;
+        let mut assoc_types = Vec::new();
         let mut methods = Vec::new();
         while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if self.check(&TokenKind::KwType) {
+                let ty_span = self.advance().span; // type
+                let (assoc_name, _) = self.expect_ident()?;
+                self.expect(&TokenKind::Eq)?;
+                let ty = self.parse_type_expr()?;
+                self.eat(&TokenKind::Semi);
+                let end_span = self.tokens[self.pos.saturating_sub(1)].span;
+                assoc_types.push(AssocTypeBinding {
+                    name: assoc_name,
+                    ty,
+                    span: ty_span.merge(end_span),
+                });
+                continue;
+            }
             let mut start_span: Option<Span> = None;
             let is_pub = if self.check(&TokenKind::KwPub) {
                 start_span = Some(self.advance().span);
@@ -727,7 +761,7 @@ impl Parser {
             if !self.check(&TokenKind::KwFn) {
                 self.error_here(
                     format!(
-                        "expected `fn` inside `impl` block, found {}",
+                        "expected `type` or `fn` inside `impl` block, found {}",
                         self.peek().kind.describe()
                     ),
                     None,
@@ -741,6 +775,7 @@ impl Parser {
         Some(ImplDecl {
             trait_name,
             target_type,
+            assoc_types,
             methods,
             span: start.merge(end),
         })
@@ -952,6 +987,21 @@ impl Parser {
     }
 
     fn parse_type_expr(&mut self) -> Option<TypeExpr> {
+        if self.check(&TokenKind::KwDyn) {
+            let start = self.advance().span;
+            let (first, first_span) = self.expect_ident()?;
+            let mut path = vec![first];
+            let mut end = first_span;
+            while self.eat(&TokenKind::ColonColon) {
+                let (seg, seg_span) = self.expect_ident()?;
+                path.push(seg);
+                end = seg_span;
+            }
+            return Some(TypeExpr::DynTrait {
+                path,
+                span: start.merge(end),
+            });
+        }
         if matches!(&self.peek().kind, TokenKind::Ident(s) if s == "Fn")
             && matches!(self.peek_n(1).kind, TokenKind::LParen)
         {

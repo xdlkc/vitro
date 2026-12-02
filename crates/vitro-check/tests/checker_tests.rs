@@ -1633,3 +1633,110 @@ fn missing_effects_and_turbo(raw: String, db: String, pg_url: String) -> Int {
         "expected missing db.write E2001, got: {bad_diags:?}"
     );
 }
+
+#[test]
+fn p2_default_trait_methods_assoc_types_and_dyn_trait_checking() {
+    let ok_src = r#"
+module test::p2_traits_ok
+
+pub trait Drawable {
+  fn area(self) -> Int
+  fn label(self) -> String {
+    "area=" + to_string(self.area())
+  }
+}
+
+pub trait Container {
+  type Item
+  fn get(self) -> Self::Item
+  fn summary(self) -> String {
+    "container"
+  }
+}
+
+struct Rect { w: Int, h: Int }
+struct Circle { r: Int }
+struct Boxed { val: Int }
+
+impl Drawable for Rect {
+  fn area(self) -> Int { self.w * self.h }
+}
+
+impl Drawable for Circle {
+  fn area(self) -> Int { 3 * self.r * self.r }
+  fn label(self) -> String { "circle:" + to_string(self.area()) }
+}
+
+impl Container for Boxed {
+  type Item = Int
+  fn get(self) -> Self::Item { self.val }
+}
+
+fn first_item<T: Container>(c: T) -> T::Item {
+  c.get()
+}
+
+fn sum_areas(items: List<dyn Drawable>) -> Int {
+  let mut total = 0
+  for item in items {
+    total = total + item.area()
+  }
+  total
+}
+
+fn main() -> Int {
+  let r = Rect { w: 3, h: 4 }
+  let c = Circle { r: 2 }
+  let d1: dyn Drawable = r
+  let mut shapes: List<dyn Drawable> = [r, c]
+  shapes = shapes.push(d1)
+  let b = Boxed { val: 7 }
+  let x: Int = first_item(b)
+  let _s = r.label() + "|" + b.summary()
+  sum_areas(shapes) + x
+}
+"#;
+    let diags = check_source("p2_traits_ok.vt", ok_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let err_src = r#"
+module test::p2_traits_err
+
+trait HasAssoc {
+  type Item
+  fn get(self) -> Self::Item
+}
+
+trait UsesSelf {
+  fn clone_it(self) -> Self
+}
+
+struct Holder { v: Int }
+
+impl HasAssoc for Holder {
+  fn get(self) -> Int { self.v }
+}
+
+fn bad_dyn_assoc(x: dyn HasAssoc) -> Int { 0 }
+fn bad_dyn_self(x: dyn UsesSelf) -> Int { 0 }
+"#;
+    let err_diags = check_source("p2_traits_err.vt", err_src);
+    assert!(
+        err_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("missing associated type `Item`")),
+        "expected missing assoc type E2003, got: {err_diags:?}"
+    );
+    assert!(
+        err_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("associated types")),
+        "expected dyn assoc object-safety E2003, got: {err_diags:?}"
+    );
+    assert!(
+        err_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("references `Self`")),
+        "expected dyn Self object-safety E2003, got: {err_diags:?}"
+    );
+}

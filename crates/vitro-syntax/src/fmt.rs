@@ -257,13 +257,20 @@ impl<'a> Formatter<'a> {
         self.push_indent(indent);
         let vis = if tr.is_pub { "pub " } else { "" };
         let has_inside = self.has_comments_in_range(tr.span.start, tr.span.end);
-        if tr.methods.is_empty() && !has_inside {
+        if tr.assoc_types.is_empty() && tr.methods.is_empty() && !has_inside {
             let _ = write!(self.out, "{vis}trait {} {{}}", tr.name);
             return;
         }
         let _ = write!(self.out, "{vis}trait {} {{", tr.name);
         self.emit_trailing_comment(tr.span.line, tr.span.start);
         self.out.push('\n');
+        for assoc in &tr.assoc_types {
+            self.emit_comments_before(assoc.span.start, indent + 1);
+            self.push_indent(indent + 1);
+            let _ = write!(self.out, "type {}", assoc.name);
+            self.emit_trailing_comment(assoc.span.end_line, assoc.span.end);
+            self.out.push('\n');
+        }
         for m in &tr.methods {
             self.emit_comments_before(m.span.start, indent + 1);
             self.format_trait_method(m, indent + 1);
@@ -297,6 +304,10 @@ impl<'a> Formatter<'a> {
             self.push_indent(indent);
             let _ = write!(self.out, "){}{}", ret, eff);
         }
+        if let Some(body) = &m.default_body {
+            self.out.push(' ');
+            self.format_block(body, indent);
+        }
     }
 
     fn format_impl(&mut self, im: &ImplDecl, indent: usize) {
@@ -310,13 +321,20 @@ impl<'a> Formatter<'a> {
             None => format!("impl {}", format_type_expr(&im.target_type)),
         };
         let has_inside = self.has_comments_in_range(im.span.start, im.span.end);
-        if im.methods.is_empty() && !has_inside {
+        if im.assoc_types.is_empty() && im.methods.is_empty() && !has_inside {
             let _ = write!(self.out, "{header} {{}}");
             return;
         }
         let _ = write!(self.out, "{header} {{");
         self.emit_trailing_comment(im.span.line, im.span.start);
         self.out.push('\n');
+        for assoc in &im.assoc_types {
+            self.emit_comments_before(assoc.span.start, indent + 1);
+            self.push_indent(indent + 1);
+            let _ = write!(self.out, "type {} = {}", assoc.name, format_type_expr(&assoc.ty));
+            self.emit_trailing_comment(assoc.span.end_line, assoc.span.end);
+            self.out.push('\n');
+        }
         for m in &im.methods {
             self.emit_comments_before(m.span.start, indent + 1);
             self.format_fn(m, indent + 1);
@@ -918,6 +936,7 @@ fn format_type_expr(ty: &TypeExpr) -> String {
             let params: Vec<String> = params.iter().map(format_type_expr).collect();
             format!("Fn({}) -> {}", params.join(", "), format_type_expr(return_type))
         }
+        TypeExpr::DynTrait { path, .. } => format!("dyn {}", path.join("::")),
     }
 }
 

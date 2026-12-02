@@ -33,6 +33,7 @@ enum InferredTy {
     Channel(Box<InferredTy>),
     Future(Box<InferredTy>),
     Fn(Vec<InferredTy>, Box<InferredTy>),
+    DynTrait(String),
     Named(String),
     Unknown,
 }
@@ -248,6 +249,8 @@ struct Emitter {
     traits: HashMap<String, TraitDecl>,
     functions: HashMap<String, FnDecl>,
     scopes: Vec<HashMap<String, InferredTy>>,
+    current_ret_ty: InferredTy,
+    in_trait_default: bool,
     tmp_counter: usize,
 }
 
@@ -267,6 +270,8 @@ impl Emitter {
             traits: HashMap::new(),
             functions: HashMap::new(),
             scopes: Vec::new(),
+            current_ret_ty: InferredTy::Unknown,
+            in_trait_default: false,
             tmp_counter: 0,
         };
         emitter.collect_local_symbols(module);
@@ -292,6 +297,8 @@ impl Emitter {
             traits: HashMap::new(),
             functions: HashMap::new(),
             scopes: Vec::new(),
+            current_ret_ty: InferredTy::Unknown,
+            in_trait_default: false,
             tmp_counter: 0,
         };
 
@@ -602,7 +609,7 @@ impl Emitter {
                 Item::TypeAlias(t) => self.emit_type_alias(t)?,
                 Item::Struct(s) => self.emit_struct(s),
                 Item::Enum(e) => self.emit_enum(e),
-                Item::Trait(tr) => self.emit_trait(tr),
+                Item::Trait(tr) => self.emit_trait(tr)?,
                 Item::Impl(im) => self.emit_impl(im)?,
                 Item::Function(f) => self.emit_function(f)?,
                 Item::Test(t) => {
@@ -1165,10 +1172,34 @@ impl Emitter {
         let _ = writeln!(self.out, "{pad}}}\n");
     }
 
-    fn emit_trait(&mut self, decl: &TraitDecl) {
+    fn emit_trait(&mut self, decl: &TraitDecl) -> Result<(), CodegenError> {
         let pad = self.pad(0);
-        let _ = writeln!(self.out, "{pad}pub trait {} {{", safe_ident(&decl.name));
+        let _ = writeln!(self.out, "{pad}pub trait {}: Send + Sync {{", safe_ident(&decl.name));
+        for assoc in &decl.assoc_types {
+            let _ = writeln!(self.out, "{pad}    type {};", safe_ident(&assoc.name));
+        }
         for m in &decl.methods {
+            if let Some(body) = &m.default_body {
+                let synth_fn = FnDecl {
+                    is_pub: true,
+                    is_async: m.is_async,
+                    has_self: m.has_self,
+                    name: m.name.clone(),
+                    type_params: Vec::new(),
+                    type_bounds: Vec::new(),
+                    params: m.params.clone(),
+                    return_type: m.return_type.clone(),
+                    effects: m.effects.clone(),
+                    requires: Vec::new(),
+                    ensures: Vec::new(),
+                    body: body.clone(),
+                    span: m.span,
+                };
+                self.indent_offset += 1;
+                self.emit_fn_impl(&synth_fn, true, true, false, Some("Self"))?;
+                self.indent_offset -= 1;
+                continue;
+            }
             let mut params = Vec::new();
             if m.has_self {
                 params.push("&self".to_string());
@@ -1196,6 +1227,7 @@ impl Emitter {
             );
         }
         let _ = writeln!(self.out, "{pad}}}\n");
+        Ok(())
     }
 
     fn emit_impl(&mut self, decl: &ImplDecl) -> Result<(), CodegenError> {
@@ -1203,7 +1235,7 @@ impl Emitter {
         let target_ty_str = self.emit_type_expr(&decl.target_type);
         let target_key = match &decl.target_type {
             TypeExpr::Named { name, .. } => name.rsplit("::").next().unwrap_or(name).to_string(),
-            TypeExpr::Fn { .. } => String::new(),
+            TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => String::new(),
         };
         let is_trait_impl = decl.trait_name.is_some();
         match &decl.trait_name {
@@ -1216,6 +1248,15 @@ impl Emitter {
             }
         }
         self.indent_offset += 1;
+        let inner_pad = self.pad(0);
+        for ab in &decl.assoc_types {
+            let _ = writeln!(
+                self.out,
+                "{inner_pad}type {} = {};",
+                safe_ident(&ab.name),
+                self.emit_type_expr(&ab.ty)
+            );
+        }
         for m in &decl.methods {
             self.emit_fn_with_mode(m, true, is_trait_impl, Some(&target_key))?;
         }
@@ -1233,6 +1274,17 @@ impl Emitter {
         func: &FnDecl,
         in_impl: bool,
         is_trait_impl: bool,
+        impl_target_key: Option<&str>,
+    ) -> Result<(), CodegenError> {
+        self.emit_fn_impl(func, in_impl, is_trait_impl, true, impl_target_key)
+    }
+
+    fn emit_fn_impl(
+        &mut self,
+        func: &FnDecl,
+        in_impl: bool,
+        is_trait_impl: bool,
+        clone_self: bool,
         impl_target_key: Option<&str>,
     ) -> Result<(), CodegenError> {
         let pad = self.pad(0);
@@ -1293,9 +1345,17 @@ impl Emitter {
             );
         }
 
+        let saved_ret_ty = std::mem::replace(&mut self.current_ret_ty, inferred_ret.clone());
+        let saved_in_trait_default = self.in_trait_default;
+        self.in_trait_default = !clone_self;
+
         self.push_scope();
         if func.has_self {
-            let _ = writeln!(self.out, "{pad}    let __vt_self = self.clone();");
+            if clone_self {
+                let _ = writeln!(self.out, "{pad}    let __vt_self = self.clone();");
+            } else {
+                let _ = writeln!(self.out, "{pad}    let __vt_self = self;");
+            }
             let self_ty = impl_target_key
                 .filter(|k| !k.is_empty())
                 .map(|k| InferredTy::Named(k.to_string()))
@@ -1325,7 +1385,7 @@ impl Emitter {
                 .aliases
                 .get(name)
                 .and_then(|a| a.refine_path.clone().map(|rp| (name.clone(), rp))),
-            TypeExpr::Fn { .. } => None,
+            TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => None,
         });
 
         let needs_post_check = !func.ensures.is_empty() || ret_alias_info.is_some();
@@ -1336,12 +1396,12 @@ impl Emitter {
                     self.out,
                     "{pad}        let __res: {inner_ret_ty} = (|| -> {inner_ret_ty} {{"
                 );
-                self.emit_block_inner(&func.body, 3)?;
+                self.emit_block_inner_expected(&func.body, 3, Some(&inferred_ret))?;
                 let _ = writeln!(self.out, "{pad}        }})();");
                 self.emit_post_checks(func, &inner_ret_ty, &inferred_ret, &ret_alias_info, 2)?;
                 let _ = writeln!(self.out, "{pad}        __res");
             } else {
-                self.emit_block_inner(&func.body, 2)?;
+                self.emit_block_inner_expected(&func.body, 2, Some(&inferred_ret))?;
             }
             let _ = writeln!(self.out, "{pad}    }})");
         } else if needs_post_check {
@@ -1349,15 +1409,17 @@ impl Emitter {
                 self.out,
                 "{pad}    let __res: {inner_ret_ty} = (|| -> {inner_ret_ty} {{"
             );
-            self.emit_block_inner(&func.body, 2)?;
+            self.emit_block_inner_expected(&func.body, 2, Some(&inferred_ret))?;
             let _ = writeln!(self.out, "{pad}    }})();");
             self.emit_post_checks(func, &inner_ret_ty, &inferred_ret, &ret_alias_info, 1)?;
             let _ = writeln!(self.out, "{pad}    __res");
         } else {
-            self.emit_block_inner(&func.body, 1)?;
+            self.emit_block_inner_expected(&func.body, 1, Some(&inferred_ret))?;
         }
 
         self.pop_scope();
+        self.current_ret_ty = saved_ret_ty;
+        self.in_trait_default = saved_in_trait_default;
         let _ = writeln!(self.out, "{pad}}}\n");
 
         if is_single_mode && is_main && (func.is_async || !is_main_result_or_unit) {
@@ -1449,11 +1511,16 @@ impl Emitter {
         }
     }
 
-    fn emit_block_str(&mut self, block: &Block, indent: usize) -> Result<String, CodegenError> {
+    fn emit_block_str_expected(
+        &mut self,
+        block: &Block,
+        indent: usize,
+        tail_expected: Option<&InferredTy>,
+    ) -> Result<String, CodegenError> {
         let mut buf = String::new();
         buf.push_str("{\n");
         let saved = std::mem::take(&mut self.out);
-        self.emit_block_inner(block, indent + 1)?;
+        self.emit_block_inner_expected(block, indent + 1, tail_expected)?;
         buf.push_str(&self.out);
         self.out = saved;
         let pad = self.pad(indent);
@@ -1461,7 +1528,12 @@ impl Emitter {
         Ok(buf)
     }
 
-    fn emit_block_inner(&mut self, block: &Block, indent: usize) -> Result<(), CodegenError> {
+    fn emit_block_inner_expected(
+        &mut self,
+        block: &Block,
+        indent: usize,
+        tail_expected: Option<&InferredTy>,
+    ) -> Result<(), CodegenError> {
         let pad = self.pad(indent);
         self.push_scope();
         for stmt in &block.stmts {
@@ -1473,12 +1545,16 @@ impl Emitter {
                     value,
                     ..
                 } => {
-                    let val_str = self.emit_expr_with_indent(value, indent)?;
                     let inferred = if let Some(t) = ty {
                         self.infer_type_expr(t)
                     } else {
                         self.infer_expr_ty(value)
                     };
+                    let val_str = self.emit_expr_expected(
+                        value,
+                        indent,
+                        ty.as_ref().map(|_| &inferred),
+                    )?;
                     self.insert_local(name, inferred);
                     let mut_kw = if *mutable { "mut " } else { "" };
                     let ident = safe_ident(name);
@@ -1491,6 +1567,7 @@ impl Emitter {
                 }
                 Stmt::Assign { target, value, .. } => {
                     let t_ident = safe_ident(target);
+                    let target_ty = self.lookup_local(target).cloned();
                     if let ExprKind::MethodCall {
                         receiver,
                         method,
@@ -1503,9 +1580,21 @@ impl Emitter {
                             || (method == "set" && args.len() == 2)
                             || (method == "remove" && args.len() == 1))
                     {
+                        let push_expected = if method == "push" {
+                            match &target_ty {
+                                Some(InferredTy::List(elem)) => Some((**elem).clone()),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
                         let mut arg_bindings = Vec::with_capacity(args.len());
                         for (idx, a) in args.iter().enumerate() {
-                            let s = self.emit_expr_with_indent(a, indent)?;
+                            let s = if idx == 0 {
+                                self.emit_expr_expected(a, indent, push_expected.as_ref())?
+                            } else {
+                                self.emit_expr_with_indent(a, indent)?
+                            };
                             let _ = writeln!(self.out, "{pad}let __vt_cow_arg_{idx} = {s};");
                             arg_bindings.push(format!("__vt_cow_arg_{idx}"));
                         }
@@ -1526,13 +1615,14 @@ impl Emitter {
                         };
                         let _ = writeln!(self.out, "{pad}{t_ident} = {call};");
                     } else {
-                        let val_str = self.emit_expr_with_indent(value, indent)?;
+                        let val_str = self.emit_expr_expected(value, indent, target_ty.as_ref())?;
                         let _ = writeln!(self.out, "{pad}{t_ident} = {val_str};");
                     }
                 }
                 Stmt::Return { value, .. } => {
                     if let Some(expr) = value {
-                        let v = self.emit_expr_with_indent(expr, indent)?;
+                        let ret_expected = self.current_ret_ty.clone();
+                        let v = self.emit_expr_expected(expr, indent, Some(&ret_expected))?;
                         let _ = writeln!(self.out, "{pad}return {v};");
                     } else {
                         let _ = writeln!(self.out, "{pad}return ();");
@@ -1552,7 +1642,7 @@ impl Emitter {
             }
         }
         if let Some(tail) = &block.tail {
-            let t = self.emit_expr_with_indent(tail, indent)?;
+            let t = self.emit_expr_expected(tail, indent, tail_expected)?;
             let _ = writeln!(self.out, "{pad}{t}");
         }
         self.pop_scope();
@@ -1568,7 +1658,33 @@ impl Emitter {
         expr: &Expr,
         indent: usize,
     ) -> Result<String, CodegenError> {
-        match &expr.kind {
+        self.emit_expr_expected(expr, indent, None)
+    }
+
+    fn wrap_dyn_coercion(
+        &self,
+        expr_str: String,
+        expr: &Expr,
+        expected: Option<&InferredTy>,
+    ) -> String {
+        if let Some(InferredTy::DynTrait(rust_tr_path)) = expected {
+            let actual = self.infer_expr_ty(expr);
+            if !matches!(actual, InferredTy::DynTrait(_)) {
+                return format!(
+                    "(std::sync::Arc::new({expr_str}) as std::sync::Arc<dyn {rust_tr_path} + Send + Sync>)"
+                );
+            }
+        }
+        expr_str
+    }
+
+    fn emit_expr_expected(
+        &mut self,
+        expr: &Expr,
+        indent: usize,
+        expected: Option<&InferredTy>,
+    ) -> Result<String, CodegenError> {
+        let raw = match &expr.kind {
             ExprKind::Int(n) => Ok(format!("{n}i64")),
             ExprKind::Float(v) => {
                 if v.is_nan() {
@@ -1589,7 +1705,9 @@ impl Emitter {
             ExprKind::Bool(b) => Ok(if *b { "true" } else { "false" }.to_string()),
             ExprKind::Unit => Ok("()".to_string()),
             ExprKind::Ident(name) => {
-                if self.has_local(name) {
+                if self.in_trait_default && name == "self" {
+                    Ok("__vt_self".to_string())
+                } else if self.has_local(name) {
                     let ident = safe_ident(name);
                     if matches!(self.lookup_local(name), Some(InferredTy::Unknown) | None) {
                         Ok(format!("Clone::clone(&{ident})"))
@@ -1627,9 +1745,34 @@ impl Emitter {
                 }
             }
             ExprKind::Call { callee, args } => {
+                let param_expected: Vec<Option<InferredTy>> = match &callee.kind {
+                    ExprKind::Ident(name) if !self.has_local(name) => self
+                        .functions
+                        .get(name)
+                        .map(|f| {
+                            f.params
+                                .iter()
+                                .map(|p| Some(self.infer_type_expr(&p.ty)))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    ExprKind::Path(segments) => self
+                        .functions
+                        .get(&segments.join("::"))
+                        .or_else(|| segments.last().and_then(|s| self.functions.get(s)))
+                        .map(|f| {
+                            f.params
+                                .iter()
+                                .map(|p| Some(self.infer_type_expr(&p.ty)))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    _ => Vec::new(),
+                };
                 let mut arg_strs = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_strs.push(self.emit_expr_with_indent(a, indent)?);
+                for (i, a) in args.iter().enumerate() {
+                    let p_exp = param_expected.get(i).and_then(|o| o.as_ref());
+                    arg_strs.push(self.emit_expr_expected(a, indent, p_exp)?);
                 }
                 match &callee.kind {
                     ExprKind::Ident(name) => {
@@ -1677,9 +1820,22 @@ impl Emitter {
                 type_args,
                 args,
             } => {
+                let recv_ty = self.infer_expr_ty(receiver);
+                let push_expected = if method == "push" && args.len() == 1 {
+                    match &recv_ty {
+                        InferredTy::List(elem) => Some((**elem).clone()),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 let mut arg_strs = Vec::with_capacity(args.len());
-                for a in args {
-                    arg_strs.push(self.emit_expr_with_indent(a, indent)?);
+                for (idx, a) in args.iter().enumerate() {
+                    if idx == 0 {
+                        arg_strs.push(self.emit_expr_expected(a, indent, push_expected.as_ref())?);
+                    } else {
+                        arg_strs.push(self.emit_expr_with_indent(a, indent)?);
+                    }
                 }
                 let turbo = if type_args.is_empty() {
                     String::new()
@@ -1692,11 +1848,15 @@ impl Emitter {
                     && !self.has_local(cap_name)
                     && self.is_capability(cap_name)
                 {
-                    return Ok(format!(
-                        "{}::{}{turbo}({})",
-                        safe_ident(cap_name),
-                        safe_ident(method),
-                        arg_strs.join(", ")
+                    return Ok(self.wrap_dyn_coercion(
+                        format!(
+                            "{}::{}{turbo}({})",
+                            safe_ident(cap_name),
+                            safe_ident(method),
+                            arg_strs.join(", ")
+                        ),
+                        expr,
+                        expected,
                     ));
                 }
                 if let ExprKind::Path(segments) = &receiver.kind
@@ -1706,17 +1866,20 @@ impl Emitter {
                     let cap_name = segments.last().unwrap();
                     if let Some(&target_idx) = self.imported_modules.get(&mod_key) {
                         let target_mod = &self.program_mod_names[target_idx];
-                        return Ok(format!(
-                            "crate::{target_mod}::{}::{}{turbo}({})",
-                            safe_ident(cap_name),
-                            safe_ident(method),
-                            arg_strs.join(", ")
+                        return Ok(self.wrap_dyn_coercion(
+                            format!(
+                                "crate::{target_mod}::{}::{}{turbo}({})",
+                                safe_ident(cap_name),
+                                safe_ident(method),
+                                arg_strs.join(", ")
+                            ),
+                            expr,
+                            expected,
                         ));
                     }
                 }
-                let recv_ty = self.infer_expr_ty(receiver);
                 let recv_str = self.emit_borrow_target(receiver, indent)?;
-                if matches!(recv_ty, InferredTy::Named(_)) {
+                if matches!(recv_ty, InferredTy::Named(_) | InferredTy::DynTrait(_)) {
                     Ok(format!(
                         "({recv_str}).{}({})",
                         safe_ident(method),
@@ -1746,18 +1909,31 @@ impl Emitter {
                         message: "empty struct literal path".to_string(),
                     });
                 }
+                let st_decl = self
+                    .structs
+                    .get(&path.join("::"))
+                    .or_else(|| path.last().and_then(|s| self.structs.get(s)))
+                    .cloned();
                 let p = self.resolve_qualified_path(path);
                 let mut fs = Vec::with_capacity(fields.len());
                 for f in fields {
-                    let v = self.emit_expr_with_indent(&f.value, indent)?;
+                    let f_exp = st_decl
+                        .as_ref()
+                        .and_then(|st| st.fields.iter().find(|fd| fd.name == f.name))
+                        .map(|fd| self.infer_type_expr(&fd.ty));
+                    let v = self.emit_expr_expected(&f.value, indent, f_exp.as_ref())?;
                     fs.push(format!("{}: {v}", safe_ident(&f.name)));
                 }
                 Ok(format!("{p} {{ {} }}", fs.join(", ")))
             }
             ExprKind::ListLit(items) => {
+                let elem_expected = match expected {
+                    Some(InferredTy::List(inner)) => Some(inner.as_ref()),
+                    _ => None,
+                };
                 let mut parts = Vec::with_capacity(items.len());
                 for item in items {
-                    parts.push(self.emit_expr_with_indent(item, indent)?);
+                    parts.push(self.emit_expr_expected(item, indent, elem_expected)?);
                 }
                 Ok(format!("VitroList::from_vec(vec![{}])", parts.join(", ")))
             }
@@ -1817,11 +1993,11 @@ impl Emitter {
                 cond,
                 then_branch,
                 else_branch,
-            } => self.emit_if(cond, then_branch, else_branch.as_ref(), indent),
+            } => self.emit_if_expected(cond, then_branch, else_branch.as_ref(), indent, expected),
             ExprKind::Match { scrutinee, arms } => self.emit_match(scrutinee, arms, indent),
             ExprKind::While { cond, body } => {
                 let c = self.emit_expr_with_indent(cond, indent)?;
-                let b = self.emit_block_str(body, indent)?;
+                let b = self.emit_block_str_expected(body, indent, None)?;
                 Ok(format!("while {c} {b}"))
             }
             ExprKind::For { var, iter, body } => {
@@ -1854,13 +2030,13 @@ impl Emitter {
                 };
                 self.push_scope();
                 self.insert_local(var, elem_ty);
-                let b = self.emit_block_str(body, indent)?;
+                let b = self.emit_block_str_expected(body, indent, None)?;
                 self.pop_scope();
                 Ok(format!("for {} in {iter_str} {b}", safe_ident(var)))
             }
             ExprKind::Break => Ok("break".to_string()),
             ExprKind::Continue => Ok("continue".to_string()),
-            ExprKind::Block(blk) => self.emit_block_str(blk, indent),
+            ExprKind::Block(blk) => self.emit_block_str_expected(blk, indent, expected),
             ExprKind::Range {
                 start,
                 end,
@@ -1877,6 +2053,11 @@ impl Emitter {
                 let op = if *inclusive { "..=" } else { ".." };
                 Ok(format!("({s}{op}{e})"))
             }
+        }?;
+        if matches!(expr.kind, ExprKind::If { .. } | ExprKind::Block(_)) {
+            Ok(raw)
+        } else {
+            Ok(self.wrap_dyn_coercion(raw, expr, expected))
         }
     }
 
@@ -2093,23 +2274,24 @@ impl Emitter {
         }
     }
 
-    fn emit_if(
+    fn emit_if_expected(
         &mut self,
         cond: &Expr,
         then_branch: &Block,
         else_branch: Option<&ElseBranch>,
         indent: usize,
+        expected: Option<&InferredTy>,
     ) -> Result<String, CodegenError> {
         let c = self.emit_expr_with_indent(cond, indent)?;
-        let then_s = self.emit_block_str(then_branch, indent)?;
+        let then_s = self.emit_block_str_expected(then_branch, indent, expected)?;
         match else_branch {
             None => Ok(format!("if {c} {then_s}")),
             Some(ElseBranch::Block(blk)) => {
-                let else_s = self.emit_block_str(blk, indent)?;
+                let else_s = self.emit_block_str_expected(blk, indent, expected)?;
                 Ok(format!("if {c} {then_s} else {else_s}"))
             }
             Some(ElseBranch::If(elif)) => {
-                let elif_s = self.emit_expr_with_indent(elif, indent)?;
+                let elif_s = self.emit_expr_expected(elif, indent, expected)?;
                 Ok(format!("if {c} {then_s} else {elif_s}"))
             }
         }
@@ -2258,6 +2440,12 @@ impl Emitter {
                     ret
                 )
             }
+            TypeExpr::DynTrait { path, .. } => {
+                format!(
+                    "std::sync::Arc<dyn {} + Send + Sync>",
+                    self.resolve_qualified_path(path)
+                )
+            }
             TypeExpr::Named { name, args, .. } => match name.as_str() {
                 "Int" => "i64".to_string(),
                 "Float" => "f64".to_string(),
@@ -2333,7 +2521,13 @@ impl Emitter {
                         } else {
                             other
                                 .split("::")
-                                .map(safe_ident)
+                                .map(|seg| {
+                                    if seg == "Self" {
+                                        "Self".to_string()
+                                    } else {
+                                        safe_ident(seg)
+                                    }
+                                })
                                 .collect::<Vec<_>>()
                                 .join("::")
                         }
@@ -2370,6 +2564,7 @@ impl Emitter {
                 let r = self.infer_type_expr_inner(return_type, visiting);
                 InferredTy::Fn(ps, Box::new(r))
             }
+            TypeExpr::DynTrait { path, .. } => InferredTy::DynTrait(self.resolve_qualified_path(path)),
             TypeExpr::Named { name, args, .. } => match name.as_str() {
                 "Int" => InferredTy::Int,
                 "Float" => InferredTy::Float,
@@ -2829,7 +3024,7 @@ fn compute_refined_aliases(module: &Module) -> HashSet<String> {
             }
             let base_refined = match &decl.base {
                 TypeExpr::Named { name: bn, .. } => refined.contains(bn.as_str()),
-                TypeExpr::Fn { .. } => false,
+                TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => false,
             };
             if decl.constraint.is_some() || base_refined {
                 refined.insert((*name).to_string());
@@ -2842,7 +3037,7 @@ fn compute_refined_aliases(module: &Module) -> HashSet<String> {
 
 fn type_expr_contains_fn(ty: &TypeExpr) -> bool {
     match ty {
-        TypeExpr::Fn { .. } => true,
+        TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => true,
         TypeExpr::Named { args, .. } => args.iter().any(type_expr_contains_fn),
     }
 }
@@ -2979,6 +3174,7 @@ fn collect_map_key_params(ty: &TypeExpr, type_params: &[String], out: &mut HashS
             }
             collect_map_key_params(return_type, type_params, out);
         }
+        TypeExpr::DynTrait { .. } => {}
         TypeExpr::Named { name, args, .. } => {
             if name == "Map"
                 && let Some(TypeExpr::Named { name: key_name, .. }) = args.first()
@@ -3338,7 +3534,7 @@ fn type_expr_is_option(ty: &TypeExpr) -> bool {
 
 fn type_expr_is_json_compatible(ty: &TypeExpr) -> bool {
     match ty {
-        TypeExpr::Fn { .. } => false,
+        TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => false,
         TypeExpr::Named { name, args, .. } => {
             if matches!(name.as_str(), "Task" | "Channel" | "Future") {
                 return false;
