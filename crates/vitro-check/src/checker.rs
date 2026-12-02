@@ -442,6 +442,25 @@ impl<'a> Checker<'a> {
             "sleep_ms".to_string(),
             cap_method(vec![("ms", Ty::Int)], Ty::Unit, vec!["clock.sleep"]),
         );
+        task_methods.insert(
+            "spawn".to_string(),
+            cap_method(
+                vec![("f", Ty::Fn(vec![], Box::new(Ty::Unknown)))],
+                Ty::Task(Box::new(Ty::Unknown)),
+                vec!["task.spawn"],
+            ),
+        );
+        task_methods.insert(
+            "parallel_map".to_string(),
+            cap_method(
+                vec![
+                    ("items", Ty::List(Box::new(Ty::Unknown))),
+                    ("f", Ty::Fn(vec![Ty::Unknown], Box::new(Ty::Unknown))),
+                ],
+                Ty::List(Box::new(Ty::Unknown)),
+                vec!["task.spawn"],
+            ),
+        );
         self.capabilities.insert(
             "task".to_string(),
             CapabilityInfo {
@@ -1040,6 +1059,42 @@ impl<'a> Checker<'a> {
                         let k = self.resolve_type_expr_inner(&args[0], type_params, visiting);
                         let v = self.resolve_type_expr_inner(&args[1], type_params, visiting);
                         Ty::Map(Box::new(k), Box::new(v))
+                    }
+                    "Task"
+                        if !self.top_symbols.contains_key("Task")
+                            && !self.raw_aliases.contains_key("Task") =>
+                    {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Task` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Task(Box::new(Ty::Unknown));
+                        }
+                        let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::Task(Box::new(inner))
+                    }
+                    "Channel"
+                        if !self.top_symbols.contains_key("Channel")
+                            && !self.raw_aliases.contains_key("Channel") =>
+                    {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Channel` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Channel(Box::new(Ty::Unknown));
+                        }
+                        let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::Channel(Box::new(inner))
                     }
                     other => {
                         if let Some((mod_alias, item_name)) = other.rsplit_once("::") {
@@ -2588,6 +2643,20 @@ impl<'a> Checker<'a> {
                         _ => Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown)),
                     };
                 }
+                if segments.len() == 2
+                    && segments[0] == "Channel"
+                    && segments[1] == "new"
+                    && !self.top_symbols.contains_key("Channel")
+                {
+                    for a in args {
+                        self.check_expr(a, ctx, in_contract, None);
+                    }
+                    self.check_arity("Channel::new", 0, args.len(), call_span);
+                    return match expected {
+                        Some(Ty::Channel(inner)) => Ty::Channel(inner.clone()),
+                        _ => Ty::Channel(Box::new(Ty::Unknown)),
+                    };
+                }
 
                 // Check module-qualified function call `mod::fn(...)`
                 if segments.len() >= 2 {
@@ -2839,6 +2908,7 @@ impl<'a> Checker<'a> {
                     call_span,
                     ctx,
                     in_contract,
+                    expected,
                 );
             }
             for a in args {
@@ -2886,6 +2956,7 @@ impl<'a> Checker<'a> {
                             call_span,
                             ctx,
                             in_contract,
+                            expected,
                         );
                     }
                 } else {
@@ -2913,9 +2984,16 @@ impl<'a> Checker<'a> {
             }
             return Ty::Unknown;
         }
-        if let Some(ret_ty) =
-            self.check_builtin_method(&recv_ty, method, args, call_span, ctx, in_contract, expected)
-        {
+        if let Some(ret_ty) = self.check_builtin_method(
+            receiver,
+            &recv_ty,
+            method,
+            args,
+            call_span,
+            ctx,
+            in_contract,
+            expected,
+        ) {
             return ret_ty;
         }
         self.emit(
@@ -2939,8 +3017,130 @@ impl<'a> Checker<'a> {
         call_span: Span,
         ctx: &mut FnCtx,
         in_contract: bool,
+        expected: Option<&Ty>,
     ) -> Ty {
         if let Some(m_info) = cap.methods.get(method) {
+            if cap_name == "task" && method == "spawn" {
+                self.check_arity("task.spawn", 1, args.len(), call_span);
+                let exp_ret = match expected {
+                    Some(Ty::Task(inner)) => (**inner).clone(),
+                    _ => Ty::Unknown,
+                };
+                let exp_fn = Ty::Fn(vec![], Box::new(exp_ret));
+                let arg_tys =
+                    self.check_args_with_expected(args, &[Some(&exp_fn)], ctx, in_contract);
+                let inner_ty = match arg_tys.first() {
+                    Some(Ty::Fn(p_tys, r_ty)) => {
+                        if !p_tys.is_empty() {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                args[0].span,
+                                format!(
+                                    "`task.spawn` expects `Fn() -> _`, found `{}`",
+                                    arg_tys[0].display()
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                        (**r_ty).clone()
+                    }
+                    Some(Ty::Unknown) | None => Ty::Unknown,
+                    Some(other) => {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            args[0].span,
+                            format!(
+                                "`task.spawn` expects a function `Fn() -> _`, found `{}`",
+                                other.display()
+                            ),
+                            None,
+                            None,
+                        );
+                        Ty::Unknown
+                    }
+                };
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return Ty::Task(Box::new(inner_ty));
+            }
+            if cap_name == "task" && method == "parallel_map" {
+                self.check_arity("task.parallel_map", 2, args.len(), call_span);
+                let elem_ty = if let Some(items_expr) = args.first() {
+                    let items_ty = self.check_expr(items_expr, ctx, in_contract, None);
+                    match items_ty {
+                        Ty::List(elem) => *elem,
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                items_expr.span,
+                                format!(
+                                    "argument `items` of `task.parallel_map` expects `List<_>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                let exp_ret = match expected {
+                    Some(Ty::List(u)) => (**u).clone(),
+                    _ => Ty::Unknown,
+                };
+                let out_elem = if let Some(fn_expr) = args.get(1) {
+                    let exp_fn = Ty::Fn(vec![elem_ty.clone()], Box::new(exp_ret));
+                    let fn_ty = self.check_expr(fn_expr, ctx, in_contract, Some(&exp_fn));
+                    match &fn_ty {
+                        Ty::Fn(p_tys, r_ty) => {
+                            if p_tys.len() != 1 || !p_tys[0].is_compatible(&elem_ty) {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    fn_expr.span,
+                                    format!(
+                                        "`task.parallel_map` callback expects `Fn({}) -> _`, found `{}`",
+                                        elem_ty.display(),
+                                        fn_ty.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                            (**r_ty).clone()
+                        }
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                fn_expr.span,
+                                format!(
+                                    "`task.parallel_map` expects a function `Fn({}) -> _`, found `{}`",
+                                    elem_ty.display(),
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                for extra in args.iter().skip(2) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return Ty::List(Box::new(out_elem));
+            }
             let full_name = format!("{cap_name}.{method}");
             let exp_opts: Vec<Option<&Ty>> = m_info.params.iter().map(|(_, t)| Some(t)).collect();
             let arg_tys = self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
@@ -4043,6 +4243,7 @@ impl<'a> Checker<'a> {
     #[allow(clippy::too_many_arguments)]
     fn check_builtin_method(
         &mut self,
+        receiver: &Expr,
         recv_ty: &Ty,
         method: &str,
         args: &[Expr],
@@ -4375,6 +4576,50 @@ impl<'a> Checker<'a> {
                 }
                 _ => None,
             },
+            Ty::Task(inner) => match method {
+                "join" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Task.join", 0, args.len(), call_span);
+                    Some(Ty::Result(
+                        Box::new((**inner).clone()),
+                        Box::new(Ty::String),
+                    ))
+                }
+                _ => None,
+            },
+            Ty::Channel(inner) => match method {
+                "send" => {
+                    let params = [("val".to_string(), (**inner).clone())];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(inner)], ctx, in_contract);
+                    self.check_call_args("Channel.send", &params, &arg_tys, args, call_span);
+                    if **inner == Ty::Unknown
+                        && args.len() == 1
+                        && let Some(val_ty) = arg_tys.first()
+                        && *val_ty != Ty::Unknown
+                        && let ExprKind::Ident(var_name) = &receiver.kind
+                    {
+                        ctx.update_binding_ty(var_name, Ty::Channel(Box::new(val_ty.clone())));
+                    }
+                    Some(Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)))
+                }
+                "recv" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Channel.recv", 0, args.len(), call_span);
+                    Some(Ty::Option(inner.clone()))
+                }
+                "try_recv" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Channel.try_recv", 0, args.len(), call_span);
+                    Some(Ty::Option(inner.clone()))
+                }
+                "close" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Channel.close", 0, args.len(), call_span);
+                    Some(Ty::Unit)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -4494,6 +4739,15 @@ impl FnCtx {
         }
         None
     }
+
+    fn update_binding_ty(&mut self, name: &str, ty: Ty) {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(b) = scope.get_mut(name) {
+                b.ty = ty;
+                return;
+            }
+        }
+    }
 }
 
 fn build_subst(type_params: &[String], type_args: &[Ty]) -> HashMap<String, Ty> {
@@ -4521,6 +4775,8 @@ fn substitute_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
             Box::new(substitute_ty(k, subst)),
             Box::new(substitute_ty(v, subst)),
         ),
+        Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, subst))),
+        Ty::Channel(inner) => Ty::Channel(Box::new(substitute_ty(inner, subst))),
         Ty::Fn(params, ret) => Ty::Fn(
             params.iter().map(|p| substitute_ty(p, subst)).collect(),
             Box::new(substitute_ty(ret, subst)),
@@ -4553,6 +4809,10 @@ fn replace_type_vars_with_unknown(ty: &Ty, type_params: &[String]) -> Ty {
             Box::new(replace_type_vars_with_unknown(k, type_params)),
             Box::new(replace_type_vars_with_unknown(v, type_params)),
         ),
+        Ty::Task(inner) => Ty::Task(Box::new(replace_type_vars_with_unknown(inner, type_params))),
+        Ty::Channel(inner) => {
+            Ty::Channel(Box::new(replace_type_vars_with_unknown(inner, type_params)))
+        }
         Ty::Fn(params, ret) => Ty::Fn(
             params
                 .iter()
@@ -4596,6 +4856,8 @@ fn unify_ty(
             unify_ty(fk, ak, quantified, subst);
             unify_ty(fv, av, quantified, subst);
         }
+        (Ty::Task(f), Ty::Task(a)) => unify_ty(f, a, quantified, subst),
+        (Ty::Channel(f), Ty::Channel(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Applied(fn1, fa), Ty::Applied(an1, aa)) if fn1 == an1 && fa.len() == aa.len() => {
             for (f, a) in fa.iter().zip(aa.iter()) {
                 unify_ty(f, a, quantified, subst);
@@ -4624,6 +4886,8 @@ fn merge_more_specific(a: &Ty, b: &Ty) -> Ty {
             Box::new(merge_more_specific(kx, ky)),
             Box::new(merge_more_specific(vx, vy)),
         ),
+        (Ty::Task(x), Ty::Task(y)) => Ty::Task(Box::new(merge_more_specific(x, y))),
+        (Ty::Channel(x), Ty::Channel(y)) => Ty::Channel(Box::new(merge_more_specific(x, y))),
         (Ty::Applied(na, xa), Ty::Applied(nb, ya)) if na == nb && xa.len() == ya.len() => {
             Ty::Applied(
                 na.clone(),

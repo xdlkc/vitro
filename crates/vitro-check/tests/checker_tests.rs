@@ -1112,3 +1112,207 @@ fn path_dependencies_resolve_transitively_and_enforce_pub_and_cycles() {
         "expected E1003 for cyclic dependency, got: {cyc_errs:?}"
     );
 }
+
+#[test]
+fn structured_concurrency_task_spawn_parallel_map_and_channel_work() {
+    let valid_src = r#"
+module test::concurrency
+
+fn compute_answer() -> Int {
+  42
+}
+
+fn triple(n: Int) -> Int {
+  n * 3
+}
+
+fn run_tasks(xs: List<Int>) -> Result<Int, String>
+  effects [task.spawn, clock.sleep]
+{
+  let t1: Task<Int> = task.spawn(|| {
+    task.sleep_ms(5)
+    10
+  })
+  let t2 = task.spawn(compute_answer)
+  let a = t1.join()?
+  let b = t2.join()?
+
+  let mapped: List<Int> = task.parallel_map(xs, |n| n + 1)
+  let tripled = task.parallel_map(mapped, triple)
+  let strs: List<String> = task.parallel_map(tripled, |v| to_string(v))
+
+  let ch: Channel<Int> = Channel::new()
+  ch.send(a + b)?
+  let first: Option<Int> = ch.recv()
+  let second: Option<Int> = ch.try_recv()
+  ch.close()
+
+  let ch_inferred = Channel::new()
+  ch_inferred.send("done")?
+  let msg: Option<String> = ch_inferred.try_recv()
+  ch_inferred.close()
+
+  let head = match first {
+    Some(v) => v,
+    None => 0,
+  }
+  let extra = match second {
+    Some(v) => v,
+    None => 0,
+  }
+  let _m = match msg {
+    Some(s) => s,
+    None => "",
+  }
+  Ok(head + extra + strs.len())
+}
+"#;
+    let diags = check_source("concurrency_valid.vt", valid_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+}
+
+#[test]
+fn task_spawn_and_parallel_map_require_task_spawn_effect() {
+    let missing_spawn_eff = r#"
+module test::missing_task_spawn
+
+fn bad_spawn() -> Result<Int, String> {
+  let t = task.spawn(|| { 7 })
+  t.join()
+}
+
+fn bad_pmap(xs: List<Int>) -> List<Int> {
+  task.parallel_map(xs, |x| x * 2)
+}
+"#;
+    let diags = check_source("missing_task_spawn.vt", missing_spawn_eff);
+    assert_eq!(diags.len(), 2, "expected 2 E2001 errors, got: {diags:?}");
+    assert_eq!(diags[0].code, "E2001");
+    assert_eq!(
+        diags[0].fix,
+        Some(Fix::AddEffect {
+            target_fn: "bad_spawn".into(),
+            effect: "task.spawn".into(),
+        })
+    );
+    assert_eq!(diags[1].code, "E2001");
+    assert_eq!(
+        diags[1].fix,
+        Some(Fix::AddEffect {
+            target_fn: "bad_pmap".into(),
+            effect: "task.spawn".into(),
+        })
+    );
+
+    let missing_sleep_eff = r#"
+module test::missing_clock_sleep
+
+fn bad_sleep() -> Unit effects [task.spawn] {
+  let t = task.spawn(|| {
+    task.sleep_ms(10)
+    1
+  })
+  let _r = t.join()
+}
+"#;
+    let sleep_diags = check_source("missing_clock_sleep.vt", missing_sleep_eff);
+    assert_eq!(
+        sleep_diags.len(),
+        1,
+        "expected 1 E2001 clock.sleep error, got: {sleep_diags:?}"
+    );
+    assert_eq!(sleep_diags[0].code, "E2001");
+    assert_eq!(
+        sleep_diags[0].fix,
+        Some(Fix::AddEffect {
+            target_fn: "bad_sleep".into(),
+            effect: "clock.sleep".into(),
+        })
+    );
+}
+
+#[test]
+fn structured_concurrency_type_errors_are_caught() {
+    let bad_src = r#"
+module test::concurrency_bad
+
+fn takes_one(x: Int) -> Int {
+  x
+}
+
+fn bad_types(
+  t_bad: Task<Int, String>,
+  c_bad: Channel<Int, String>,
+  xs: List<Int>
+) -> Unit effects [task.spawn] {
+  let ch: Channel<Int> = Channel::new()
+  let _r1 = ch.send("not an int")
+  let _r2 = ch.recv(1)
+  let _r3 = ch.try_recv(1)
+  ch.close(1)
+
+  let ch_inf = Channel::new()
+  let _ok = ch_inf.send(10)
+  let _bad = ch_inf.send("mismatch")
+
+  let _t1 = task.spawn(takes_one)
+  let _t2 = task.spawn(42)
+  let t3 = task.spawn(|| { 5 })
+  let _j: Result<String, String> = t3.join()
+
+  let _p1 = task.parallel_map(123, |x| x)
+  let _p2 = task.parallel_map(xs, |s: String| s.len())
+  let _p3: List<Int> = task.parallel_map(xs, |x| to_string(x))
+}
+"#;
+    let diags = check_source("concurrency_bad.vt", bad_src);
+    let e2003: Vec<_> = diags.iter().filter(|d| d.code == "E2003").collect();
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`Task` expects 1 type argument")),
+        "missing Task arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`Channel` expects 1 type argument")),
+        "missing Channel arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("Channel.send") && d.message.contains("expects `Int`, found `String`")),
+        "missing Channel.send mismatch error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`Channel.recv` expects 0 argument(s)")),
+        "missing Channel.recv arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`Channel.try_recv` expects 0 argument(s)")),
+        "missing Channel.try_recv arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`Channel.close` expects 0 argument(s)")),
+        "missing Channel.close arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`task.spawn` expects `Fn() -> _`")),
+        "missing task.spawn fn arity error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`task.spawn` expects a function")),
+        "missing task.spawn non-fn error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`let _j`") && d.message.contains("Result<String, String>") && d.message.contains("Result<Int, String>")),
+        "missing Task.join return type mismatch error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`task.parallel_map` expects `List<_>`")),
+        "missing task.parallel_map items type error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`task.parallel_map` callback expects `Fn(Int) -> _`")),
+        "missing task.parallel_map callback param mismatch error in {diags:?}"
+    );
+    assert!(
+        e2003.iter().any(|d| d.message.contains("`let _p3`") && d.message.contains("List<Int>")),
+        "missing task.parallel_map return type mismatch error in {diags:?}"
+    );
+}

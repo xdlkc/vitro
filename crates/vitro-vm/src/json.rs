@@ -607,6 +607,14 @@ pub fn value_to_json(val: &Value) -> JsonValue {
             obj.insert("module_idx".into(), JsonValue::Int(*module_idx as i64));
             obj.insert("name".into(), JsonValue::String(name.clone()));
         }
+        Value::Task(t) => {
+            obj.insert("kind".into(), JsonValue::String("Task".into()));
+            obj.insert("id".into(), JsonValue::Int(t.id as i64));
+        }
+        Value::Channel(c) => {
+            obj.insert("kind".into(), JsonValue::String("Channel".into()));
+            obj.insert("id".into(), JsonValue::Int(c.id as i64));
+        }
     }
     JsonValue::Object(obj)
 }

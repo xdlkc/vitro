@@ -69,7 +69,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     );
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human_out.contains("OK: checked 8 file(s), 0 errors, 0 warnings"),
+        human_out.contains("OK: checked 9 file(s), 0 errors, 0 warnings"),
         "unexpected human output: {human_out}"
     );
 
@@ -81,7 +81,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     assert!(json.status.success());
     let json_out = String::from_utf8_lossy(&json.stdout);
     assert!(json_out.contains("\"ok\": true"));
-    assert!(json_out.contains("\"files_checked\": 8"));
+    assert!(json_out.contains("\"files_checked\": 9"));
     assert!(json_out.contains("\"error_count\": 0"));
 }
 
@@ -191,7 +191,7 @@ fn cli_test_and_replay_examples_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"ok\": true"));
-    assert!(stdout.contains("\"files_tested\": 5"));
+    assert!(stdout.contains("\"files_tested\": 6"));
     assert!(stdout.contains("\"failed\": 0"));
 
     // Find a generated trace JSON file and replay it via `vitro replay`
@@ -1230,4 +1230,120 @@ fn main() -> Int effects [env.read, io.write] {
     assert!(!uninstall_missing.status.success());
 
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_concurrent_pipeline_check_test_run_bundle_and_native_e2e() {
+    let conc_file = repo_root().join("examples").join("concurrent_pipeline.vt");
+    let dir = unique_temp_dir("concurrent_pipeline");
+    let bundle_bin = dir.join("concurrent_pipeline_bundle");
+    let native_bin = dir.join("concurrent_pipeline_native");
+
+    // 1. `vitro check`
+    let check = Command::new(vitro_bin())
+        .args(["check", "--json"])
+        .arg(&conc_file)
+        .output()
+        .expect("run vitro check on concurrent_pipeline.vt");
+    assert!(
+        check.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let check_out = String::from_utf8_lossy(&check.stdout);
+    assert!(check_out.contains("\"ok\": true"));
+    assert!(check_out.contains("\"error_count\": 0"));
+
+    // 2. `vitro test`
+    let test = Command::new(vitro_bin())
+        .args(["test", "--json"])
+        .arg(&conc_file)
+        .output()
+        .expect("run vitro test on concurrent_pipeline.vt");
+    assert!(
+        test.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let test_out = String::from_utf8_lossy(&test.stdout);
+    assert!(test_out.contains("\"ok\": true"));
+    assert!(test_out.contains("\"passed\": 2"));
+    assert!(test_out.contains("\"failed\": 0"));
+
+    // 3. `vitro run`
+    let run = Command::new(vitro_bin())
+        .arg("run")
+        .arg(&conc_file)
+        .output()
+        .expect("run vitro run on concurrent_pipeline.vt");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    assert!(run_out.contains("mapped=11,21,31,41,51,61"), "stdout: {run_out}");
+    assert!(run_out.contains("stream_sum=216"), "stdout: {run_out}");
+    assert!(run_out.contains("worker=worker-ok"), "stdout: {run_out}");
+
+    // 4. `vitro build` (zero-rustc bundle) + execute bundle with rustc stripped from PATH
+    let build_bundle = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&bundle_bin)
+        .arg(&conc_file)
+        .env("PATH", "/bin:/usr/bin")
+        .output()
+        .expect("run vitro build bundle without rustc");
+    assert!(
+        build_bundle.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_bundle.stderr)
+    );
+    assert!(bundle_bin.is_file());
+
+    let exec_bundle = Command::new(&bundle_bin)
+        .env("PATH", "/bin:/usr/bin")
+        .env("VITRO_BIN", vitro_bin())
+        .output()
+        .expect("execute concurrent_pipeline bundle without rustc");
+    assert!(
+        exec_bundle.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_bundle.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec_bundle.stdout).trim(),
+        "mapped=11,21,31,41,51,61\nstream_sum=216\nworker=worker-ok"
+    );
+
+    // 5. `vitro build --backend native` + execute compiled native binary
+    let build_native = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&native_bin)
+        .arg(&conc_file)
+        .output()
+        .expect("run vitro build --backend native on concurrent_pipeline.vt");
+    assert!(
+        build_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_native.stderr)
+    );
+    assert!(native_bin.is_file());
+
+    let exec_native = Command::new(&native_bin)
+        .output()
+        .expect("execute concurrent_pipeline native binary");
+    assert!(
+        exec_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_native.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec_native.stdout).trim(),
+        "mapped=11,21,31,41,51,61\nstream_sum=216\nworker=worker-ok"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
 }

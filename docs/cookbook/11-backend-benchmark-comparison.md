@@ -3,7 +3,7 @@
 在前 10 章中，我们从零掌握了 Vitro `0.0.1` 的核心语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程以及 `bundle` / `native` 双后端构建。本章跳出单一语言视角，站在**后端架构选型与 AI Coding Agent 工程化落地**的高度，从以下五个维度对 **Vitro 0.0.1** 与 **Rust、Go、Java、Python** 展开客观、可复现的横向对比与本机实测：
 
 1. **语言本身设计**（类型系统、内存模型、错误处理、副作用与契约、抽象能力与生态成熟度）
-2. **性能、构建速度与产物体积实测**（工具链反馈延迟、CPU 密集计算、SHA-256 哈希、后端 JSON 业务流水线）
+2. **性能、构建速度与产物体积实测**（工具链反馈延迟、CPU 密集计算、SHA-256 哈希、后端 JSON 业务流水线、12 核并发计算加速比）
 3. **操作系统与运行时层**（产物形态、容器体积、并发调度、系统调用/FFI、内存布局与跨平台部署）
 4. **AI Agent 友好性专项对比与闭环实测**（局部推理成本、编译期护栏、JSON 诊断与 AST 修复实录、轨迹回放与大模型语料冷启动权衡）
 5. **后端场景选型矩阵与 Vitro 演进展望**
@@ -18,7 +18,7 @@
 2. **跑起来分“沙箱模式”和“原生模式”两档**：
    - **默认 VM / Bundle 模式**用来跑单元测试和沙箱防死循环（故意限制最多 200 万步，所以跑大循环会被安全拦截）；
    - **原生 `--backend native` 模式**编出来就是机器码，纯整数计算跑出 **`11.98 ms`**，几乎追平手写 Rust（`10.89 ms`），比 Python（`490.31 ms`）快 **40.9 倍**。
-3. **现阶段诚实的短板也写得很清楚**：Vitro `0.0.1` 还是早期版本，没有生态包仓库、没有异步并发协程、`List.push` 还没做写时复制（所以 JSON 流水线比手写 Rust 慢 `2.8 倍`），且大模型没见过新语法需要靠文档/工具提示。
+3. **现阶段诚实的短板也写得很清楚**：Vitro `0.0.1` 还是早期版本，虽然已补齐基于 OS 线程 + `Condvar` 的多核结构化并发（`task.parallel_map` 在 12 核上跑出 **4.40× 加速**、`21.64 ms` 追平手写 Rust），但仍没有生态包仓库、没有 M:N 用户态异步协程（如 Go `goroutine` / `tokio`）、`List.push` 还没做写时复制（所以 JSON 流水线比手写 Rust 慢 `2.8 倍`），且大模型没见过新语法需要靠文档/工具提示。
 4. **最杀手锏的差异在“AI Agent 自动修 Bug 闭环”**：从报错（`E2001`）→ 自动改代码（`vitro edit`）→ 二次核验 → 沙箱录制 → 离线零 I/O 回放，**5 步全自动闭环一共只花 `12.44 ms`**。
 
 > **关于 Go 与 Java 的说明**：本机未安装 Go 与 JDK，因此所有条形图仅绘制本机真实测出的 **Vitro / Rust / Python** 数据，绝不编造 Go/Java 跑分；两者的设计、运行时特征与对比仍在下文表格和第 11.2 节雷达图中完整给出。
@@ -377,7 +377,7 @@ public class CpuPrimes {
 
 ![五语言后端综合能力定位雷达图](./assets/ch11-5lang-radar.svg)
 
-> **一眼看懂这张图**：Vitro `0.0.1`（蓝线）把面积全点在了**反馈速度、副作用/契约护栏、Agent 语义编辑与回放**上，代价是“生态成熟度”和“LLM 语料先天熟悉度”还很低；Rust 守着性能与内存安全天花板；Go、Java、Python 分别强在并发工程、企业中间件生态和 AI 胶水语料。
+> **一眼看懂这张图**：Vitro `0.0.1`（蓝线）把面积全点在了**反馈速度、副作用/契约护栏、Agent 语义编辑与回放**上；虽然 `0.0.1` 现已具备 OS 线程 + `Condvar` 多核并发（12 核实测加速 `4.40×`），但在“并发与后端生态成熟度”一轴上仍诚实保留低分（1.5 分），反映当前尚无 M:N 异步协程与第三方包仓库的现状；Rust 守着性能与内存安全天花板；Go、Java、Python 分别强在并发工程、企业中间件生态和 AI 胶水语料。
 
 语言设计决定了工程师与 AI Agent 日常编写、阅读与演进代码的上限与摩擦系数。下表从 7 个核心语言维度进行对照：
 
@@ -387,7 +387,7 @@ public class CpuPrimes {
 | **内存与可变性模型** | 默认不可变值语义 + `let mut` 局部可变，**无需手写生命周期 `'a`** | 所有权 + 借用检查器 + 显式生命周期，零 GC 确定性释放 | 并发三色标记 GC + 指针/切片共享可变状态 | 分代/低延迟 GC（G1/ZGC）+ 对象引用共享可变 | 引用计数 + 循环 GC + 高度动态可变对象 |
 | **空值与错误处理** | 零 `null`，原生 `Option<T>` / `Result<T, E>` + `?` + 穷尽 `match`（`E2002`） | 零 `null`，`Option` / `Result` + `?` + 穷尽 `match` | `nil` 指针易引发 panic；多返回值 `(T, error)`（易忽略） | 受检/非受检异常 + `Optional`（`NullPointerException` 仍常见） | `None` + 异常机制（运行期暴露） |
 | **副作用与契约** | **语言一等公民**：签名强制 `effects [...]`（`E2001`）、`capability`、`requires`/`ensures` + 自动模糊测试 | 无语言级副作用系统；契约主要靠 `debug_assert!` 或外部验证工具（Kani/Prusti） | 无副作用追踪；无内置契约 | Checked Exception 仅覆盖部分错误，非通用副作用系统；契约靠 Bean Validation | 无副作用系统；依赖运行期 `assert` / Pydantic |
-| **泛型、闭包与并发** | `<T>` 泛型 + 一等 `Fn(A)->B` 闭包；**`0.0.1` 尚无 Trait/异步并发原语** | 完整泛型 + Trait + 闭包 + `async/await` + 无数据竞争 `Send`/`Sync` | 泛型 + 闭包 + **一等 goroutine / channel** | 泛型（类型擦除）+ Lambda + **虚拟线程（Project Loom）** | 鸭子类型 + 闭包 + `asyncio`（受 GIL 或多进程约束） |
+| **泛型、闭包与并发** | `<T>` 泛型 + 一等 `Fn(A)->B` 闭包 + **`Task<T>`/`Channel<T>`/`task.parallel_map` + 并发 `http.serve`**（OS 线程 + `Condvar`，无手写 `Send`/`Sync`；尚无 Trait 与 M:N 异步协程） | 完整泛型 + Trait + 闭包 + `async/await` + 无数据竞争 `Send`/`Sync` | 泛型 + 闭包 + **一等 goroutine / channel** | 泛型（类型擦除）+ Lambda + **虚拟线程（Project Loom）** | 鸭子类型 + 闭包 + `asyncio`（受 GIL 或多进程约束） |
 | **语法规模与魔法程度** | 极小语法内核，零宏、零隐式转换、唯一规范格式（`vitro fmt`） | 语法丰富，过程宏/生命周期/Trait 解析推理深度大 | 语法极其克制，`gofmt` 统一风格，学习曲线极低 | 语法偏冗长但近年引入 `record`/`switch` 表达式，框架依赖反射/注解 | 极简表达力强，但元类/装饰器/动态属性带来隐式魔法 |
 | **生态与工具链成熟度** | `0.0.1` 早期自举版：18 个 Cargo 对齐命令完整，**但标准库精简、尚无公网包仓库** | 极高：`cargo` + `crates.io` + `clippy` + `rust-analyzer` 生态完备 | 极高：标准库网络/工程能力极强，单工具链开箱即用 | 极高：Maven/Gradle + Spring/Netty/Kafka 企业级生态统治力 | 极高：PyPI + AI/ML/数据科学生态无可替代 |
 
@@ -396,7 +396,7 @@ public class CpuPrimes {
 - **核心亮点**：Vitro 把后端最容易出线上事故的三类边界问题——**空值/分支遗漏（`E2002`）**、**隐式外部副作用越权（`E2001`）**、**入参/返回值业务不变量违背（`requires`/`ensures` + 精化类型）**——全部前置到语言核心与静态检查器中，同时彻底拿掉了 Rust 令人望而却步的生命周期标注与宏展开负担。
 - **诚实面对 `0.0.1` 短板**：
   1. **缺少 Trait / 接口多态**：目前虽支持泛型 `<T>` 与高阶 `Fn`，但无法像 Rust Trait 或 Go Interface 那样定义通用的多态行为约束（例如自定义 `Hash`/`Display`）。
-  2. **缺少结构化并发与异步 I/O**：当前标准库 `http.serve` 为同步处理模型，尚无类 Go `goroutine` 或 Rust `tokio` 的高并发事件循环。
+  2. **并发模型仍为 OS 线程 + `Condvar`，尚无 M:N 异步事件循环**：Vitro `0.0.1` 已原生提供 `Task<T>`、`Channel<T>`、`task.parallel_map` 与每连接一线程的并发 `http.serve`，足够胜任多核 CPU 并行与常规线程并发（详见下文基准 5）；但仍缺少类 Go `goroutine` 或 Rust `tokio` 的 M:N 用户态协程与非阻塞 `epoll`/`kqueue` 事件循环，不适合万级 C10K 长连接网关。
   3. **值语义集合在 `0.0.1` 尚未实现写时复制（CoW）**：`list = list.push(x)` 在当前版本会克隆底层数组（在后文基准 3 中可以看到实测影响）。
   4. **生态处于零起步阶段**：尚无公网依赖仓库、成熟 ORM、gRPC 客户端或 IDE LSP 插件，目前仅适合自包含服务、策略引擎或工具链实验。
 
@@ -479,7 +479,77 @@ Vitro Native AOT（`10.12 ms`）虽然比 C 扩展加速的 Python `json`（`23.
 
 1. **值语义 `List.push` 的整表拷贝开销**：Vitro `0.0.1` 中 `payloads = payloads.push(raw)` 与 `orders = orders.push(o)` 采用不可变值语义拷贝底层 `Vec`，在 500 轮循环中形成了 $O(N^2)$ 级别的内存拷贝；而 Rust 的 `Vec::push` 与 Python 的 `list.append` 为摊还 $O(1)$ 原地追加。
 2. **JSON 字段按原串重复扫描**：当前 `json.get_int(raw, ...)` / `json.get_str(raw, ...)` 接受原始 JSON 字符串而非已解析的 AST 句柄，导致每条订单连同 `parse_object` 被扫描了 5 次，而 Rust 与 Python 仅解析 1 次后直接查表。
-3. **闭包动态分发与运行时契约检查**：Vitro Native 将一等闭包降级为 `Rc<dyn Fn>`（堆分配 + 虚表分发），且每次 `calc_net_cents` 均保留 `requires` / `ensures` 断言校验，而手写 Rust 使用了零成本单态化迭代器与借用 `&Order`。
+3. **闭包动态分发与运行时契约检查**：Vitro Native 将一等闭包降级为 `Arc<dyn Fn>`（堆分配 + 虚表分发），且每次 `calc_net_cents` 均保留 `requires` / `ensures` 断言校验，而手写 Rust 使用了零成本单态化迭代器与借用 `&Order`。
+
+---
+
+### 基准 5：多核并行计算加速比实测（Apple M6 12 核）
+
+为了验证 Vitro `0.0.1` 结构化并发原语（`task.parallel_map`）在真实多核硬件上的扩展能力，我们在同一台 Apple M6（12 逻辑核，macOS 27.2.1 arm64）上设计了 12 个独立重计算素数计数分块（上限为 `500,000` 至 `500,022` 的 12 个连续偶数，防止编译器折叠循环），对比单线程 `for` 循环与 12 核并发执行（1 次预热 + 5 次计时取中位数，全部路径输出结果逐字节一致：`total_primes=498463`）：
+
+![多核并发计算实测对比](./assets/ch11-concurrency.svg)
+
+> **一眼看懂这张图**：在 12 核 Apple M6 上，Vitro Native 的 `task.parallel_map`（`21.64 ms`）相对单线程 `for` 循环（`95.22 ms`）取得了 **4.40×** 的真实加速，几乎完全追平手写 Rust `std::thread::scope`（`21.19 ms`，`4.57×`）；而 Python 3.9.6 受制于全局解释器锁（GIL），开启 12 线程 `ThreadPoolExecutor` 后耗时从 `5,709.70 ms` 不降反升至 `5,928.51 ms`（**0.96×**），比 Vitro 并发慢了整整 **274 倍**。
+
+| 语言与执行模式 | 12 块素数计数中位数耗时 | `min–max` 区间 | 相对本语言单线程加速比 | 说明 |
+| --- | --- | --- | --- | --- |
+| **Vitro 0.0.1 Native 单线程**（`for` 循环） | 95.22 ms | 93.11–96.22 ms | 1.00× | `--release --backend native`，单线程顺序累加 |
+| **Vitro 0.0.1 Native 并发**（`task.parallel_map`） | **21.64 ms** | 18.44–33.70 ms | **4.40×** | 零 `Send`/`Sync`/生命周期标注，自动按 `available_parallelism` 调度 12 核 |
+| **Rust 1.99.1 (`-O`) 单线程** | 96.93 ms | 94.83–99.39 ms | 1.00× | `rustc --edition 2024 -O`，单线程循环 |
+| **Rust 1.99.1 (`-O`) 12 线程**（`std::thread::scope`） | **21.19 ms** | 19.59–24.11 ms | **4.57×** | 显式 `std::thread::scope` 手写并发 |
+| **Python 3.9.6 单线程** | 5,709.70 ms | 5,656.96–5,887.06 ms | 1.00× | CPython 解释执行 |
+| **Python 3.9.6 12 线程**（`ThreadPoolExecutor`） | 5,928.51 ms | 5,719.54–5,972.34 ms | **0.96×** | 受 CPython **GIL** 制约无法并行 CPU 密集计算 |
+| **Go / Java** | 未在本机安装 | — | — | 本机未安装 Go 与 JDK（Go `goroutine` 与 Java 虚拟线程/ForkJoinPool 同样可利用真多核） |
+
+<details>
+<summary>展开查看基准 5 Vitro Native 并发源码（可通过 `vitro check`）</summary>
+
+```vitro
+module bench_conc_parallel
+
+fn is_prime(n: Int) -> Bool {
+  if n == 2 {
+    return true
+  }
+  if n % 2 == 0 {
+    return false
+  }
+  let mut d = 3
+  while d * d <= n {
+    if n % d == 0 {
+      return false
+    }
+    d = d + 2
+  }
+  true
+}
+
+fn count_primes(limit: Int) -> Int {
+  let mut count = 0
+  let mut n = 2
+  while n <= limit {
+    if is_prime(n) {
+      count = count + 1
+    }
+    n = n + 1
+  }
+  count
+}
+
+fn main() -> Unit effects [task.spawn, io.write] {
+  let chunks = [
+    500000, 500002, 500004, 500006, 500008, 500010,
+    500012, 500014, 500016, 500018, 500020, 500022,
+  ]
+  let counts = task.parallel_map(chunks, |limit| count_primes(limit))
+  let total = counts.fold(0, |acc, c| acc + c)
+  io.println("total_primes=" + to_string(total))
+}
+```
+
+</details>
+
+> **关键发现（零抽象开销的结构化并行）**：Vitro Native 将 `task.parallel_map` 直接降级为带 `AtomicUsize` 动态任务窃取与索引槽位归集的 `std::thread::scope`，因此端到端耗时（`21.64 ms`）与手写 Rust（`21.19 ms`）的差异仅约 `0.45 ms`（~2%，处于测量噪声内）。同时，由于 Apple M6 存在异构大小核（2 核高性能 + 4 核能效扩展至 12 逻辑核）且包含约 `3–4 ms` 进程冷启动与线程创建开销，Vitro 与 Rust 在该负载下均呈现约 `4.4×–4.6×` 的一致墙钟加速比。注意若在默认 VM 模式下运行同规模 `500,000` 素数分块，各并行子 VM 线程会各自触发 200 万步安全护栏，因此多核重计算应始终使用 `--backend native`（参见[第 12 章](./12-concurrency.md)）。
 
 ### Go 与 Java 运行时性能特征架构对照（非本机计时）
 
@@ -498,7 +568,7 @@ Vitro Native AOT（`10.12 ms`）虽然比 C 扩展加速的 Python `json`（`23.
 | --- | --- | --- | --- | --- | --- |
 | **部署产物形态** | **Bundle**：极小可执行脚本包（数 KiB，依赖 `vitro` 2.83 MiB）；**Native**：单文件 Mach-O/ELF 原生二进制（~460–600 KiB） | 单文件原生二进制（数百 KiB–数 MiB），可静态链接 `musl` | 单文件静态原生二进制（通常 2–15 MiB，内置运行时与 GC） | `.jar` 字节码（依赖 JRE，通常 150–300 MiB）或 GraalVM 原生镜像 | `.py`/`.pyc` 源码树 + `venv` + 系统解释器与 C 扩展 |
 | **典型最小容器镜像** | Native：`scratch` / `distroless`（~2–10 MiB）；Bundle：仅需带 `vitro`（~5–15 MiB） | `scratch` / `distroless`（~2–15 MiB） | `scratch` / `distroless`（~5–20 MiB） | `distroless/java` / Alpine JRE（~80–250 MiB） | `python:3.x-slim`（~120–250 MiB+，含依赖可达 GiB） |
-| **并发与调度模型** | `0.0.1` 尚为单线程确定性 VM / 同步标准库；原生后端可按 OS 进程扩展，**尚无用户态协程** | OS 线程 + 无栈异步协程（`tokio` 多线程工作窃取），编译期防数据竞争 | **M:N 用户态协程（goroutine）** + `epoll`/`kqueue` 非阻塞网络轮询 | OS 线程 + **JDK 21 虚拟线程（Loom）** 挂载体线程调度 | 受 **GIL** 限制 CPU 并行（3.13+ 实验性 free-threaded）；I/O 依赖 `asyncio` 或多进程 |
+| **并发与调度模型** | OS 线程 + `Condvar` 结构化并发（`Task<T>`、`Channel<T>`、`task.parallel_map` 与每连接独立线程 `http.serve`）；VM 子线程各自保留 200 万步护栏，**尚无 M:N 用户态异步协程** | OS 线程 + 无栈异步协程（`tokio` 多线程工作窃取），编译期防数据竞争 | **M:N 用户态协程（goroutine）** + `epoll`/`kqueue` 非阻塞网络轮询 | OS 线程 + **JDK 21 虚拟线程（Loom）** 挂载体线程调度 | 受 **GIL** 限制 CPU 并行（3.13+ 实验性 free-threaded）；I/O 依赖 `asyncio` 或多进程 |
 | **系统调用与 C FFI** | 强隔离：所有 OS 交互必须经显式 `capability`（`fs`/`env`/`http`/`sys_clock`），**无裸 `unsafe` 或任意 C FFI** | 一等零开销 C FFI（`extern "C"`）与直调 `libc`/内核 syscall | 支持 `cgo`，但跨 `cgo` 边界有栈切换开销，工程上倾向纯 Go 系统调用 | JNI / JDK 22+ FFM（Foreign Function & Memory API），跨界有封送成本 | 通过 `ctypes`/Cython/C-API 深度绑定 C/C++/Rust 扩展（如 NumPy/OpenSSL） |
 | **内存布局控制** | 值语义自动管理（Native 后端由 Rust RAII 确定性释放，零 GC 停顿），但未暴露裸指针与手动对齐 | 极致控制：栈/堆精确布局、`#[repr(C)]`、无 GC 停顿、可写内核与数据库存储引擎 | 逃逸分析决定栈/堆，受 GC 扫描与 STW/并发标记影响 | 对象头 + 指针压缩 + 堆分配为主（值类型 Valhalla 演进中），依赖 GC 调优 | 所有对象均为堆上 `PyObject` 装箱，内存开销大（单整数 28 B+） |
 | **macOS vs Linux 部署差异** | macOS 首次运行新编 Native 二进制有 AMFI 签名校验延迟（~300 ms+）；Linux 下 `rustc` 可生成轻量 ELF 直接运行，Bundle 在两侧均零编译器依赖 | Linux 静态 `musl` 交叉部署极成熟；macOS 需链接系统 `libSystem` | 跨平台交叉编译体验最佳（`GOOS=linux GOARCH=arm64` 一键直出） | “一次编译到处运行”字节码最省心，但容器内存限额需关注 JVM Ergonomics | 依赖原生 C wheel（`manylinux` vs macOS arm64），环境漂移最常见 |
@@ -610,7 +680,7 @@ Step 5 (`vitro replay --json`) 离线重放全部 3 条能力调用轨迹并确�
 | 后端场景 | 首选推荐 | 次选 / 备选 | Vitro 0.0.1 当前定位 |
 | --- | --- | --- | --- |
 | **极致低延迟核心基础架构**（数据库引擎、存储、网络代理、内核态组件） | **Rust** | C++ / Go | 不建议现阶段替代 Rust；等待 Vitro 完善原生并发与零拷贝容器后再评估 |
-| **云原生高并发微服务、网关、K8s Operator、基础设施 CLI** | **Go** | Rust | 轻量 CLI 与同步批处理工具已可用 `--backend native` 落地；高并发网关需待异步运行时落地 |
+| **云原生高并发微服务、网关、K8s Operator、基础设施 CLI** | **Go** | Rust | 轻量 CLI、多核 CPU 批处理与中小并发 HTTP 服务已可用 `--backend native` + `task.parallel_map`/`http.serve` 落地；万级 C10K 高并发网关需待 M:N 异步运行时落地 |
 | **超大型企业级事务系统、金融核心、复杂中间件生态集成** | **Java（JDK 21+）** | Go / Rust | 当前缺少企业级数据库驱动与中间件生态，不适合直接承载重生态业务 |
 | **AI 编排、数据科学、快速原型、自动化胶水脚本** | **Python** | TypeScript / Go | Vitro 明确以非脚本语言为定位，不与 Python 争夺胶水/ML 训练场景 |
 | **AI Agent 自主编写与维护的高可靠业务规则引擎、状态机、账本/策略内核、合规沙箱工具** | **Vitro 0.0.1**（或 Rust + 严格测试） | Go（配接口 Mock） | **最契合 Vitro 当前核心价值**：显式 `effects` 锁死权限边界、精化契约自动模糊测试、`12 ms` 闭环验证、`vitro replay` 离线复现线上故障 |
@@ -621,12 +691,12 @@ Step 5 (`vitro replay --json`) 离线重放全部 3 条能力调用轨迹并确�
 
 1. **独立原生代码生成后端（如 Cranelift / 自研轻量 SSA 后端）**：彻底解除 `--backend native` 对本地 `rustc` 的依赖，把当前 `145–315 ms` 的原生构建时间进一步压缩到几十毫秒量级，同时保持与手写原生代码同级的 CPU 吞吐。
 2. **写时复制（CoW）集合与已解析 JSON 对象句柄**：将 `List.push` / `Map.set` 升级为基于引用计数的写时复制或持久化向量，并为 `json.parse_object` 引入结构化对象句柄查询，预计可直接消除基准 3 中与手写 Rust 之间约 `2.8×` 的差距。
-3. **基于确定性虚拟时钟的结构化并发与异步 I/O**：引入受控并发原语（例如 `task.spawn` / `channel` + `async.net` 能力），同时保留 *In Vitro* 沙箱中的确定性调度与 `vitro replay` 能力，让并发竞态也能像单元测试一样离线 100% 复现。
+3. **基于确定性虚拟时钟的异步 I/O 与并发轨迹录制**：在已落地的 OS 线程结构化并发（`Task<T>` / `Channel<T>` / `task.parallel_map` / 并发 `http.serve`）基础上，进一步引入 M:N 用户态异步 I/O（`async.net` 能力）与调度顺序录制，让并发与网络交错竞态也能像单测一样通过 `vitro replay` 离线 100% 复现。
 4. **Trait / 接口抽象与模块包生态**：在保持“零生命周期标注、零隐式魔法”的前提下补齐接口多态、常用数据库/HTTP 客户端标准能力以及内容寻址包分发机制，同时为 AI Agent 提供开箱即用的 `vitro` Skill / MCP 协议集成，彻底抹平新语言的语料冷启动门槛。
 
 ---
 
 ## 本章小结
 
-- **实测数据结论**：在 Apple M6 本机实测中，Vitro `0.0.1` 的静态检查（`2.85–3.76 ms`）与零 `rustc` 打包（`2.19–2.77 ms`）显著快于 `rustc` 与 `py_compile`；`--backend native` 在纯整数计算上追平手写 Rust `-O`（`11.98 ms` vs `10.89 ms`，快于 Python 3.9.6 约 `40.9×`），在 JSON 业务流水线上快于 Python `2.32×`；全套 5 步 AI Agent 诊断→AST 修复→重检→沙箱测试→轨迹回放闭环仅需 **`12.44 ms`**。
-- **诚实权衡**：Vitro `0.0.1` 在生态体量、并发模型、值语义集合 CoW 优化以及大模型预训练语料上仍处于起步期；但其已经用可验证的数据证明：**“毫秒级反馈 + 显式副作用边界 + 一等公民契约 + AST 语义编辑 + 确定性轨迹回放”** 是一条切实可行的 AI-Native 后端语言演进路线。
+- **实测数据结论**：在 Apple M6 本机实测中，Vitro `0.0.1` 的静态检查（`2.85–3.76 ms`）与零 `rustc` 打包（`2.19–2.77 ms`）显著快于 `rustc` 与 `py_compile`；`--backend native` 在单线程纯整数计算上追平手写 Rust `-O`（`11.98 ms` vs `10.89 ms`，快于 Python 3.9.6 约 `40.9×`），在 12 核并发素数计算中借助 `task.parallel_map` 取得 **4.40×** 加速（`21.64 ms` vs `95.22 ms`，追平手写 Rust `21.19 ms` 并快于受 GIL 限制的 Python 12 线程 **274×**），在 JSON 业务流水线上快于 Python `2.32×`；全套 5 步 AI Agent 诊断→AST 修复→重检→沙箱测试→轨迹回放闭环仅需 **`12.44 ms`**。
+- **诚实权衡**：Vitro `0.0.1` 在第三方包生态、M:N 异步事件循环（当前为 OS 线程 + `Condvar`）、值语义集合 CoW 优化以及大模型预训练语料上仍处于起步期；但其已经用可验证的数据证明：**“毫秒级反馈 + 显式副作用边界 + 一等公民契约 + 零生命周期并发 + 确定性轨迹回放”** 是一条切实可行的 AI-Native 后端语言演进路线。

@@ -28,6 +28,8 @@ enum InferredTy {
     Map(Box<InferredTy>, Box<InferredTy>),
     Option(Box<InferredTy>),
     Result(Box<InferredTy>, Box<InferredTy>),
+    Task(Box<InferredTy>),
+    Channel(Box<InferredTy>),
     Fn(Vec<InferredTy>, Box<InferredTy>),
     Named(String),
     Unknown,
@@ -513,6 +515,12 @@ impl Emitter {
         builtin_capability_methods(name).is_some() || self.capabilities.contains_key(name)
     }
 
+    fn is_user_defined_type(&self, name: &str) -> bool {
+        self.structs.contains_key(name)
+            || self.enums.contains_key(name)
+            || self.aliases.contains_key(name)
+    }
+
     fn emit_single_module(&mut self, module: &Module) -> Result<(), CodegenError> {
         let _ = writeln!(self.out, "// Vitro module: {}", module.path.join("::"));
         self.out.push_str(PRELUDE_HEADER);
@@ -648,7 +656,7 @@ impl Emitter {
             let fn_tps = if decl.type_params.is_empty() {
                 String::new()
             } else {
-                let mut bounds = vec!["Clone"];
+                let mut bounds = vec!["Clone", "Send", "Sync", "'static"];
                 if let Some(c) = &decl.constraint {
                     let ops = collect_expr_ops(c);
                     if ops.has_eq {
@@ -1094,7 +1102,7 @@ impl Emitter {
                 } else if name == "None" {
                     Ok("None".to_string())
                 } else if self.functions.contains_key(name) {
-                    Ok(format!("std::rc::Rc::new({})", safe_ident(name)))
+                    Ok(format!("std::sync::Arc::new({})", safe_ident(name)))
                 } else {
                     Ok(format!("Clone::clone(&{})", safe_ident(name)))
                 }
@@ -1149,6 +1157,12 @@ impl Emitter {
                     ExprKind::Path(segments) => {
                         if segments.len() == 2 && segments[0] == "Map" && segments[1] == "new" {
                             Ok("BTreeMap::new()".to_string())
+                        } else if segments.len() == 2
+                            && segments[0] == "Channel"
+                            && segments[1] == "new"
+                            && !self.is_user_defined_type("Channel")
+                        {
+                            Ok("VitroChannel::new()".to_string())
                         } else {
                             let path = self.resolve_qualified_path(segments);
                             Ok(format!("{path}({})", arg_strs.join(", ")))
@@ -1265,7 +1279,7 @@ impl Emitter {
                 self.pop_scope();
 
                 if captured.is_empty() {
-                    Ok(format!("std::rc::Rc::new(move |{}| {b})", ps.join(", ")))
+                    Ok(format!("std::sync::Arc::new(move |{}| {b})", ps.join(", ")))
                 } else {
                     let clones: Vec<String> = captured
                         .iter()
@@ -1275,7 +1289,7 @@ impl Emitter {
                         })
                         .collect();
                     Ok(format!(
-                        "{{ {} std::rc::Rc::new(move |{}| {b}) }}",
+                        "{{ {} std::sync::Arc::new(move |{}| {b}) }}",
                         clones.join(" "),
                         ps.join(", ")
                     ))
@@ -1388,7 +1402,7 @@ impl Emitter {
             if self.imported_modules.contains_key(&mod_key)
                 && self.functions.contains_key(&format!("{mod_key}::{item}"))
             {
-                return format!("std::rc::Rc::new({resolved})");
+                return format!("std::sync::Arc::new({resolved})");
             }
         }
         resolved
@@ -1715,7 +1729,11 @@ impl Emitter {
             } => {
                 let ps: Vec<String> = params.iter().map(|p| self.emit_type_expr(p)).collect();
                 let ret = self.emit_type_expr(return_type);
-                format!("std::rc::Rc<dyn Fn({}) -> {}>", ps.join(", "), ret)
+                format!(
+                    "std::sync::Arc<dyn Fn({}) -> {} + Send + Sync>",
+                    ps.join(", "),
+                    ret
+                )
             }
             TypeExpr::Named { name, args, .. } => match name.as_str() {
                 "Int" => "i64".to_string(),
@@ -1758,6 +1776,20 @@ impl Emitter {
                         .map(|t| self.emit_type_expr(t))
                         .unwrap_or_else(|| "()".to_string());
                     format!("BTreeMap<{k}, {v}>")
+                }
+                "Task" if !self.is_user_defined_type("Task") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.emit_type_expr(t))
+                        .unwrap_or_else(|| "()".to_string());
+                    format!("VitroTask<{inner}>")
+                }
+                "Channel" if !self.is_user_defined_type("Channel") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.emit_type_expr(t))
+                        .unwrap_or_else(|| "()".to_string());
+                    format!("VitroChannel<{inner}>")
                 }
                 other => {
                     let base = if let Some((mod_key, item_name)) = other.rsplit_once("::") {
@@ -1849,6 +1881,20 @@ impl Emitter {
                         .unwrap_or(InferredTy::Unknown);
                     InferredTy::Map(Box::new(k), Box::new(v))
                 }
+                "Task" if !self.is_user_defined_type("Task") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.infer_type_expr_inner(t, visiting))
+                        .unwrap_or(InferredTy::Unknown);
+                    InferredTy::Task(Box::new(inner))
+                }
+                "Channel" if !self.is_user_defined_type("Channel") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.infer_type_expr_inner(t, visiting))
+                        .unwrap_or(InferredTy::Unknown);
+                    InferredTy::Channel(Box::new(inner))
+                }
                 other => {
                     if let Some(alias) = self.aliases.get(other)
                         && visiting.insert(other.to_string())
@@ -1915,6 +1961,13 @@ impl Emitter {
                     }
                 }
                 ExprKind::Path(segments) if segments.len() >= 2 => {
+                    if segments.len() == 2
+                        && segments[0] == "Channel"
+                        && segments[1] == "new"
+                        && !self.is_user_defined_type("Channel")
+                    {
+                        return InferredTy::Channel(Box::new(InferredTy::Unknown));
+                    }
                     let key = segments.join("::");
                     if let Some(f) = self.functions.get(&key) {
                         f.return_type
@@ -1928,7 +1981,9 @@ impl Emitter {
                 _ => InferredTy::Unknown,
             },
             ExprKind::MethodCall {
-                receiver, method, ..
+                receiver,
+                method,
+                args,
             } => {
                 if let ExprKind::Ident(cap) = &receiver.kind
                     && !self.has_local(cap)
@@ -1960,6 +2015,20 @@ impl Emitter {
                             return InferredTy::Option(Box::new(InferredTy::String));
                         }
                         ("task", "sleep_ms") => return InferredTy::Unit,
+                        ("task", "spawn") => {
+                            let inner = args
+                                .first()
+                                .map(|a| self.infer_callable_return_ty(a))
+                                .unwrap_or(InferredTy::Unknown);
+                            return InferredTy::Task(Box::new(inner));
+                        }
+                        ("task", "parallel_map") => {
+                            let inner = args
+                                .get(1)
+                                .map(|a| self.infer_callable_return_ty(a))
+                                .unwrap_or(InferredTy::Unknown);
+                            return InferredTy::List(Box::new(inner));
+                        }
                         ("http", "serve") => {
                             return InferredTy::Result(
                                 Box::new(InferredTy::Int),
@@ -1979,7 +2048,27 @@ impl Emitter {
                     }
                 }
                 match method.as_str() {
-                    "trim" | "to_upper" | "to_lower" | "replace" | "join" => InferredTy::String,
+                    "trim" | "to_upper" | "to_lower" | "replace" => InferredTy::String,
+                    "join" if args.len() == 1 => InferredTy::String,
+                    "join" if args.is_empty() => {
+                        let inner = match self.infer_expr_ty(receiver) {
+                            InferredTy::Task(t) => *t,
+                            _ => InferredTy::Unknown,
+                        };
+                        InferredTy::Result(Box::new(inner), Box::new(InferredTy::String))
+                    }
+                    "send" => InferredTy::Result(
+                        Box::new(InferredTy::Unit),
+                        Box::new(InferredTy::String),
+                    ),
+                    "recv" | "try_recv" => {
+                        let inner = match self.infer_expr_ty(receiver) {
+                            InferredTy::Channel(t) => *t,
+                            _ => InferredTy::Unknown,
+                        };
+                        InferredTy::Option(Box::new(inner))
+                    }
+                    "close" => InferredTy::Unit,
                     "split" => InferredTy::List(Box::new(InferredTy::String)),
                     "filter" => self.infer_expr_ty(receiver),
                     "len" => InferredTy::Int,
@@ -2009,6 +2098,36 @@ impl Emitter {
                 _ => InferredTy::Unknown,
             },
             ExprKind::StructLit { path, .. } => InferredTy::Named(path.join("::")),
+            _ => InferredTy::Unknown,
+        }
+    }
+
+    fn infer_callable_return_ty(&self, expr: &Expr) -> InferredTy {
+        match &expr.kind {
+            ExprKind::Closure { body, .. } => self.infer_expr_ty(body),
+            ExprKind::Ident(name) => {
+                if let Some(InferredTy::Fn(_, ret)) = self.lookup_local(name) {
+                    (**ret).clone()
+                } else if let Some(f) = self.functions.get(name) {
+                    f.return_type
+                        .as_ref()
+                        .map(|t| self.infer_type_expr(t))
+                        .unwrap_or(InferredTy::Unit)
+                } else {
+                    InferredTy::Unknown
+                }
+            }
+            ExprKind::Path(segments) if segments.len() >= 2 => {
+                let key = segments.join("::");
+                if let Some(f) = self.functions.get(&key) {
+                    f.return_type
+                        .as_ref()
+                        .map(|t| self.infer_type_expr(t))
+                        .unwrap_or(InferredTy::Unit)
+                } else {
+                    InferredTy::Unknown
+                }
+            }
             _ => InferredTy::Unknown,
         }
     }
@@ -2229,7 +2348,7 @@ fn format_fn_type_params(func: &FnDecl) -> String {
         .type_params
         .iter()
         .map(|tp| {
-            let mut bounds = vec!["Clone"];
+            let mut bounds = vec!["Clone", "Send", "Sync", "'static"];
             if ops.has_eq {
                 bounds.push("PartialEq");
             }

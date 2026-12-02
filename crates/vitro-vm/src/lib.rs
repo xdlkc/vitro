@@ -8,6 +8,7 @@ pub mod value;
 pub mod vm;
 
 use std::path::Path;
+use std::sync::Arc;
 
 pub use vitro_check;
 pub use vitro_syntax;
@@ -24,11 +25,13 @@ pub use report::{
     CapabilityTraceEvent, ReplayReport, RunReport, TestCaseResult, TestKind, TestReport,
     TraceDocument, sanitize_name,
 };
-pub use value::{EnumVariantKind, LogEntry, Value, ValueKey};
+pub use value::{
+    ChannelHandle, ChannelState, EnumVariantKind, LogEntry, TaskHandle, Value, ValueKey,
+};
 pub use vm::{Program, Vm};
 
 pub fn run_main(file: &str, module: &Module) -> Result<RunReport, RuntimeError> {
-    let program = Program::from_module(file, module);
+    let program = Arc::new(Program::from_module(file, module));
     if !program.functions.contains_key("main") {
         return Err(RuntimeError::new(
             RuntimeErrorKind::MissingMain,
@@ -36,14 +39,14 @@ pub fn run_main(file: &str, module: &Module) -> Result<RunReport, RuntimeError> 
         ));
     }
 
-    let mut vm = Vm::new_live(&program);
+    let mut vm = Vm::new_live(Arc::clone(&program));
     let return_value = vm.call_function("main", Vec::new())?;
-    let stdout = vm.stdout;
-    let logs = vm.logs;
-    let trace = vm.trace;
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    let trace = vm.take_trace();
     Ok(RunReport {
         file: file.to_string(),
-        module_name: program.module_name,
+        module_name: program.module_name.clone(),
         return_value,
         stdout,
         logs,
@@ -59,7 +62,7 @@ pub fn run_program_main_with_args(
     program: &LoadedProgram,
     prog_args: Option<Vec<String>>,
 ) -> Result<RunReport, RuntimeError> {
-    let vm_program = Program::from_loaded_program(program);
+    let vm_program = Arc::new(Program::from_loaded_program(program));
     let entry_idx = vm_program.entry_module_idx;
     if !vm_program
         .modules
@@ -72,14 +75,15 @@ pub fn run_program_main_with_args(
         ));
     }
 
-    let mut vm = Vm::new_live_in_module(&vm_program, entry_idx).with_prog_args(prog_args);
+    let mut vm =
+        Vm::new_live_in_module(Arc::clone(&vm_program), entry_idx).with_prog_args(prog_args);
     let return_value = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
-    let stdout = vm.stdout;
-    let logs = vm.logs;
-    let trace = vm.trace;
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    let trace = vm.take_trace();
     Ok(RunReport {
-        file: vm_program.file,
-        module_name: vm_program.module_name,
+        file: vm_program.file.clone(),
+        module_name: vm_program.module_name.clone(),
         return_value,
         stdout,
         logs,
@@ -93,15 +97,15 @@ pub fn run_function(
     fn_name: &str,
     args: Vec<Value>,
 ) -> Result<RunReport, RuntimeError> {
-    let program = Program::from_module(file, module);
-    let mut vm = Vm::new_live(&program);
+    let program = Arc::new(Program::from_module(file, module));
+    let mut vm = Vm::new_live(Arc::clone(&program));
     let return_value = vm.call_function(fn_name, args)?;
-    let stdout = vm.stdout;
-    let logs = vm.logs;
-    let trace = vm.trace;
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    let trace = vm.take_trace();
     Ok(RunReport {
         file: file.to_string(),
-        module_name: program.module_name,
+        module_name: program.module_name.clone(),
         return_value,
         stdout,
         logs,
@@ -115,26 +119,30 @@ pub fn run_tests(
     module: &Module,
     trace_dir: Option<&Path>,
 ) -> TestReport {
-    let program = Program::from_module(file, module);
+    let program = Arc::new(Program::from_module(file, module));
     run_compiled_program_tests(&program, trace_dir)
 }
 
 pub fn run_program_tests(program: &LoadedProgram, trace_dir: Option<&Path>) -> TestReport {
-    let vm_program = Program::from_loaded_program(program);
+    let vm_program = Arc::new(Program::from_loaded_program(program));
     run_compiled_program_tests(&vm_program, trace_dir)
 }
 
-fn run_compiled_program_tests(program: &Program, trace_dir: Option<&Path>) -> TestReport {
+fn run_compiled_program_tests(program: &Arc<Program>, trace_dir: Option<&Path>) -> TestReport {
     let mut results = Vec::new();
 
     for (mod_idx, m_env) in program.modules.iter().enumerate() {
         for test in &m_env.tests {
-            let mut vm = Vm::new_live_in_module(program, mod_idx);
+            let mut vm = Vm::new_live_in_module(Arc::clone(program), mod_idx);
             let outcome = vm.run_test_in_module(mod_idx, test);
             let (passed, return_value, error) = match outcome {
                 Ok(val) => (true, Some(val), None),
                 Err(err) => (false, None, Some(err.to_string())),
             };
+
+            let stdout = vm.take_stdout();
+            let logs = vm.take_logs();
+            let trace = vm.take_trace();
 
             let doc = TraceDocument {
                 file: m_env.file.clone(),
@@ -145,9 +153,9 @@ fn run_compiled_program_tests(program: &Program, trace_dir: Option<&Path>) -> Te
                 passed,
                 return_value,
                 error: error.clone(),
-                stdout: vm.stdout.clone(),
-                logs: vm.logs.clone(),
-                events: vm.trace.clone(),
+                stdout: stdout.clone(),
+                logs: logs.clone(),
+                events: trace.clone(),
             };
             let trace_json = doc.to_json();
             let trace_file = fuzz::write_trace_if_requested(trace_dir, &test.name, &trace_json);
@@ -162,11 +170,11 @@ fn run_compiled_program_tests(program: &Program, trace_dir: Option<&Path>) -> Te
                 kind: TestKind::UnitTest,
                 passed,
                 iterations: 1,
-                stdout: vm.stdout,
-                logs: vm.logs,
+                stdout,
+                logs,
                 error,
                 counterexample: None,
-                trace: vm.trace,
+                trace,
                 trace_json: stored_trace_json,
                 trace_file,
             });
@@ -193,7 +201,7 @@ pub fn replay_trace(trace_json: &str, source: &str) -> Result<ReplayReport, Runt
         )
     })?;
 
-    let program = Program::from_module(&doc.file, &module);
+    let program = Arc::new(Program::from_module(&doc.file, &module));
     replay_compiled_program_trace(doc, &program)
 }
 
@@ -202,16 +210,16 @@ pub fn replay_program_trace(
     program: &LoadedProgram,
 ) -> Result<ReplayReport, RuntimeError> {
     let doc = TraceDocument::from_json(trace_json)?;
-    let vm_program = Program::from_loaded_program(program);
+    let vm_program = Arc::new(Program::from_loaded_program(program));
     replay_compiled_program_trace(doc, &vm_program)
 }
 
 fn replay_compiled_program_trace(
     doc: TraceDocument,
-    program: &Program,
+    program: &Arc<Program>,
 ) -> Result<ReplayReport, RuntimeError> {
     let target_mod_idx = locate_replay_module(program, &doc);
-    let mut vm = Vm::new_replay_in_module(program, target_mod_idx, doc.events.clone());
+    let mut vm = Vm::new_replay_in_module(Arc::clone(program), target_mod_idx, doc.events.clone());
 
     let exec_res = match doc.target_kind.as_str() {
         "test" => {
@@ -256,13 +264,17 @@ fn replay_compiled_program_trace(
         Err(err) => (false, format!("err:{err}"), None),
     };
 
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    let trace = vm.take_trace();
+
     let events_replayed = match vm.verify_replay_consumed() {
         Ok(count) => count,
         Err(err) => {
             if mismatch_reason.is_none() {
                 mismatch_reason = Some(err.message);
             }
-            vm.trace.len()
+            trace.len()
         }
     };
 
@@ -289,8 +301,8 @@ fn replay_compiled_program_trace(
         events_replayed,
         recorded_outcome,
         replayed_outcome,
-        stdout: vm.stdout,
-        logs: vm.logs,
+        stdout,
+        logs,
         mismatch_reason,
     })
 }

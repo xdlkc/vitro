@@ -15,7 +15,7 @@ Vitro `0.0.1` 在保留“零隐式魔法、显式副作用、一等契约、确
 3. **一等公民函数类型与闭包**：引入 `Fn(A, B) -> R` 类型语法，支持零参闭包 `|| expr`、带类型参数闭包 `|x: Int| expr`、块体闭包 `|x| { ... }` 以及词法环境捕获；高阶函数与函数值可自由传递与返回。
 4. **控制流分析（CFA）**：提供全路径确定返回检查（`E2003`）与不可达代码警告（`W3002`）。
 5. **保留注释的幂等格式化**：词法器与格式化器（`vitro fmt` / `vitro edit`）完整保留 `//` 单行注释与行尾注释，同时保持 `format(format(x)) == format(x)` 的幂等性。
-6. **`0.0.1` 标准库与集合高阶方法**：提供 `List.{map, filter, fold, join}`、`String.{split, replace}`、`parse_int`、`env.{args, get}`、`json.{parse_object, get_str, get_int}`、`hash.sha256`、`task.sleep_ms` 与 `http.serve`。
+6. **`0.0.1` 标准库、集合高阶方法与结构化并发**：提供 `List.{map, filter, fold, join}`、`String.{split, replace}`、`parse_int`、`env.{args, get}`、`json.{parse_object, get_str, get_int}`、`hash.sha256`、`Task<T>`（`task.spawn` / `.join`）、`task.parallel_map`、`Channel<T>`（`Channel::new` / `send` / `recv` / `try_recv` / `close`）、`task.sleep_ms` 与每连接并发 `http.serve`。
 7. **独立 Cargo 对齐 CLI 与双构建后端**：Rust（Edition 2024，纯 `std`）仅作为编译器的自举宿主语言；`vitro` 提供 18 个 Cargo 对齐子命令，默认 `vitro build`（`--backend bundle`）无需 `rustc` 即可产出 `target/debug/<pkg>` 与 `target/release/<pkg>` 可执行 Bundle，同时保留 `--backend native` 用于生成 AOT 原生机器码。
 
 ---
@@ -203,7 +203,13 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 | `json` | `json.get_int(raw: String, key: String) -> Option<Int>` | 无（纯函数） | 从 JSON 对象字符串提取顶层整数字段 |
 | `hash` | `hash.sha256(input: String) -> String` | 无（纯函数） | 基于纯 `std` FIPS 180-4 算法计算 64 位小写十六进制 SHA-256 摘要 |
 | `task` | `task.sleep_ms(ms: Int) -> Unit` | `effects [clock.sleep]` | 休眠指定毫秒数 |
-| `http` | `http.serve(port: Int, max_requests: Int, handler: Fn(String, String) -> String) -> Result<Int, String>` | `effects [net.http]` | 绑定 `127.0.0.1:<port>` 并按顺序处理最多 `max_requests` 个 HTTP 请求，回调入参为 `(method, path)`，返回实际服务请求数 |
+| `task` | `task.spawn(f: Fn() -> T) -> Task<T>` | `effects [task.spawn]` | 在独立 OS 线程（VM 为独立子 VM 线程）启动任务并返回句柄 |
+| `task` | `task.parallel_map(items: List<T>, f: Fn(T) -> R) -> List<R>` | `effects [task.spawn]` | 按硬件并发度并行映射列表，严格保持输入顺序返回结果 |
+| `Task<T>` | `.join() -> Result<T, String>` | 无（纯句柄等待） | 阻塞等待任务完成；捕获子任务 Panic 为 `Err`，第二次调用报 `"task already joined"` |
+| `Channel<T>` | `Channel::new() -> Channel<T>` | 无（纯构造） | 创建线程安全的无界 FIFO 消息通道（`Mutex<VecDeque<T>> + Condvar`） |
+| `Channel<T>` | `.send(val: T) -> Result<Unit, String>` | 无（通道句柄方法） | 写入队列并唤醒等待接收方；通道已关闭时返回 `Err` |
+| `Channel<T>` | `.recv() -> Option<T>` / `.try_recv() -> Option<T>` / `.close() -> Unit` | 无（通道句柄方法） | `recv` 阻塞至取到消息或关闭排空返回 `None`；`try_recv` 非阻塞；`close` 关闭并唤醒全部接收方 |
+| `http` | `http.serve(port: Int, max_requests: Int, handler: Fn(String, String) -> String) -> Result<Int, String>` | `effects [net.http]` | 绑定 `127.0.0.1:<port>` 并接收最多 `max_requests` 个连接，为每个连接派生 OS 线程并发执行回调，全部收尾后返回服务请求数 |
 
 > 注：原有的 `io`、`sys_clock`、`fs`、`log`、`json.{stringify_str, stringify_int, pair, object}` 与 `http.{get, respond_once}` 均完整保留；其中 `json` 与 `hash` 为纯能力方法，无需在 `effects [...]` 中声明副作用。
 
@@ -221,8 +227,8 @@ Vitro `0.0.1` 支持三种 `import` 形式：
 
 - 提供 `emit_program_rust(&LoadedProgram)` 与 `build_program_binary(&LoadedProgram, output_path)`（通过 `--backend native` 启用）；
 - 每个 `.vt` 模块编译为独立的 `pub mod __vt_mod_<idx>_<slug>`，解析 `ImportItems::{Module, All, Named}`、跨模块类型/函数/能力/精化校验，并由根 `fn main()` 委托调用入口模块的 `main()`；
-- 泛型声明根据方法体需求自动推导 `Clone`、`PartialEq`、`PartialOrd`、`Ord` 等约束；含 `Fn` 字段的结构体跳过 `Debug`/`PartialEq` 派生以免无法编译；
-- 闭包与高阶函数降级为 `std::rc::Rc<dyn Fn(...) -> ...>`，并在捕获自由变量时按值语义自动克隆。
+- 泛型声明根据方法体需求自动推导 `Clone`、`Send`、`Sync`、`PartialEq`、`PartialOrd`、`Ord` 等约束及 `'static` 生命周期；含 `Fn` 字段的结构体跳过 `Debug`/`PartialEq` 派生以免无法编译；
+- 闭包与高阶函数降级为 `std::sync::Arc<dyn Fn(...) -> ... + Send + Sync>`，并在捕获自由变量时按值语义自动克隆，从而支持直接跨 `task.spawn`、`task.parallel_map` 与并发 `http.serve` 线程安全传递；`Task<T>` 与 `Channel<T>` 分别降级为基于纯 `std` 的 `VitroTask<T>` 与 `VitroChannel<T>`。
 
 ### 6.3 Cargo 对齐 CLI 工具链（`vitro-cli`，`vitro 0.0.1`）
 

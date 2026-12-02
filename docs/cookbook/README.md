@@ -31,16 +31,16 @@ flowchart LR
   P1["第 1-3 章：语法、值语义与代数类型"] --> P2["第 4-5 章：泛型、闭包与副作用边界"]
   P2 --> P3["第 6-7 章：精化契约与 In Vitro 沙箱回放"]
   P3 --> P4["第 8-9 章：多文件工程、标准库与双后端构建"]
-  P4 --> P5["第 10-11 章：Task Hub 实战与后端横评实测"]
+  P4 --> P5["第 10-12 章：Task Hub 实战、横评与结构化并发"]
 ```
 
 - **初识 Vitro（约 1 小时）**：按顺序阅读第 1 章至第 3 章，跑通环境搭建、基础控制流与穷尽 `match`。
 - **掌握安全与抽象核心（约 2 小时）**：深入第 4 章至第 7 章，理解泛型、闭包、副作用、精化契约以及离线轨迹回放。
-- **工程化落地与架构选型（约 2.5 小时）**：阅读第 8 章至第 11 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析，以及与 Rust/Go/Java/Python 的实测基准对照与选型矩阵。
+- **工程化落地、并发与架构选型（约 3 小时）**：阅读第 8 章至第 12 章，掌握 `vitro.toml` 多文件工程与依赖管理、标准库能力、Bundle/Native 双后端构建、Agent 编辑闭环、`examples/task_hub` 完整服务剖析、与 Rust/Go/Java/Python 的实测基准对照，以及基于 `Task<T>`、`Channel<T>`、`task.parallel_map` 与并发 `http.serve` 的多核并发编程。
 
 ---
 
-## 全书目录（11 章）
+## 全书目录（12 章）
 
 | 章节 | 标题 | 核心内容 |
 | --- | --- | --- |
@@ -54,7 +54,8 @@ flowchart LR
 | 第 8 章 | [多文件工程、`import`/`pub` 与标准库实战](./08-modules-and-stdlib.md) | `vitro.toml`、`[dependencies]`、`vitro.lock`、`import`/`pub` 可见性（`E1003`/`E1004`）及 `env`/`fs`/`json`/`hash`/`task`/`http` |
 | 第 9 章 | [Bundle 与原生构建、文档生成与 Agent 语义编辑](./09-native-build-and-agent-workflow.md) | 零 `rustc` `--backend bundle` 与 `--backend native` AOT、`vitro doc`、保留注释 `vitro fmt`、`query --impact` 与 `vitro edit` 闭环 |
 | 第 10 章 | [综合实战：`examples/task_hub` 多文件服务剖析](./10-capstone-task-hub.md) | 逐文件剖析多模块后端工程 `examples/task_hub` 的建模、存储、服务、测试与双后端部署 |
-| 第 11 章 | [后端语言深度横评与实测基准报告（Vitro 0.0.1 vs Rust / Go / Java / Python）](./11-backend-benchmark-comparison.md) | 五大维度深度对比 + 本机 4 组可复现基准实测（工具链延迟、CPU/SHA-256、JSON 业务流水线、AI Agent 12 ms 闭环）与选型矩阵 |
+| 第 11 章 | [后端语言深度横评与实测基准报告（Vitro 0.0.1 vs Rust / Go / Java / Python）](./11-backend-benchmark-comparison.md) | 五大维度深度对比 + 本机 5 组可复现基准实测（工具链延迟、CPU/SHA-256、JSON 流水线、Agent 12 ms 闭环、12 核并发加速比）与选型矩阵 |
+| 第 12 章 | [结构化并发、多核并行与消息通道](./12-concurrency.md) | 零生命周期并发模型、`Task<T>`（`task.spawn`/`.join`）、保序 `task.parallel_map`、`Channel<T>` 通道、并发 `http.serve` 与 VM/Native 行为对照 |
 
 ---
 

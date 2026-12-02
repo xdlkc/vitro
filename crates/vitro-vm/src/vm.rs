@@ -2,6 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vitro_check::LoadedProgram;
@@ -10,8 +11,10 @@ use vitro_syntax::*;
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use crate::json::{json_escape, json_get_int, json_get_str, json_parse_object_map};
 use crate::report::CapabilityTraceEvent;
-use crate::stdlib::{is_builtin_cap_method, sha256_hex};
-use crate::value::{Binding, ClosureValue, EnumVariantKind, LogEntry, Value, ValueKey};
+use crate::stdlib::{is_builtin_cap_method, serve_http_concurrent, sha256_hex};
+use crate::value::{
+    Binding, ChannelHandle, ClosureValue, EnumVariantKind, LogEntry, TaskHandle, Value, ValueKey,
+};
 
 const DEFAULT_MAX_STEPS: usize = 2_000_000;
 
@@ -496,60 +499,132 @@ enum Flow {
     Continue,
 }
 
-pub struct Vm<'a> {
-    pub program: &'a Program,
+pub struct Vm {
+    pub program: Arc<Program>,
     pub current_module_idx: usize,
     pub mocks: HashMap<MockKey, MockEntry>,
     pub mode: HostMode,
     pub prog_args: Option<Vec<String>>,
-    pub stdout: Vec<String>,
-    pub logs: Vec<LogEntry>,
-    pub trace: Vec<CapabilityTraceEvent>,
+    pub stdout: Arc<Mutex<Vec<String>>>,
+    pub logs: Arc<Mutex<Vec<LogEntry>>>,
+    pub trace: Arc<Mutex<Vec<CapabilityTraceEvent>>>,
     pub steps: usize,
     pub max_steps: usize,
 }
 
-impl<'a> Vm<'a> {
-    pub fn new_live(program: &'a Program) -> Self {
-        Self::new_live_in_module(program, program.entry_module_idx)
+impl Vm {
+    pub fn new_live(program: Arc<Program>) -> Self {
+        let entry_idx = program.entry_module_idx;
+        Self::new_live_in_module(program, entry_idx)
     }
 
-    pub fn new_live_in_module(program: &'a Program, mod_idx: usize) -> Self {
+    pub fn new_live_in_module(program: Arc<Program>, mod_idx: usize) -> Self {
+        let mocks = program.mocks_for_module(mod_idx);
         Self {
             program,
             current_module_idx: mod_idx,
-            mocks: program.mocks_for_module(mod_idx),
+            mocks,
             mode: HostMode::Live,
             prog_args: None,
-            stdout: Vec::new(),
-            logs: Vec::new(),
-            trace: Vec::new(),
+            stdout: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            trace: Arc::new(Mutex::new(Vec::new())),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
         }
     }
 
-    pub fn new_replay(program: &'a Program, events: Vec<CapabilityTraceEvent>) -> Self {
-        Self::new_replay_in_module(program, program.entry_module_idx, events)
+    pub fn new_replay(program: Arc<Program>, events: Vec<CapabilityTraceEvent>) -> Self {
+        let entry_idx = program.entry_module_idx;
+        Self::new_replay_in_module(program, entry_idx, events)
     }
 
     pub fn new_replay_in_module(
-        program: &'a Program,
+        program: Arc<Program>,
         mod_idx: usize,
         events: Vec<CapabilityTraceEvent>,
     ) -> Self {
+        let mocks = program.mocks_for_module(mod_idx);
         Self {
             program,
             current_module_idx: mod_idx,
-            mocks: program.mocks_for_module(mod_idx),
+            mocks,
             mode: HostMode::Replay { events, cursor: 0 },
             prog_args: None,
-            stdout: Vec::new(),
-            logs: Vec::new(),
-            trace: Vec::new(),
+            stdout: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(Vec::new())),
+            trace: Arc::new(Mutex::new(Vec::new())),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
         }
+    }
+
+    pub fn spawn_child(&self) -> Self {
+        Self {
+            program: Arc::clone(&self.program),
+            current_module_idx: self.current_module_idx,
+            mocks: self.mocks.clone(),
+            mode: HostMode::Live,
+            prog_args: self.prog_args.clone(),
+            stdout: Arc::clone(&self.stdout),
+            logs: Arc::clone(&self.logs),
+            trace: Arc::clone(&self.trace),
+            steps: 0,
+            max_steps: self.max_steps,
+        }
+    }
+
+    pub fn take_stdout(&self) -> Vec<String> {
+        self.stdout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn take_logs(&self) -> Vec<LogEntry> {
+        self.logs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    pub fn take_trace(&self) -> Vec<CapabilityTraceEvent> {
+        self.trace
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+    }
+
+    fn push_stdout(&self, msg: String) {
+        self.stdout
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(msg);
+    }
+
+    fn push_log(&self, entry: LogEntry) {
+        self.logs
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(entry);
+    }
+
+    fn push_trace_event(
+        &self,
+        capability: String,
+        method: String,
+        args: Vec<Value>,
+        result: Value,
+    ) {
+        let mut guard = self.trace.lock().unwrap_or_else(|p| p.into_inner());
+        let seq = guard.len();
+        guard.push(CapabilityTraceEvent {
+            seq,
+            capability,
+            method,
+            args,
+            result,
+        });
     }
 
     pub fn with_prog_args(mut self, prog_args: Option<Vec<String>>) -> Self {
@@ -559,7 +634,11 @@ impl<'a> Vm<'a> {
 
     pub fn verify_replay_consumed(&self) -> Result<usize, RuntimeError> {
         match &self.mode {
-            HostMode::Live => Ok(self.trace.len()),
+            HostMode::Live => Ok(self
+                .trace
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .len()),
             HostMode::Replay { events, cursor } => {
                 if *cursor != events.len() {
                     return Err(RuntimeError::new(
@@ -1756,7 +1835,7 @@ impl<'a> Vm<'a> {
                         &arm.pattern,
                         &scrut_val,
                         &mut bindings,
-                        self.program,
+                        &self.program,
                         self.current_module_idx,
                     ) {
                         scopes.push(bindings);
@@ -2048,6 +2127,10 @@ impl<'a> Vm<'a> {
                         ("Map", "new") => {
                             expect_arity("Map::new", 0, args.len(), call_span)?;
                             return Ok((Value::Map(BTreeMap::new()), Flow::None));
+                        }
+                        ("Channel", "new") => {
+                            expect_arity("Channel::new", 0, args.len(), call_span)?;
+                            return Ok((Value::Channel(ChannelHandle::new()), Flow::None));
                         }
                         ("Option", "Some") => {
                             expect_arity("Option::Some", 1, args.len(), call_span)?;
@@ -2406,6 +2489,50 @@ impl<'a> Vm<'a> {
                     span,
                 )),
             },
+            Value::Task(task) => match method {
+                "join" => {
+                    expect_arity("Task.join", 0, args.len(), span)?;
+                    let res = match task.join() {
+                        Ok(val) => Ok(Box::new(val)),
+                        Err(msg) => Err(Box::new(Value::String(msg))),
+                    };
+                    Ok(Value::Result(res))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("Task has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::Channel(ch) => match method {
+                "send" => {
+                    expect_arity("Channel.send", 1, args.len(), span)?;
+                    let val = args.into_iter().next().unwrap();
+                    let res = match ch.send(val) {
+                        Ok(()) => Ok(Box::new(Value::Unit)),
+                        Err(msg) => Err(Box::new(Value::String(msg))),
+                    };
+                    Ok(Value::Result(res))
+                }
+                "recv" => {
+                    expect_arity("Channel.recv", 0, args.len(), span)?;
+                    Ok(Value::Option(ch.recv().map(Box::new)))
+                }
+                "try_recv" => {
+                    expect_arity("Channel.try_recv", 0, args.len(), span)?;
+                    Ok(Value::Option(ch.try_recv().map(Box::new)))
+                }
+                "close" => {
+                    expect_arity("Channel.close", 0, args.len(), span)?;
+                    ch.close();
+                    Ok(Value::Unit)
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("Channel has no method `{method}`"),
+                    span,
+                )),
+            },
             other => Err(RuntimeError::with_span(
                 RuntimeErrorKind::UndefinedSymbol,
                 format!("type {} has no method `{method}`", other.type_name()),
@@ -2461,24 +2588,26 @@ impl<'a> Vm<'a> {
                 && method == "println"
                 && let Some(Value::String(msg)) = args.first()
             {
-                self.stdout.push(msg.clone());
+                self.push_stdout(msg.clone());
             } else if cap == "log"
                 && (method == "info" || method == "warn")
                 && let (Some(Value::String(event)), Some(Value::String(detail))) =
                     (args.first(), args.get(1))
             {
-                self.logs.push(LogEntry {
+                self.push_log(LogEntry {
                     level: method.to_string(),
                     event: event.clone(),
                     detail: detail.clone(),
                 });
             }
 
-            self.trace.push(ev.clone());
+            self.trace
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push(ev.clone());
             return Ok(ev.result);
         }
 
-        let seq = self.trace.len();
         let result = if let Some(mock_entry) = self.mocks.get(&key).cloned() {
             self.invoke_fn_decl_in_module(
                 mock_entry.module_idx,
@@ -2490,13 +2619,7 @@ impl<'a> Vm<'a> {
             self.exec_builtin_capability(&cap, &method, &args, span)?
         };
 
-        self.trace.push(CapabilityTraceEvent {
-            seq,
-            capability: cap,
-            method,
-            args,
-            result: result.clone(),
-        });
+        self.push_trace_event(cap, method, args, result.clone());
         Ok(result)
     }
 
@@ -2511,7 +2634,7 @@ impl<'a> Vm<'a> {
             ("io", "println") => {
                 expect_arity("io.println", 1, args.len(), span)?;
                 let msg = expect_str(&args[0], "io.println", span)?;
-                self.stdout.push(msg.to_string());
+                self.push_stdout(msg.to_string());
                 Ok(Value::Unit)
             }
             ("sys_clock", "now_ms") => {
@@ -2550,7 +2673,7 @@ impl<'a> Vm<'a> {
                 expect_arity(&format!("log.{method}"), 2, args.len(), span)?;
                 let event = expect_str(&args[0], &format!("log.{method}"), span)?.to_string();
                 let detail = expect_str(&args[1], &format!("log.{method}"), span)?.to_string();
-                self.logs.push(LogEntry {
+                self.push_log(LogEntry {
                     level: method.to_string(),
                     event,
                     detail,
@@ -2665,6 +2788,57 @@ impl<'a> Vm<'a> {
                 }
                 Ok(Value::Unit)
             }
+            ("task", "spawn") => {
+                expect_arity("task.spawn", 1, args.len(), span)?;
+                let f = args[0].clone();
+                if !matches!(f, Value::Closure(_) | Value::Function { .. }) {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "task.spawn expects Fn() -> T, found {}",
+                            f.type_name()
+                        ),
+                        span,
+                    ));
+                }
+                let mut child = self.spawn_child();
+                let jh = std::thread::spawn(move || {
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        child.invoke_callable(f, Vec::new(), span)
+                    }));
+                    match res {
+                        Ok(Ok(val)) => Ok(val),
+                        Ok(Err(err)) => Err(err.to_string()),
+                        Err(_) => Err("task panicked".to_string()),
+                    }
+                });
+                Ok(Value::Task(TaskHandle::new(jh)))
+            }
+            ("task", "parallel_map") => {
+                expect_arity("task.parallel_map", 2, args.len(), span)?;
+                let Value::List(items) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "task.parallel_map expects List, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let f = args[1].clone();
+                if !matches!(f, Value::Closure(_) | Value::Function { .. }) {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "task.parallel_map expects Fn(T) -> R, found {}",
+                            f.type_name()
+                        ),
+                        span,
+                    ));
+                }
+                self.exec_parallel_map(items, f, span)
+            }
             ("http", "get") => {
                 expect_arity("http.get", 1, args.len(), span)?;
                 let url = expect_str(&args[0], "http.get", span)?;
@@ -2743,6 +2917,76 @@ impl<'a> Vm<'a> {
         }
     }
 
+    fn exec_parallel_map(
+        &mut self,
+        items: &[Value],
+        f: Value,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        if items.is_empty() {
+            return Ok(Value::List(Vec::new()));
+        }
+
+        let max_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let num_workers = items.len().min(max_workers);
+        let base = items.len() / num_workers;
+        let rem = items.len() % num_workers;
+
+        let mut handles = Vec::with_capacity(num_workers);
+        let mut offset = 0usize;
+        for worker_idx in 0..num_workers {
+            let chunk_len = base + usize::from(worker_idx < rem);
+            let chunk = items[offset..offset + chunk_len].to_vec();
+            offset += chunk_len;
+
+            let mut child = self.spawn_child();
+            let f_clone = f.clone();
+            let handle = std::thread::spawn(move || -> Result<Vec<Value>, RuntimeError> {
+                let mut out = Vec::with_capacity(chunk.len());
+                for item in chunk {
+                    child.tick(span)?;
+                    out.push(child.invoke_callable(f_clone.clone(), vec![item], span)?);
+                }
+                Ok(out)
+            });
+            handles.push(handle);
+        }
+
+        let mut results = Vec::with_capacity(items.len());
+        let mut first_err: Option<RuntimeError> = None;
+        for handle in handles {
+            match handle.join() {
+                Ok(Ok(chunk_res)) => {
+                    if first_err.is_none() {
+                        results.extend(chunk_res);
+                    }
+                }
+                Ok(Err(err)) => {
+                    if first_err.is_none() {
+                        first_err = Some(err);
+                    }
+                }
+                Err(_) => {
+                    if first_err.is_none() {
+                        first_err = Some(RuntimeError::with_span(
+                            RuntimeErrorKind::ControlFlowError,
+                            "worker thread panicked in task.parallel_map",
+                            span,
+                        ));
+                    }
+                }
+            }
+        }
+
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(Value::List(results))
+    }
+
     fn exec_http_serve(
         &mut self,
         port: i64,
@@ -2750,92 +2994,33 @@ impl<'a> Vm<'a> {
         handler: Value,
         span: Span,
     ) -> Result<Value, RuntimeError> {
-        if !(1..=65535).contains(&port) {
-            return Ok(Value::Result(Err(Box::new(Value::String(format!(
-                "invalid port {port} (must be 1..=65535)"
-            ))))));
-        }
-        if max_requests < 0 {
-            return Ok(Value::Result(Err(Box::new(Value::String(format!(
-                "invalid max_requests {max_requests} (must be >= 0)"
-            ))))));
-        }
-
-        let listener = match TcpListener::bind(("127.0.0.1", port as u16)) {
-            Ok(l) => l,
-            Err(e) => {
-                return Ok(Value::Result(Err(Box::new(Value::String(format!(
-                    "failed to bind 127.0.0.1:{port}: {e}"
-                ))))));
-            }
-        };
-
-        let mut served = 0i64;
-        for _ in 0..max_requests {
-            let (mut stream, _) = match listener.accept() {
-                Ok(conn) => conn,
-                Err(e) => {
-                    return Ok(Value::Result(Err(Box::new(Value::String(format!(
-                        "accept failed on port {port}: {e}"
-                    ))))));
-                }
-            };
-            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-
-            let mut req_buf = Vec::new();
-            let mut chunk = [0u8; 1024];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req_buf.extend_from_slice(&chunk[..n]);
-                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
-                            || req_buf.windows(2).any(|w| w == b"\n\n")
-                        {
-                            break;
-                        }
-                    }
-                    Err(_) => break,
-                }
-            }
-
-            let req_text = String::from_utf8_lossy(&req_buf);
-            let first_line = req_text.lines().next().unwrap_or("").trim();
-            let mut parts = first_line.split_whitespace();
-            let method = parts.next().unwrap_or("").to_string();
-            let path = parts.next().unwrap_or("/").to_string();
-
-            let resp_val = self.invoke_callable(
-                handler.clone(),
-                vec![Value::String(method), Value::String(path)],
-                span,
-            )?;
-            let Value::String(body) = resp_val else {
-                return Err(RuntimeError::with_span(
-                    RuntimeErrorKind::TypeError,
-                    format!(
-                        "http.serve handler must return String, found {}",
-                        resp_val.type_name()
-                    ),
+        let outcome = serve_http_concurrent(port, max_requests, span, || {
+            let mut child = self.spawn_child();
+            let handler_clone = handler.clone();
+            move |method: String, path: String| -> Result<String, RuntimeError> {
+                let resp_val = child.invoke_callable(
+                    handler_clone,
+                    vec![Value::String(method), Value::String(path)],
                     span,
-                ));
-            };
-
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            if let Err(e) = stream.write_all(resp.as_bytes()) {
-                return Ok(Value::Result(Err(Box::new(Value::String(format!(
-                    "failed writing HTTP response: {e}"
-                ))))));
+                )?;
+                match resp_val {
+                    Value::String(body) => Ok(body),
+                    other => Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "http.serve handler must return String, found {}",
+                            other.type_name()
+                        ),
+                        span,
+                    )),
+                }
             }
-            let _ = stream.flush();
-            served += 1;
-        }
+        })?;
 
-        Ok(Value::Result(Ok(Box::new(Value::Int(served)))))
+        match outcome {
+            Ok(served) => Ok(Value::Result(Ok(Box::new(Value::Int(served))))),
+            Err(err_msg) => Ok(Value::Result(Err(Box::new(Value::String(err_msg))))),
+        }
     }
 }
 

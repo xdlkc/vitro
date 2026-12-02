@@ -12,6 +12,8 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Task(Box<Ty>),
+    Channel(Box<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
     Range,
     Unknown,
@@ -35,6 +37,8 @@ impl Ty {
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(), err.display()),
             Ty::List(item) => format!("List<{}>", item.display()),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(), v.display()),
+            Ty::Task(inner) => format!("Task<{}>", inner.display()),
+            Ty::Channel(inner) => format!("Channel<{}>", inner.display()),
             Ty::Fn(params, ret) => {
                 let inner: Vec<String> = params.iter().map(Ty::display).collect();
                 format!("Fn({}) -> {}", inner.join(", "), ret.display())
@@ -68,6 +72,8 @@ impl Ty {
             }
             (Ty::List(a), Ty::List(b)) => a.is_compatible(b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
+            (Ty::Task(a), Ty::Task(b)) => a.is_compatible(b),
+            (Ty::Channel(a), Ty::Channel(b)) => a.is_compatible(b),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
                     && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_compatible(b))

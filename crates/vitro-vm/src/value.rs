@@ -1,7 +1,146 @@
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use vitro_syntax::Expr;
+
+static NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+
+pub type TaskJoinState = Arc<Mutex<Option<JoinHandle<Result<Value, String>>>>>;
+
+#[derive(Clone)]
+pub struct TaskHandle {
+    pub id: u64,
+    pub state: TaskJoinState,
+}
+
+impl TaskHandle {
+    pub fn new(handle: JoinHandle<Result<Value, String>>) -> Self {
+        Self {
+            id: NEXT_TASK_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            state: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    pub fn join(&self) -> Result<Value, String> {
+        let handle = {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            guard.take()
+        };
+        match handle {
+            Some(jh) => match jh.join() {
+                Ok(res) => res,
+                Err(_) => Err("task panicked".to_string()),
+            },
+            None => Err("task already joined".to_string()),
+        }
+    }
+}
+
+impl PartialEq for TaskHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for TaskHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TaskHandle").field("id", &self.id).finish()
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ChannelState {
+    pub queue: VecDeque<Value>,
+    pub closed: bool,
+}
+
+#[derive(Clone)]
+pub struct ChannelHandle {
+    pub id: u64,
+    pub inner: Arc<(Mutex<ChannelState>, Condvar)>,
+}
+
+impl ChannelHandle {
+    pub fn new() -> Self {
+        Self {
+            id: NEXT_CHANNEL_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(ChannelState {
+                    queue: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn send(&self, val: Value) -> Result<(), String> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if state.closed {
+            return Err("channel closed".to_string());
+        }
+        state.queue.push_back(val);
+        cvar.notify_one();
+        Ok(())
+    }
+
+    pub fn recv(&self) -> Option<Value> {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        loop {
+            if let Some(val) = state.queue.pop_front() {
+                return Some(val);
+            }
+            if state.closed {
+                return None;
+            }
+            state = cvar
+                .wait(state)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<Value> {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.queue.pop_front()
+    }
+
+    pub fn close(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut state = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        state.closed = true;
+        cvar.notify_all();
+    }
+}
+
+impl Default for ChannelHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for ChannelHandle {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl fmt::Debug for ChannelHandle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ChannelHandle")
+            .field("id", &self.id)
+            .finish()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum EnumVariantKind {
@@ -107,6 +246,8 @@ pub enum Value {
         module_idx: usize,
         name: String,
     },
+    Task(TaskHandle),
+    Channel(ChannelHandle),
 }
 
 impl Value {
@@ -126,6 +267,8 @@ impl Value {
             Value::Range { .. } => "Range",
             Value::Closure(_) => "Closure",
             Value::Function { .. } => "Function",
+            Value::Task(_) => "Task",
+            Value::Channel(_) => "Channel",
         }
     }
 
@@ -240,6 +383,8 @@ impl fmt::Display for Value {
             }
             Value::Closure(c) => write!(f, "|{}| <closure>", c.params.join(", ")),
             Value::Function { name, .. } => write!(f, "<fn {name}>"),
+            Value::Task(t) => write!(f, "<task #{}>", t.id),
+            Value::Channel(c) => write!(f, "<channel #{}>", c.id),
         }
     }
 }
@@ -250,3 +395,8 @@ pub struct LogEntry {
     pub event: String,
     pub detail: String,
 }
+
+const _: fn() = || {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<Value>();
+};

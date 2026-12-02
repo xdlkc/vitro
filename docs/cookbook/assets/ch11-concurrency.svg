@@ -1,0 +1,45 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 500" width="960" height="500" role="img">
+  <rect x="0.5" y="0.5" width="959" height="499" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">基准 5：12 核并发计算加速比实测（12 块素数计数至 500,000+，越短越好）</text>
+  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">Apple M6 (12 核) · macOS 27.2.1 arm64 · 1 次预热 + 5 次中位数（全路径输出一致：total_primes=498463；Go / Java 未安装）</text>
+  <rect x="24" y="76" width="912" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="100" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">5A. 原生代码单线程 vs 12 核并发加速（0–110 ms 线性刻度）</text>
+  <rect x="654" y="85" width="268" height="20" rx="10" fill="#dcfce7"/>
+  <text x="788.0" y="99" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#166534">12 核加速 4.40× · 与 Rust 1.99 持平</text>
+  <text x="38" y="140" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro Native 单线程 (for 循环)</text>
+  <rect x="315" y="128" width="430" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="128" width="372.2" height="15" rx="4" fill="#60a5fa"/>
+  <text x="695.2" y="140" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">95.22 ms (1.00×)</text>
+  <text x="38" y="174" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro Native task.parallel_map (12 核)</text>
+  <rect x="315" y="162" width="430" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="162" width="84.6" height="15" rx="4" fill="#1d4ed8"/>
+  <text x="407.6" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">21.64 ms (4.40×)</text>
+  <text x="38" y="208" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust 1.99 (-O) 单线程</text>
+  <rect x="315" y="196" width="430" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="196" width="378.9" height="15" rx="4" fill="#fb923c"/>
+  <text x="701.9" y="208" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">96.93 ms (1.00×)</text>
+  <text x="38" y="242" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust 1.99 (-O) std::thread::scope (12 核)</text>
+  <rect x="315" y="230" width="430" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="230" width="82.8" height="15" rx="4" fill="#ea580c"/>
+  <text x="405.8" y="242" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">21.19 ms (4.57×)</text>
+  <rect x="24" y="284" width="912" height="194" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="308" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">5B. 跨语言全量程与 Python GIL 对照（0–6,500 ms 线性刻度）</text>
+  <rect x="654" y="293" width="268" height="20" rx="10" fill="#dbeafe"/>
+  <text x="788.0" y="307" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#1e40af">Vitro 并发快 Python 12 线程 274×</text>
+  <text x="38" y="348" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro Native task.parallel_map (12 核)</text>
+  <rect x="315" y="336" width="350" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="336" width="4.0" height="15" rx="4" fill="#1d4ed8"/>
+  <text x="327.0" y="348" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">21.64 ms（真多核并行）</text>
+  <text x="38" y="382" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust 1.99 (-O) std::thread::scope (12 核)</text>
+  <rect x="315" y="370" width="350" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="370" width="4.0" height="15" rx="4" fill="#ea580c"/>
+  <text x="327.0" y="382" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">21.19 ms（真多核并行）</text>
+  <text x="38" y="416" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Python 3.9.6 单线程</text>
+  <rect x="315" y="404" width="350" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="404" width="307.4" height="15" rx="4" fill="#22c55e"/>
+  <text x="630.4" y="416" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">5,709.70 ms（1.00×）</text>
+  <text x="38" y="450" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Python 3.9.6 ThreadPoolExecutor(12)</text>
+  <rect x="315" y="438" width="350" height="15" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="315" y="438" width="319.2" height="15" rx="4" fill="#15803d"/>
+  <text x="642.2" y="450" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">5,928.51 ms（0.96× GIL 限制）</text>
+</svg>

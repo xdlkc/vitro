@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 use vitro_syntax::*;
 
@@ -62,7 +63,7 @@ fn fnv1a_64(s: &str) -> u64 {
 }
 
 pub fn fuzz_contract_functions(
-    program: &Program,
+    program: &Arc<Program>,
     trace_dir: Option<&Path>,
 ) -> Vec<TestCaseResult> {
     let mut results = Vec::new();
@@ -361,7 +362,7 @@ fn expr_pure_or_mocked(
 }
 
 fn fuzz_single_function(
-    program: &Program,
+    program: &Arc<Program>,
     mod_idx: usize,
     func: &FnDecl,
     trace_dir: Option<&Path>,
@@ -402,7 +403,7 @@ fn fuzz_single_function(
             if !ok_gen {
                 continue;
             }
-            let mut check_vm = Vm::new_live_in_module(program, mod_idx);
+            let mut check_vm = Vm::new_live_in_module(Arc::clone(program), mod_idx);
             if matches!(
                 check_vm.check_requires_only_in_module(mod_idx, func, &args),
                 Ok(true)
@@ -435,15 +436,18 @@ fn fuzz_single_function(
         };
 
         valid_runs += 1;
-        let mut vm = Vm::new_live_in_module(program, mod_idx);
+        let mut vm = Vm::new_live_in_module(Arc::clone(program), mod_idx);
         match vm.invoke_fn_decl_in_module(mod_idx, func, args.clone(), None) {
             Ok(_) => {
-                last_trace = vm.trace;
-                last_stdout = vm.stdout;
-                last_logs = vm.logs;
+                last_trace = vm.take_trace();
+                last_stdout = vm.take_stdout();
+                last_logs = vm.take_logs();
             }
             Err(err) => {
                 let ce = format_counterexample(&func.params, &args);
+                let stdout = vm.take_stdout();
+                let logs = vm.take_logs();
+                let trace = vm.take_trace();
                 let doc = TraceDocument {
                     file: m_env.file.clone(),
                     module_name: m_env.module_name.clone(),
@@ -453,9 +457,9 @@ fn fuzz_single_function(
                     passed: false,
                     return_value: None,
                     error: Some(err.to_string()),
-                    stdout: vm.stdout.clone(),
-                    logs: vm.logs.clone(),
-                    events: vm.trace.clone(),
+                    stdout: stdout.clone(),
+                    logs: logs.clone(),
+                    events: trace.clone(),
                 };
                 let trace_json = doc.to_json();
                 let trace_file = write_trace_if_requested(trace_dir, &case_name, &trace_json);
@@ -464,11 +468,11 @@ fn fuzz_single_function(
                     kind: TestKind::PropertyTest,
                     passed: false,
                     iterations: valid_runs,
-                    stdout: vm.stdout,
-                    logs: vm.logs,
+                    stdout,
+                    logs,
                     error: Some(err.to_string()),
                     counterexample: Some(ce),
-                    trace: vm.trace,
+                    trace,
                     trace_json: Some(trace_json),
                     trace_file,
                 };
@@ -598,7 +602,7 @@ fn collect_expr_ints(expr: &Expr, out: &mut Vec<i64>) {
 fn gen_value(
     rng: &mut SplitMix64,
     ty: &TypeExpr,
-    program: &Program,
+    program: &Arc<Program>,
     mod_idx: usize,
     subst: &HashMap<String, (TypeExpr, usize)>,
     hints: &[i64],
@@ -787,7 +791,7 @@ fn build_fuzz_subst(
 fn gen_refined_value(
     rng: &mut SplitMix64,
     alias: &TypeAliasDecl,
-    program: &Program,
+    program: &Arc<Program>,
     alias_mod_idx: usize,
     alias_subst: &HashMap<String, (TypeExpr, usize)>,
     hints: &[i64],
@@ -822,7 +826,7 @@ fn gen_refined_value(
                         1 => Value::Int(raw_hi),
                         _ => Value::Int(rng.gen_i64_range(lo, raw_hi)),
                     };
-                    let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                    let mut vm = Vm::new_live_in_module(Arc::clone(program), alias_mod_idx);
                     if vm
                         .check_type_refinement_in_module(
                             &ty_expr,
@@ -852,7 +856,7 @@ fn gen_refined_value(
                 for _ in 0..32 {
                     let len = rng.gen_i64_range(min_l.max(0), max_l.max(min_l.max(0))) as usize;
                     let candidate = Value::String(gen_string_len(rng, len));
-                    let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                    let mut vm = Vm::new_live_in_module(Arc::clone(program), alias_mod_idx);
                     if vm
                         .check_type_refinement_in_module(
                             &ty_expr,
@@ -896,7 +900,7 @@ fn gen_refined_value(
                     }
                     if ok {
                         let candidate = Value::List(items);
-                        let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                        let mut vm = Vm::new_live_in_module(Arc::clone(program), alias_mod_idx);
                         if vm
                             .check_type_refinement_in_module(
                                 &ty_expr,
@@ -925,7 +929,7 @@ fn gen_refined_value(
             hints,
             depth,
         )?;
-        let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+        let mut vm = Vm::new_live_in_module(Arc::clone(program), alias_mod_idx);
         if vm
             .check_type_refinement_in_module(
                 &ty_expr,

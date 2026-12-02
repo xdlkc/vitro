@@ -1,4 +1,11 @@
 use std::fmt::Write as _;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::time::Duration;
+
+use vitro_syntax::Span;
+
+use crate::error::{RuntimeError, RuntimeErrorKind};
 
 const SHA256_K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -100,8 +107,141 @@ pub fn is_builtin_cap_method(cap: &str, method: &str) -> bool {
             | ("http", "get" | "respond_once" | "serve")
             | ("env", "args" | "get")
             | ("hash", "sha256")
-            | ("task", "sleep_ms")
+            | ("task", "sleep_ms" | "spawn" | "parallel_map")
     )
+}
+
+pub fn read_http_request(stream: &mut TcpStream) -> (String, String) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut req_buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                req_buf.extend_from_slice(&chunk[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                    || req_buf.windows(2).any(|w| w == b"\n\n")
+                {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let req_text = String::from_utf8_lossy(&req_buf);
+    let first_line = req_text.lines().next().unwrap_or("").trim();
+    let mut parts = first_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("/").to_string();
+    (method, path)
+}
+
+pub fn write_http_response(stream: &mut TcpStream, body: &str) -> Result<(), String> {
+    let resp = format!(
+        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .map_err(|e| format!("failed writing HTTP response: {e}"))?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+/// Accepts up to `max_requests` TCP connections and handles each concurrently on its own OS thread,
+/// joining all worker threads before returning the served request count.
+pub fn serve_http_concurrent<F, H>(
+    port: i64,
+    max_requests: i64,
+    span: Span,
+    mut make_worker: F,
+) -> Result<Result<i64, String>, RuntimeError>
+where
+    F: FnMut() -> H,
+    H: FnOnce(String, String) -> Result<String, RuntimeError> + Send + 'static,
+{
+    if !(1..=65535).contains(&port) {
+        return Ok(Err(format!("invalid port {port} (must be 1..=65535)")));
+    }
+    if max_requests < 0 {
+        return Ok(Err(format!(
+            "invalid max_requests {max_requests} (must be >= 0)"
+        )));
+    }
+
+    let listener = match TcpListener::bind(("127.0.0.1", port as u16)) {
+        Ok(l) => l,
+        Err(e) => {
+            return Ok(Err(format!("failed to bind 127.0.0.1:{port}: {e}")));
+        }
+    };
+
+    let mut handles: Vec<std::thread::JoinHandle<Result<Result<(), String>, RuntimeError>>> =
+        Vec::with_capacity(max_requests as usize);
+    for _ in 0..max_requests {
+        let (mut stream, _) = match listener.accept() {
+            Ok(conn) => conn,
+            Err(e) => {
+                drop(listener);
+                for h in handles {
+                    let _ = h.join();
+                }
+                return Ok(Err(format!("accept failed on port {port}: {e}")));
+            }
+        };
+        let worker = make_worker();
+        let handle = std::thread::spawn(move || -> Result<Result<(), String>, RuntimeError> {
+            let (method, path) = read_http_request(&mut stream);
+            let body = worker(method, path)?;
+            Ok(write_http_response(&mut stream, &body))
+        });
+        handles.push(handle);
+    }
+    drop(listener);
+
+    let mut served = 0i64;
+    let mut first_runtime_err: Option<RuntimeError> = None;
+    let mut first_io_err: Option<String> = None;
+
+    for handle in handles {
+        match handle.join() {
+            Ok(Ok(Ok(()))) => {
+                served += 1;
+            }
+            Ok(Ok(Err(io_err))) => {
+                if first_io_err.is_none() {
+                    first_io_err = Some(io_err);
+                }
+            }
+            Ok(Err(rt_err)) => {
+                if first_runtime_err.is_none() {
+                    first_runtime_err = Some(rt_err);
+                }
+            }
+            Err(_) => {
+                if first_runtime_err.is_none() {
+                    first_runtime_err = Some(RuntimeError::with_span(
+                        RuntimeErrorKind::ControlFlowError,
+                        "http.serve worker thread panicked",
+                        span,
+                    ));
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_runtime_err {
+        return Err(err);
+    }
+    if let Some(io_err) = first_io_err {
+        return Ok(Err(io_err));
+    }
+
+    Ok(Ok(served))
 }
 
 #[cfg(test)]

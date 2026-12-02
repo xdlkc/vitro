@@ -2,7 +2,7 @@
 
 [English](./README.md) | 简体中文
 
-> **当前状态：Vitro 0.0.1** —— 提供完整的 Cargo 对齐独立工具链（18 个子命令）、`vitro.toml` `[dependencies]` 与 `vitro.lock`、零 `rustc` 默认打包后端（`--backend bundle`）与可选原生 AOT 编译（`--backend native`）、`target/debug` 与 `target/release` 构建目录布局、多文件 `import`/`pub` 模块系统、用户自定义泛型（`<T>`）、一等公民 `Fn` 闭包、控制流与不可达分析（`W3002`）、保留注释的规范格式化器、确定性沙箱 VM、带种子属性契约测试器、轨迹回放以及 AST 级语义编辑协议；底层自举编译器由 6 个纯 `std` Rust crate 实现（`edition = "2024"`，零外部依赖）。
+> **当前状态：Vitro 0.0.1** —— 提供完整的 Cargo 对齐独立工具链（18 个子命令）、`vitro.toml` `[dependencies]` 与 `vitro.lock`、零 `rustc` 默认打包后端（`--backend bundle`）与可选原生 AOT 编译（`--backend native`）、`target/debug` 与 `target/release` 构建目录布局、多文件 `import`/`pub` 模块系统、用户自定义泛型（`<T>`）、一等公民 `Fn` 闭包、多核结构化并发（`Task<T>`、`Channel<T>`、`task.parallel_map`、并发 `http.serve`）、控制流与不可达分析（`W3002`）、保留注释的规范格式化器、确定性沙箱 VM、带种子属性契约测试器、轨迹回放以及 AST 级语义编辑协议；底层自举编译器由 6 个纯 `std` Rust crate 实现（`edition = "2024"`，零外部依赖）。
 
 **Vitro** 是一门专为 AI Coding Agent 设计的后端与系统编程语言——核心追求**透明的局部可推理性、显式副作用、一等公民契约、毫秒级增量验证、确定性沙箱回放以及极速独立打包或原生编译**。
 
@@ -17,8 +17,8 @@
 
 ## 文档与实战教材
 
-- **[《Vitro 实战指南》（中文教程）](./docs/cookbook/README.md)** —— 共 11 章，涵盖基础语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程与标准库、打包与原生构建、`task_hub` 综合实战以及 [第 11 章：后端语言深度横评与实测基准报告](./docs/cookbook/11-backend-benchmark-comparison.md)。
-- **[Vitro 0.0.1 语言规范](./docs/spec-v2.md)** —— 完整定义 `0.0.1` 的多文件工程（`vitro.toml` `[dependencies]`、`vitro.lock`、`import`/`pub`）、泛型、闭包、控制流分析（`W3002`）、保留注释格式化、标准库与 18 个 Cargo 对齐 CLI 子命令。
+- **[《Vitro 实战指南》（中文教程）](./docs/cookbook/README.md)** —— 共 12 章，涵盖基础语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程与标准库、打包与原生构建、`task_hub` 综合实战、[第 11 章：后端语言深度横评与实测基准报告](./docs/cookbook/11-backend-benchmark-comparison.md) 与 [第 12 章：结构化并发、多核并行与消息通道](./docs/cookbook/12-concurrency.md)。
+- **[Vitro 0.0.1 语言规范](./docs/spec-v2.md)** —— 完整定义 `0.0.1` 的多文件工程（`vitro.toml` `[dependencies]`、`vitro.lock`、`import`/`pub`）、泛型、闭包、`Task<T>`/`Channel<T>`/`task.parallel_map` 并发原语、控制流分析（`W3002`）、保留注释格式化、标准库与 18 个 Cargo 对齐 CLI 子命令。
 - 历史版本规范：[Vitro v1.0 语言规范](./docs/spec-v1.md) | [Vitro v0.1 语言规范](./docs/spec-v0.md)。
 
 ---
@@ -196,22 +196,23 @@ flowchart LR
 
 ## 内建类型、纯函数与标准能力
 
-- **类型**：`Int`、`Float`、`Bool`、`String`、`Unit`、`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Range`、`Fn(P1, ...) -> R`
+- **类型**：`Int`、`Float`、`Bool`、`String`、`Unit`、`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Range`、`Fn(P1, ...) -> R`、`Task<T>`、`Channel<T>`
 - **纯函数与方法**：
   - `assert(cond, msg)`、`to_string(x)`、`min(a, b)`、`max(a, b)`、`parse_int(s)`
   - `String`：`+`、`.len()`、`.contains(s)`、`.starts_with(s)`、`.trim()`、`.to_upper()`、`.to_lower()`、`.split(sep)`、`.replace(from, to)`
   - `List<T>`：`xs[i]`、`.len()`、`.is_empty()`、`.get(i)`、`.push(v)`、`.map(f)`、`.filter(pred)`、`.fold(init, f)`、`.join(sep)`（限 `List<String>`）
   - `Map<K, V>`：`Map::new()`、`m[k]`、`.get(k)`、`.set(k, v)`、`.remove(k)`、`.contains_key(k)`、`.len()`
+  - `Task<T>` / `Channel<T>`：`task.join() -> Result<T, String>`、`Channel::new()`、`.send(v)`、`.recv()`、`.try_recv()`、`.close()`
 - **标准能力**（隐式内置注册，可被显式 `capability` 声明扩展或覆写）：
   - `io.println`（`io.write`）
   - `sys_clock.now_ms`（`clock.now`）
   - `fs.read_text`、`fs.exists`（`fs.read`），`fs.write_text`（`fs.write`）
   - `log.info`、`log.warn`（`log.write`）
   - `env.args`、`env.get`（`env.read`）
-  - `task.sleep_ms`（`clock.sleep`）
+  - `task.sleep_ms`（`clock.sleep`）、`task.spawn`、`task.parallel_map`（`task.spawn`）
   - `json.stringify_str`、`json.stringify_int`、`json.pair`、`json.object`、`json.parse_object`、`json.get_str`、`json.get_int`（纯函数，0 副作用）
   - `hash.sha256`（纯函数，0 副作用）
-  - `http.get`、`http.respond_once`、`http.serve(port, max_requests, handler)`（`net.http`）
+  - `http.get`、`http.respond_once`、`http.serve(port, max_requests, handler)`（每连接独立 OS 线程并发处理，`net.http`）
 
 ---
 
@@ -233,6 +234,7 @@ vitro/
 │   ├── ledger.vt                     # 账本转账示例（Result、契约、Mock 与单元测试）
 │   ├── rate_limit.vt                 # 滑动窗口限流器示例（clock/kv 能力、Mock 与测试）
 │   ├── kv_store.vt                   # WAL 日志 KV 状态机示例（枚举穷尽匹配、Mock 与测试）
+│   ├── concurrent_pipeline.vt        # 多核并发管线示例（`task.parallel_map`、`task.spawn`、`Channel<T>`）
 │   └── task_hub/                     # 旗舰多文件工程示例（vitro.toml + models/store/service/main）
 └── crates/
     ├── vitro-syntax/                 # 词法分析器、Span 行列索引、AST、解析器与保留注释格式化器
@@ -243,4 +245,4 @@ vitro/
     └── vitro-cli/                    # 独立 Cargo 对齐 `vitro` CLI（18 个子命令 + `__exec` Bundle 执行器）
 ```
 
-详细文档参见 [docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt) 与 [README.md](./README.md)。
+详细文档参见 [docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt) 与 [README.md](./README.md)。

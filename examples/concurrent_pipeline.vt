@@ -1,0 +1,137 @@
+module demo::concurrent_pipeline
+
+struct BatchSummary {
+  mapped: List<Int>,
+  stream_sum: Int,
+  worker_tag: String,
+}
+
+fn transform_item(x: Int) -> Int {
+  x * 10 + 1
+}
+
+fn run_fanout_channel(
+  items: List<Int>,
+) -> Result<Int, String>
+  effects [task.spawn]
+{
+  let ch: Channel<Int> = Channel::new()
+  // Empty channel returns None on non-blocking try_recv.
+  let empty_peek = match ch.try_recv() {
+    Some(_) => false,
+    None => true,
+  }
+  assert(empty_peek, "empty channel try_recv should return None")
+  // Round-trip a warmup message before spawning producer/consumer workers.
+  ch.send(100)?
+  let warmup = match ch.try_recv() {
+    Some(v) => v,
+    None => 0,
+  }
+  assert(warmup == 100, "try_recv should drain buffered warmup item")
+  let half = items.len() / 2
+  let mut left_items: List<Int> = []
+  let mut right_items: List<Int> = []
+  for i in 0..items.len() {
+    if i < half {
+      left_items = left_items.push(items[i])
+    } else {
+      right_items = right_items.push(items[i])
+    }
+  }
+  let p1 = task.spawn(|| {
+    for item in left_items {
+      let _ = ch.send(item)
+    }
+    left_items.len()
+  })
+  let p2 = task.spawn(|| {
+    for item in right_items {
+      let _ = ch.send(item)
+    }
+    right_items.len()
+  })
+  let consumer = task.spawn(|| {
+    let mut total = 0
+    let mut running = true
+    while running {
+      match ch.recv() {
+        Some(v) => {
+          total = total + v
+        },
+        None => {
+          running = false
+        },
+      }
+    }
+    total
+  })
+  let sent1 = p1.join()?
+  let sent2 = p2.join()?
+  assert(sent1 + sent2 == items.len(), "both producers sent all items")
+  ch.close()
+  let closed_send_failed = match ch.send(-1) {
+    Ok(_) => false,
+    Err(msg) => msg.contains("closed"),
+  }
+  assert(closed_send_failed, "send on closed channel must fail")
+  let total = consumer.join()?
+  let drained_recv = match ch.recv() {
+    Some(_) => false,
+    None => true,
+  }
+  let drained_try = match ch.try_recv() {
+    Some(_) => false,
+    None => true,
+  }
+  assert(drained_recv && drained_try, "closed channel stays empty after drain")
+  Ok(total)
+}
+
+fn run_pipeline(
+  inputs: List<Int>,
+) -> Result<BatchSummary, String>
+  effects [task.spawn]
+{
+  let worker: Task<String> = task.spawn(|| {
+    "worker-ok"
+  })
+  let scale = 10
+  let mapped = task.parallel_map(inputs, |x| x * scale + 1)
+  let stream_sum = run_fanout_channel(mapped)?
+  let worker_tag = worker.join()?
+  Ok(BatchSummary {
+    mapped: mapped,
+    stream_sum: stream_sum,
+    worker_tag: worker_tag,
+  })
+}
+
+fn main() -> Result<Unit, String> effects [task.spawn, io.write] {
+  let summary = run_pipeline([1, 2, 3, 4, 5, 6])?
+  let rendered = summary.mapped.map(|n| to_string(n)).join(",")
+  io.println("mapped=" + rendered)
+  io.println("stream_sum=" + to_string(summary.stream_sum))
+  io.println("worker=" + summary.worker_tag)
+  Ok(())
+}
+
+test "task.parallel_map preserves order across items" {
+  let out = task.parallel_map([3, 1, 4, 1, 5, 9], transform_item)
+  assert(out == [31, 11, 41, 11, 51, 91], "parallel_map keeps exact input order")
+  let empty: List<Int> = []
+  assert(task.parallel_map(empty, transform_item).is_empty(), "empty list remains empty")
+}
+
+test "channel producer-consumer and task.spawn join work end to end" {
+  let summary = match run_pipeline([1, 2, 3, 4]) {
+    Ok(s) => s,
+    Err(msg) => {
+      assert(false, "pipeline failed: " + msg)
+      BatchSummary { mapped: [], stream_sum: 0, worker_tag: "" }
+    },
+  }
+  assert(summary.mapped == [11, 21, 31, 41], "mapped values match")
+  assert(summary.stream_sum == 104, "channel sum matches 11+21+31+41")
+  assert(summary.worker_tag == "worker-ok", "spawned worker returned tag")
+}

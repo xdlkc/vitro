@@ -1089,3 +1089,254 @@ fn main() -> Int effects [env.read, io.write] {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn channel_producer_consumer_across_spawned_workers_and_close_drain() {
+    let src = r#"
+module app::conc_channel
+
+fn main() -> Result<Int, String> effects [task.spawn, clock.sleep] {
+  let ch: Channel<Int> = Channel::new()
+  assert(ch.try_recv() == None, "empty channel try_recv returns None")
+
+  let direct_send = ch.send(5)
+  assert(direct_send == Ok(()), "direct send succeeds")
+  assert(ch.try_recv() == Some(5), "try_recv drains buffered value")
+  assert(ch.try_recv() == None, "channel empty again")
+
+  let p1 = task.spawn(|| {
+    let _ = ch.send(1)
+    task.sleep_ms(5)
+    let _ = ch.send(2)
+    let _ = ch.send(3)
+    3
+  })
+
+  let p2 = task.spawn(|| {
+    let _ = ch.send(10)
+    let _ = ch.send(20)
+    task.sleep_ms(5)
+    let _ = ch.send(30)
+    3
+  })
+
+  let consumer = task.spawn(|| {
+    let mut sum = 0
+    while true {
+      match ch.recv() {
+        Some(v) => {
+          sum = sum + v
+        }
+        None => break,
+      }
+    }
+    sum
+  })
+
+  let c1 = p1.join()?
+  let c2 = p2.join()?
+  assert(c1 == 3 && c2 == 3, "producers sent expected counts")
+
+  ch.close()
+  let after_close = ch.send(999)
+  assert(after_close == Err("channel closed"), "send on closed channel returns Err")
+
+  let total = consumer.join()?
+  assert(ch.recv() == None, "recv after close and drain returns None")
+  assert(ch.try_recv() == None, "try_recv after drain returns None")
+  Ok(total)
+}
+"#;
+
+    let diags = vitro_check::check_source("conc_channel.vt", src);
+    assert!(
+        diags.is_empty(),
+        "expected no check diagnostics, got: {diags:?}"
+    );
+
+    let module = parse_module(src).expect("should parse");
+    let report = run_main("conc_channel.vt", &module).expect("channel test runs");
+    assert_eq!(
+        report.return_value,
+        Value::Result(Ok(Box::new(Value::Int(66))))
+    );
+}
+
+#[test]
+fn task_spawn_join_success_error_and_double_join() {
+    let src = r#"
+module app::conc_task
+
+fn compute_answer() -> Int {
+  40 + 2
+}
+
+fn main() -> Result<Int, String> effects [task.spawn, io.write] {
+  let ok_task = task.spawn(|| {
+    io.println("from-worker")
+    21 * 2
+  })
+  let fn_task = task.spawn(compute_answer)
+
+  let v1 = ok_task.join()?
+  let v2 = fn_task.join()?
+  assert(v1 == 42 && v2 == 42, "both tasks returned 42")
+
+  let second_join = ok_task.join()
+  assert(second_join == Err("task already joined"), "double join returns Err")
+
+  let failing = task.spawn(|| {
+    assert(false, "worker-boom")
+    1
+  })
+  let fail_msg = match failing.join() {
+    Ok(_) => "unexpected-ok",
+    Err(msg) => msg,
+  }
+  assert(fail_msg.contains("worker-boom"), "worker runtime error propagates via join")
+
+  Ok(v1 + v2)
+}
+"#;
+
+    let diags = vitro_check::check_source("conc_task.vt", src);
+    assert!(
+        diags.is_empty(),
+        "expected no check diagnostics, got: {diags:?}"
+    );
+
+    let module = parse_module(src).expect("should parse");
+    let report = run_main("conc_task.vt", &module).expect("task spawn/join test runs");
+    assert_eq!(
+        report.return_value,
+        Value::Result(Ok(Box::new(Value::Int(84))))
+    );
+    assert_eq!(report.stdout, vec!["from-worker".to_string()]);
+}
+
+#[test]
+fn task_parallel_map_preserves_exact_order_and_propagates_errors() {
+    let src = r#"
+module app::conc_par_map
+
+fn transform(x: Int) -> Int effects [clock.sleep] {
+  if x < 5 {
+    task.sleep_ms(12)
+  }
+  x * 10 + 1
+}
+
+fn main() -> List<Int> effects [task.spawn, clock.sleep] {
+  let empty: List<Int> = task.parallel_map([], |x: Int| x + 1)
+  assert(empty.is_empty(), "empty parallel_map stays empty")
+
+  let items = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+  let factor = 2
+  let mapped = task.parallel_map(items, |x| {
+    if x % 3 == 0 {
+      task.sleep_ms(8)
+    }
+    x * factor + 1
+  })
+  let via_fn = task.parallel_map([1, 2, 3, 4, 5, 6], transform)
+  assert(
+    via_fn == [11, 21, 31, 41, 51, 61],
+    "parallel_map with fn ident preserves exact order"
+  )
+  mapped
+}
+"#;
+
+    let diags = vitro_check::check_source("conc_par_map.vt", src);
+    assert!(
+        diags.is_empty(),
+        "expected no check diagnostics, got: {diags:?}"
+    );
+
+    let module = parse_module(src).expect("should parse");
+    let report = run_main("conc_par_map.vt", &module).expect("parallel_map runs");
+    let expected: Vec<Value> = (1..=12).map(|x| Value::Int(x * 2 + 1)).collect();
+    assert_eq!(report.return_value, Value::List(expected));
+
+    let err_src = r#"
+module app::conc_par_map_err
+
+fn main() -> List<Int> effects [task.spawn] {
+  task.parallel_map([1, 2, 3, 4], |x| {
+    if x == 3 {
+      10 / 0
+    } else {
+      x
+    }
+  })
+}
+"#;
+    let err_diags = vitro_check::check_source("conc_par_map_err.vt", err_src);
+    assert!(
+        err_diags.is_empty(),
+        "expected no check diagnostics, got: {err_diags:?}"
+    );
+    let err_mod = parse_module(err_src).expect("should parse");
+    let err = run_main("conc_par_map_err.vt", &err_mod).unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::DivisionByZero);
+}
+
+#[test]
+fn concurrent_http_serve_handles_simultaneous_connections() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let src = format!(
+        r#"
+module app::conc_http
+
+fn main() -> Result<String, String> effects [net.http, task.spawn, clock.sleep] {{
+  let gate: Channel<Int> = Channel::new()
+  let srv = task.spawn(|| {{
+    http.serve({port}, 3, |method, path| {{
+      if path == "/slow" {{
+        let _ = gate.recv()
+        "slow:" + method
+      }} else if path == "/unblock" {{
+        let _ = gate.send(1)
+        "unblock:" + method
+      }} else {{
+        "fast:" + path
+      }}
+    }})
+  }})
+
+  task.sleep_ms(40)
+
+  let slow_client = task.spawn(|| http.get("http://127.0.0.1:{port}/slow"))
+  task.sleep_ms(25)
+
+  let fast_resp = http.get("http://127.0.0.1:{port}/fast")?
+  let unblock_resp = http.get("http://127.0.0.1:{port}/unblock")?
+  let slow_inner = slow_client.join()?
+  let slow_resp = slow_inner?
+  let srv_inner = srv.join()?
+  let served = srv_inner?
+
+  assert(served == 3, "served 3 requests")
+  Ok(fast_resp + "|" + unblock_resp + "|" + slow_resp)
+}}
+"#
+    );
+
+    let diags = vitro_check::check_source("conc_http.vt", &src);
+    assert!(
+        diags.is_empty(),
+        "expected no check diagnostics, got: {diags:?}"
+    );
+
+    let module = parse_module(&src).expect("should parse");
+    let report = run_main("conc_http.vt", &module).expect("concurrent http.serve runs");
+    assert_eq!(
+        report.return_value,
+        Value::Result(Ok(Box::new(Value::String(
+            "fast:/fast|unblock:GET|slow:GET".to_string()
+        ))))
+    );
+}

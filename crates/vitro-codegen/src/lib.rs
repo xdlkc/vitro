@@ -1092,4 +1092,312 @@ fn main() -> Result<Unit, String> effects [io.write] {
             "[widget]:5:23"
         );
     }
+
+    #[test]
+    fn compiles_and_runs_task_spawn_channel_producer_consumer_and_join() {
+        let src = r#"
+module demo::concurrency_spawn_channel
+
+struct HandlePair {
+  worker: Task<Int>,
+  ch: Channel<Int>,
+}
+
+fn main() -> Result<Unit, String> effects [task.spawn, clock.sleep, io.write] {
+  let ch: Channel<Int> = Channel::new()
+  let empty_peek = ch.try_recv()
+  assert(
+    match empty_peek {
+      Some(_) => false,
+      None => true,
+    },
+    "empty channel try_recv should be None"
+  )
+
+  let ch_inferred = Channel::new()
+  ch_inferred.send("ready")?
+  let peeked = match ch_inferred.try_recv() {
+    Some(s) => s,
+    None => "missing",
+  }
+  assert(peeked == "ready", "inferred channel try_recv")
+  ch_inferred.close()
+  let send_closed = ch_inferred.send("late")
+  assert(
+    match send_closed {
+      Ok(_) => false,
+      Err(_) => true,
+    },
+    "send on closed channel must error"
+  )
+
+  let p1 = task.spawn(|| {
+    let mut i = 1
+    while i <= 5 {
+      let _ = ch.send(i)
+      i = i + 1
+    }
+    5
+  })
+  let p2 = task.spawn(|| {
+    task.sleep_ms(5)
+    let mut i = 6
+    while i <= 10 {
+      let _ = ch.send(i)
+      i = i + 1
+    }
+    5
+  })
+
+  let consumer = task.spawn(|| {
+    let mut sum = 0
+    let mut running = true
+    while running {
+      match ch.recv() {
+        Some(v) => {
+          sum = sum + v
+        },
+        None => {
+          running = false
+        },
+      }
+    }
+    sum
+  })
+
+  let c1 = p1.join()?
+  let c2 = p2.join()?
+  ch.close()
+  let total = consumer.join()?
+  assert(c1 == 5 && c2 == 5, "producer counts")
+  assert(total == 55, "consumer received all 1..=10")
+
+  let double_join = match p1.join() {
+    Ok(_) => "unexpected_ok",
+    Err(msg) => msg,
+  }
+  assert(double_join == "task already joined", "double join message")
+
+  let panic_task = task.spawn(|| {
+    assert(false, "worker_boom")
+    1
+  })
+  let panic_err = match panic_task.join() {
+    Ok(_) => "no_err",
+    Err(e) => e,
+  }
+  assert(panic_err.contains("worker_boom"), "panic converted to Err")
+
+  let dummy_t = task.spawn(|| 99)
+  let pair1 = HandlePair { worker: dummy_t, ch: ch }
+  let pair2 = pair1
+  assert(pair1 == pair2, "struct with Task and Channel supports PartialEq")
+  let dummy_val = pair1.worker.join()?
+
+  io.println("spawn_ok:" + to_string(total) + ":" + to_string(dummy_val) + ":" + peeked)
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "conc_spawn_channel");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "spawn_ok:55:99:ready"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_task_parallel_map_ordering_and_generics() {
+        let src = r#"
+module demo::concurrency_pmap
+
+fn par_apply<T, R>(xs: List<T>, f: Fn(T) -> R) -> List<R> effects [task.spawn] {
+  task.parallel_map(xs, f)
+}
+
+fn square(n: Int) -> Int {
+  n * n
+}
+
+fn main() -> Result<Unit, String> effects [task.spawn, clock.sleep, io.write] {
+  let empty: List<Int> = []
+  let empty_out = task.parallel_map(empty, square)
+  assert(empty_out.len() == 0, "empty parallel_map")
+
+  let single = task.parallel_map([7], square)
+  assert(single.len() == 1 && single[0] == 49, "single parallel_map")
+
+  let mut inputs: List<Int> = []
+  for i in 0..16 {
+    inputs = inputs.push(i)
+  }
+
+  let scale = 10
+  let ordered = task.parallel_map(inputs, |idx| {
+    task.sleep_ms((16 - idx) * 2)
+    idx * scale + 1
+  })
+  assert(ordered.len() == 16, "ordered len")
+  for i in 0..16 {
+    assert(ordered[i] == i * 10 + 1, "exact original index order")
+  }
+
+  let generic_mapped = par_apply([2, 3, 4], square)
+  let joined = generic_mapped.map(|v| to_string(v)).join(",")
+  io.println(joined + "|" + to_string(ordered[15]))
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "conc_pmap");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "4,9,16|151");
+    }
+
+    #[test]
+    fn compiles_and_runs_concurrent_http_serve_simultaneous_requests() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        let src = format!(
+            r#"
+module demo::http_serve_concurrent
+
+fn main() -> Result<Unit, String> effects [net.http, io.write] {{
+  let req_ch: Channel<String> = Channel::new()
+  let ack_ch: Channel<String> = Channel::new()
+  let count = http.serve({port}, 4, |method, path| {{
+    match path {{
+      "/first" => {{
+        let _ = req_ch.send("ping")
+        let ack = match ack_ch.recv() {{
+          Some(v) => v,
+          None => "closed",
+        }}
+        method + ":" + path + ":" + ack
+      }},
+      "/second" => {{
+        let msg = match req_ch.recv() {{
+          Some(v) => v,
+          None => "closed",
+        }}
+        let _ = ack_ch.send("pong")
+        method + ":" + path + ":" + msg
+      }},
+      other => method + ":" + other,
+    }}
+  }})?
+  io.println("handled=" + to_string(count))
+  Ok(())
+}}
+"#
+        );
+        let diags = check_source("http_serve_concurrent.vt", &src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let module = parse_module(&src).expect("parse");
+        let bin_path = unique_test_path("http_serve_concurrent");
+        let _bin_guard = TempFileGuard {
+            path: bin_path.clone(),
+        };
+        build_native_binary(&module, &bin_path).expect("build concurrent http.serve binary");
+
+        let child = Command::new(&bin_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn server binary");
+
+        let send_request = |path: &'static str| {
+            thread::spawn(move || {
+                for _ in 0..250 {
+                    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        stream.write_all(req.as_bytes()).expect("write req");
+                        let mut buf = String::new();
+                        stream.read_to_string(&mut buf).expect("read resp");
+                        return buf;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                panic!("failed to connect for {path}");
+            })
+        };
+
+        let h1 = send_request("/first");
+        let h2 = send_request("/second");
+        let h3 = send_request("/third");
+        let h4 = send_request("/fourth");
+
+        let r1 = h1.join().expect("client 1");
+        let r2 = h2.join().expect("client 2");
+        let r3 = h3.join().expect("client 3");
+        let r4 = h4.join().expect("client 4");
+
+        let out = child.wait_with_output().expect("wait server");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(r1.ends_with("GET:/first:pong"), "r1: {r1}");
+        assert!(r2.ends_with("GET:/second:ping"), "r2: {r2}");
+        assert!(r3.ends_with("GET:/third"), "r3: {r3}");
+        assert!(r4.ends_with("GET:/fourth"), "r4: {r4}");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "handled=4");
+    }
+
+    #[test]
+    fn concurrency_module_and_shadowed_task_compile_warning_free() {
+        let conc_src = r#"
+module demo::conc_warn_free
+
+pub fn run(xs: List<Int>) -> Result<Int, String> effects [task.spawn] {
+  let ch: Channel<Int> = Channel::new()
+  let t = task.spawn(|| {
+    let _ = ch.send(42)
+    ch.close()
+    1
+  })
+  let mapped = task.parallel_map(xs, |x| x + 1)
+  let first = match ch.recv() {
+    Some(v) => v,
+    None => 0,
+  }
+  let j = t.join()?
+  Ok(first + j + mapped.len())
+}
+"#;
+        compile_rlib_no_warnings(conc_src, "conc_warn_free");
+
+        let shadowed_src = r#"
+module demo::shadowed_task
+
+pub struct Task {
+  id: Int,
+  label: String,
+}
+
+pub fn make_task(id: Int) -> Task {
+  Task { id: id, label: "ok" }
+}
+"#;
+        compile_rlib_no_warnings(shadowed_src, "shadowed_task");
+    }
 }

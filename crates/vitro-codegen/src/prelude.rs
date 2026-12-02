@@ -10,9 +10,13 @@ pub const PRELUDE_HEADER: &str = r#"#![allow(
     non_camel_case_types
 )]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub trait VitroLen {
@@ -140,11 +144,17 @@ pub fn __vt_list_push<T: Clone>(list: &[T], item: T) -> Vec<T> {
     out
 }
 
-pub fn __vt_list_map<T: Clone, U>(list: &[T], f: std::rc::Rc<dyn Fn(T) -> U>) -> Vec<U> {
+pub fn __vt_list_map<T: Clone, U>(
+    list: &[T],
+    f: std::sync::Arc<dyn Fn(T) -> U + Send + Sync>,
+) -> Vec<U> {
     list.iter().cloned().map(|item| f(item)).collect()
 }
 
-pub fn __vt_list_filter<T: Clone>(list: &[T], f: std::rc::Rc<dyn Fn(T) -> bool>) -> Vec<T> {
+pub fn __vt_list_filter<T: Clone>(
+    list: &[T],
+    f: std::sync::Arc<dyn Fn(T) -> bool + Send + Sync>,
+) -> Vec<T> {
     list.iter()
         .filter(|item| f((*item).clone()))
         .cloned()
@@ -154,9 +164,171 @@ pub fn __vt_list_filter<T: Clone>(list: &[T], f: std::rc::Rc<dyn Fn(T) -> bool>)
 pub fn __vt_list_fold<T: Clone, U>(
     list: &[T],
     init: U,
-    f: std::rc::Rc<dyn Fn(U, T) -> U>,
+    f: std::sync::Arc<dyn Fn(U, T) -> U + Send + Sync>,
 ) -> U {
     list.iter().cloned().fold(init, |acc, item| f(acc, item))
+}
+
+static __VITRO_NEXT_TASK_ID: AtomicU64 = AtomicU64::new(1);
+static __VITRO_NEXT_CHANNEL_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn __vitro_panic_payload_to_string(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        format!("task panicked: {}", s)
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        format!("task panicked: {}", s)
+    } else {
+        "task panicked".to_string()
+    }
+}
+
+pub struct VitroTask<T> {
+    id: u64,
+    handle: Arc<Mutex<Option<JoinHandle<Result<T, String>>>>>,
+}
+
+impl<T> Clone for VitroTask<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            handle: Arc::clone(&self.handle),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for VitroTask<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VitroTask")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl<T> PartialEq for VitroTask<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T> VitroTask<T> {
+    pub(crate) fn __from_handle(handle: JoinHandle<Result<T, String>>) -> Self {
+        Self {
+            id: __VITRO_NEXT_TASK_ID.fetch_add(1, Ordering::Relaxed),
+            handle: Arc::new(Mutex::new(Some(handle))),
+        }
+    }
+
+    pub fn join(&self) -> Result<T, String> {
+        let handle = {
+            let mut guard = self
+                .handle
+                .lock()
+                .map_err(|_| "task handle mutex poisoned".to_string())?;
+            guard.take()
+        };
+        match handle {
+            Some(h) => match h.join() {
+                Ok(res) => res,
+                Err(payload) => Err(__vitro_panic_payload_to_string(payload)),
+            },
+            None => Err("task already joined".to_string()),
+        }
+    }
+}
+
+struct VitroChannelState<T> {
+    queue: VecDeque<T>,
+    closed: bool,
+}
+
+pub struct VitroChannel<T> {
+    id: u64,
+    inner: Arc<(Mutex<VitroChannelState<T>>, Condvar)>,
+}
+
+impl<T> Clone for VitroChannel<T> {
+    fn clone(&self) -> Self {
+        Self {
+            id: self.id,
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T> std::fmt::Debug for VitroChannel<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VitroChannel")
+            .field("id", &self.id)
+            .finish()
+    }
+}
+
+impl<T> PartialEq for VitroChannel<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl<T> Default for VitroChannel<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> VitroChannel<T> {
+    pub fn new() -> Self {
+        Self {
+            id: __VITRO_NEXT_CHANNEL_ID.fetch_add(1, Ordering::Relaxed),
+            inner: Arc::new((
+                Mutex::new(VitroChannelState {
+                    queue: VecDeque::new(),
+                    closed: false,
+                }),
+                Condvar::new(),
+            )),
+        }
+    }
+
+    pub fn send(&self, val: T) -> Result<(), String> {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock
+            .lock()
+            .map_err(|_| "channel mutex poisoned".to_string())?;
+        if state.closed {
+            return Err("cannot send on closed channel".to_string());
+        }
+        state.queue.push_back(val);
+        cv.notify_one();
+        Ok(())
+    }
+
+    pub fn recv(&self) -> Option<T> {
+        let (lock, cv) = &*self.inner;
+        let mut state = lock.lock().ok()?;
+        loop {
+            if let Some(val) = state.queue.pop_front() {
+                return Some(val);
+            }
+            if state.closed {
+                return None;
+            }
+            state = cv.wait(state).ok()?;
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<T> {
+        let (lock, _) = &*self.inner;
+        let mut state = lock.lock().ok()?;
+        state.queue.pop_front()
+    }
+
+    pub fn close(&self) {
+        let (lock, cv) = &*self.inner;
+        if let Ok(mut state) = lock.lock() {
+            state.closed = true;
+            cv.notify_all();
+        }
+    }
 }
 
 pub fn __vt_list_join(list: &[String], sep: String) -> String {
@@ -201,7 +373,7 @@ pub fn builtin_capability_methods(cap: &str) -> Option<&'static [&'static str]> 
         "http" => Some(&["get", "respond_once", "serve"]),
         "env" => Some(&["args", "get"]),
         "hash" => Some(&["sha256"]),
-        "task" => Some(&["sleep_ms"]),
+        "task" => Some(&["sleep_ms", "spawn", "parallel_map"]),
         _ => None,
     }
 }
@@ -676,10 +848,49 @@ pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result
         let first_line = req_text.lines().next().unwrap_or("").trim().to_string();
         Ok(first_line)
     }
+    fn handle_connection(
+        mut stream: TcpStream,
+        handler: &(dyn Fn(String, String) -> String + Send + Sync),
+    ) -> Result<(), String> {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut buf = [0u8; 4096];
+        let mut req = Vec::new();
+        loop {
+            match stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    req.extend_from_slice(&buf[..n]);
+                    if req.windows(4).any(|w| w == b"\r\n\r\n")
+                        || req.windows(2).any(|w| w == b"\n\n")
+                        || req.len() >= 65536
+                    {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let req_text = String::from_utf8_lossy(&req);
+        let first_line = req_text.lines().next().unwrap_or("").trim();
+        let mut parts = first_line.split_whitespace();
+        let method = parts.next().unwrap_or("GET").to_string();
+        let path = parts.next().unwrap_or("/").to_string();
+        let body = handler(method, path);
+        let resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(resp.as_bytes())
+            .map_err(|e| e.to_string())?;
+        stream.flush().map_err(|e| e.to_string())?;
+        Ok(())
+    }
     pub fn serve(
         port: i64,
         max_requests: i64,
-        handler: std::rc::Rc<dyn Fn(String, String) -> String>,
+        handler: std::sync::Arc<dyn Fn(String, String) -> String + Send + Sync>,
     ) -> Result<i64, String> {
         if !(1..=65535).contains(&port) {
             return Err(format!("invalid port: {}", port));
@@ -689,42 +900,37 @@ pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result
         }
         let listener =
             TcpListener::bind(format!("127.0.0.1:{}", port)).map_err(|e| e.to_string())?;
-        let mut handled: i64 = 0;
-        for _ in 0..max_requests {
-            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-            let mut buf = [0u8; 4096];
-            let mut req = Vec::new();
-            loop {
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        req.extend_from_slice(&buf[..n]);
-                        if req.windows(4).any(|w| w == b"\r\n\r\n")
-                            || req.windows(2).any(|w| w == b"\n\n")
-                            || req.len() >= 65536
-                        {
-                            break;
-                        }
+        if max_requests == 0 {
+            return Ok(0);
+        }
+        let handler_ref = &*handler;
+        let results: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(max_requests as usize);
+            for _ in 0..max_requests {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        handles.push(s.spawn(move || handle_connection(stream, handler_ref)));
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        for h in handles {
+                            let _ = h.join();
+                        }
+                        return Err(e.to_string());
+                    }
                 }
             }
-            let req_text = String::from_utf8_lossy(&req);
-            let first_line = req_text.lines().next().unwrap_or("").trim();
-            let mut parts = first_line.split_whitespace();
-            let method = parts.next().unwrap_or("GET").to_string();
-            let path = parts.next().unwrap_or("/").to_string();
-            let body = handler(method, path);
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                body.len(),
-                body
-            );
-            stream
-                .write_all(resp.as_bytes())
-                .map_err(|e| e.to_string())?;
-            stream.flush().map_err(|e| e.to_string())?;
+            let mut out = Vec::with_capacity(handles.len());
+            for h in handles {
+                match h.join() {
+                    Ok(res) => out.push(res),
+                    Err(payload) => out.push(Err(__vitro_panic_payload_to_string(payload))),
+                }
+            }
+            Ok(out)
+        })?;
+        let mut handled: i64 = 0;
+        for res in results {
+            res?;
             handled += 1;
         }
         Ok(handled)
@@ -817,4 +1023,73 @@ pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
         if ms > 0 {
             std::thread::sleep(Duration::from_millis(ms as u64));
         }
+    }
+    pub fn spawn<T: Send + 'static>(
+        f: std::sync::Arc<dyn Fn() -> T + Send + Sync>,
+    ) -> VitroTask<T> {
+        let handle = std::thread::spawn(move || {
+            match catch_unwind(AssertUnwindSafe(|| f())) {
+                Ok(val) => Ok(val),
+                Err(payload) => Err(__vitro_panic_payload_to_string(payload)),
+            }
+        });
+        VitroTask::__from_handle(handle)
+    }
+    pub fn parallel_map<T: Clone + Send + Sync + 'static, R: Send + 'static>(
+        items: Vec<T>,
+        f: std::sync::Arc<dyn Fn(T) -> R + Send + Sync>,
+    ) -> Vec<R> {
+        let len = items.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        if len == 1 {
+            return vec![f(items.into_iter().next().unwrap())];
+        }
+        let max_threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .max(1);
+        let worker_count = len.min(max_threads);
+        if worker_count <= 1 {
+            return items.into_iter().map(|item| f(item)).collect();
+        }
+        let next_idx = AtomicUsize::new(0);
+        let items_ref = &items;
+        let f_ref = &f;
+        let worker_chunks: Vec<Vec<(usize, R)>> = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(worker_count);
+            for _ in 0..worker_count {
+                handles.push(s.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                        if idx >= len {
+                            break;
+                        }
+                        let res = f_ref(items_ref[idx].clone());
+                        local.push((idx, res));
+                    }
+                    local
+                }));
+            }
+            let mut all = Vec::with_capacity(worker_count);
+            for h in handles {
+                match h.join() {
+                    Ok(chunk) => all.push(chunk),
+                    Err(payload) => std::panic::resume_unwind(payload),
+                }
+            }
+            all
+        });
+        let mut slots: Vec<Option<R>> = (0..len).map(|_| None).collect();
+        for chunk in worker_chunks {
+            for (idx, val) in chunk {
+                slots[idx] = Some(val);
+            }
+        }
+        slots
+            .into_iter()
+            .map(|slot| slot.expect("parallel_map slot populated"))
+            .collect()
     }"#;
