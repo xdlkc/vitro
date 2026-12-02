@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
-use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use vitro_check::LoadedProgram;
@@ -215,7 +214,7 @@ impl Program {
                 let Item::Import(imp) = item else {
                     continue;
                 };
-                let Some(target_idx) = resolve_loaded_import_index(loaded, idx, &imp.path) else {
+                let Some(target_idx) = loaded.resolve_import_index(idx, &imp.path) else {
                     continue;
                 };
                 deps[idx].push(target_idx);
@@ -481,139 +480,6 @@ fn topo_order(n: usize, deps: &[Vec<usize>]) -> Vec<usize> {
     order
 }
 
-fn resolve_loaded_import_index(
-    program: &LoadedProgram,
-    importer_idx: usize,
-    import_path: &[String],
-) -> Option<usize> {
-    if import_path.is_empty() {
-        return None;
-    }
-
-    let mut roots = Vec::new();
-    if program.manifest.is_some() {
-        let src_dir = program.root_dir.join("src");
-        if src_dir.is_dir() {
-            roots.push(src_dir);
-        }
-    }
-    if let Some(entry) = program.modules.first() {
-        let entry_path = Path::new(&entry.file);
-        if let Some(parent) = entry_path.parent()
-            && !parent.as_os_str().is_empty()
-            && !roots.iter().any(|r| same_dir(r, parent))
-        {
-            roots.push(parent.to_path_buf());
-        }
-    }
-    if !roots.iter().any(|r| same_dir(r, &program.root_dir)) {
-        roots.push(program.root_dir.clone());
-    }
-
-    let importer_dir = program
-        .modules
-        .get(importer_idx)
-        .and_then(|m| Path::new(&m.file).parent())
-        .filter(|p| !p.as_os_str().is_empty());
-    if let Some(cur) = importer_dir
-        && !roots.iter().any(|r| same_dir(r, cur))
-    {
-        roots.push(cur.to_path_buf());
-    }
-
-    let entry_prefix = program.entry_module.first().map(String::as_str);
-    let mut candidate_slices: Vec<&[String]> = vec![import_path];
-    if let Some(m) = program.manifest.as_ref()
-        && import_path.len() > 1
-        && import_path[0] == m.name
-    {
-        candidate_slices.push(&import_path[1..]);
-    }
-    if let Some(prefix) = entry_prefix
-        && import_path.len() > 1
-        && import_path[0] == prefix
-        && program.manifest.as_ref().is_none_or(|m| m.name != prefix)
-    {
-        candidate_slices.push(&import_path[1..]);
-    }
-
-    for slice in candidate_slices {
-        for root in &roots {
-            if let Some(found) = check_slice_under_root(root, slice) {
-                let target_canon = canonical_or_raw(&found);
-                if let Some(idx) = program
-                    .modules
-                    .iter()
-                    .position(|m| canonical_or_raw(Path::new(&m.file)) == target_canon)
-                {
-                    return Some(idx);
-                }
-            }
-        }
-    }
-
-    if let Some(idx) = program.modules.iter().position(|m| m.path == import_path) {
-        return Some(idx);
-    }
-    if let Some(manifest) = &program.manifest
-        && import_path.len() > 1
-        && import_path[0] == manifest.name
-        && let Some(idx) = program
-            .modules
-            .iter()
-            .position(|m| m.path == import_path[1..])
-    {
-        return Some(idx);
-    }
-    if let Some(prefix) = entry_prefix
-        && import_path.len() > 1
-        && import_path[0] == prefix
-        && let Some(idx) = program
-            .modules
-            .iter()
-            .position(|m| m.path == import_path[1..])
-    {
-        return Some(idx);
-    }
-    None
-}
-
-fn check_slice_under_root(root: &Path, segments: &[String]) -> Option<PathBuf> {
-    if segments.is_empty() {
-        return None;
-    }
-    let mut file_candidate = root.to_path_buf();
-    for (idx, seg) in segments.iter().enumerate() {
-        if idx + 1 == segments.len() {
-            file_candidate.push(format!("{seg}.vt"));
-        } else {
-            file_candidate.push(seg);
-        }
-    }
-    if file_candidate.is_file() {
-        return Some(file_candidate);
-    }
-
-    let mut mod_candidate = root.to_path_buf();
-    for seg in segments {
-        mod_candidate.push(seg);
-    }
-    mod_candidate.push("mod.vt");
-    if mod_candidate.is_file() {
-        return Some(mod_candidate);
-    }
-
-    None
-}
-
-fn canonical_or_raw(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn same_dir(a: &Path, b: &Path) -> bool {
-    canonical_or_raw(a) == canonical_or_raw(b)
-}
-
 #[derive(Debug, Clone)]
 pub enum HostMode {
     Live,
@@ -635,6 +501,7 @@ pub struct Vm<'a> {
     pub current_module_idx: usize,
     pub mocks: HashMap<MockKey, MockEntry>,
     pub mode: HostMode,
+    pub prog_args: Option<Vec<String>>,
     pub stdout: Vec<String>,
     pub logs: Vec<LogEntry>,
     pub trace: Vec<CapabilityTraceEvent>,
@@ -653,6 +520,7 @@ impl<'a> Vm<'a> {
             current_module_idx: mod_idx,
             mocks: program.mocks_for_module(mod_idx),
             mode: HostMode::Live,
+            prog_args: None,
             stdout: Vec::new(),
             logs: Vec::new(),
             trace: Vec::new(),
@@ -675,12 +543,18 @@ impl<'a> Vm<'a> {
             current_module_idx: mod_idx,
             mocks: program.mocks_for_module(mod_idx),
             mode: HostMode::Replay { events, cursor: 0 },
+            prog_args: None,
             stdout: Vec::new(),
             logs: Vec::new(),
             trace: Vec::new(),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
         }
+    }
+
+    pub fn with_prog_args(mut self, prog_args: Option<Vec<String>>) -> Self {
+        self.prog_args = prog_args;
+        self
     }
 
     pub fn verify_replay_consumed(&self) -> Result<usize, RuntimeError> {
@@ -2764,7 +2638,10 @@ impl<'a> Vm<'a> {
             }
             ("env", "args") => {
                 expect_arity("env.args", 0, args.len(), span)?;
-                let items = std::env::args().map(Value::String).collect();
+                let items = match &self.prog_args {
+                    Some(injected) => injected.iter().cloned().map(Value::String).collect(),
+                    None => std::env::args().map(Value::String).collect(),
+                };
                 Ok(Value::List(items))
             }
             ("env", "get") => {

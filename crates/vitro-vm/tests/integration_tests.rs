@@ -8,8 +8,9 @@ use vitro_check::{check_program, load_program};
 use vitro_syntax::parse_module;
 use vitro_vm::json::parse_json;
 use vitro_vm::{
-    RuntimeErrorKind, TestKind, Value, replay_program_trace, replay_trace, run_function,
-    run_main, run_program_main, run_program_tests, run_tests,
+    BUNDLE_MARKER, RuntimeErrorKind, TestKind, Value, build_bundle_executable, exec_bundle_file,
+    replay_program_trace, replay_trace, run_function, run_main, run_program_main,
+    run_program_main_with_args, run_program_tests, run_tests,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -989,6 +990,102 @@ fn main() -> Int {
     bad_loaded.modules[0].module = parse_module(bad_main).unwrap();
     let err = run_program_main(&bad_loaded).unwrap_err();
     assert_eq!(err.kind, RuntimeErrorKind::RefinementViolation);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bundle_build_and_exec_supports_deps_and_prog_args() {
+    let dir = unique_temp_dir("bundle");
+    let dep_dir = dir.join("dep_math");
+    let app_dir = dir.join("app");
+    fs::create_dir_all(dep_dir.join("src")).unwrap();
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+
+    fs::write(
+        dep_dir.join("vitro.toml"),
+        "[package]\nname = \"dep_math\"\nversion = \"0.0.1\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep_dir.join("src/lib.vt"),
+        "module dep_math\npub fn add_bonus(x: Int) -> Int { x + 40 }\n",
+    )
+    .unwrap();
+
+    fs::write(
+        app_dir.join("vitro.toml"),
+        "[package]\nname = \"bundle_app\"\n\n[dependencies]\ndep_math = { path = \"../dep_math\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.vt"),
+        r#"module main
+
+import dep_math
+
+fn main() -> Int effects [env.read, io.write] {
+  let args = env.args()
+  io.println("argc=" + to_string(args.len()))
+  if args.len() > 0 {
+    io.println("arg0=" + args[0])
+  }
+  dep_math::add_bonus(args.len())
+}
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_program(&app_dir).expect("app with dep loads");
+    let check_rep = check_program(&loaded);
+    assert!(
+        check_rep.is_ok() && check_rep.diagnostics.is_empty(),
+        "expected 0 diagnostics, got:\n{}",
+        check_rep.to_human()
+    );
+
+    // Direct run_program_main_with_args injects env.args()
+    let direct = run_program_main_with_args(&loaded, Some(vec!["hello".into()]))
+        .expect("run_program_main_with_args succeeds");
+    assert_eq!(direct.return_value, Value::Int(41));
+    assert_eq!(direct.stdout, vec!["argc=1".to_string(), "arg0=hello".to_string()]);
+
+    let debug_bundle = dir.join("dist/bundle_debug");
+    let release_bundle = dir.join("dist/bundle_release");
+    let debug_rep = build_bundle_executable(&loaded, &debug_bundle, false).expect("debug bundle builds");
+    let release_rep =
+        build_bundle_executable(&loaded, &release_bundle, true).expect("release bundle builds");
+    assert_eq!(debug_rep.modules_bundled, 2);
+    assert_eq!(release_rep.modules_bundled, 2);
+    assert!(release_rep.bundle_bytes <= debug_rep.bundle_bytes);
+
+    let bundle_text = fs::read_to_string(&release_bundle).expect("read bundle file");
+    assert!(bundle_text.starts_with("#!/bin/sh\n"));
+    assert!(bundle_text.contains(BUNDLE_MARKER));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&release_bundle).unwrap().permissions().mode();
+        assert_ne!(mode & 0o111, 0, "bundle should have executable bit set");
+    }
+
+    // Remove original sources before executing the bundle to confirm zero-disk-source self-containment
+    fs::remove_dir_all(&app_dir).unwrap();
+    fs::remove_dir_all(&dep_dir).unwrap();
+
+    let exec_rep = exec_bundle_file(&release_bundle, &["alpha".into(), "beta".into()])
+        .expect("exec_bundle_file succeeds");
+    assert_eq!(exec_rep.return_value, Value::Int(42));
+    assert_eq!(
+        exec_rep.stdout,
+        vec!["argc=2".to_string(), "arg0=alpha".to_string()]
+    );
+
+    let bad_bundle = dir.join("dist/not_a_bundle");
+    fs::write(&bad_bundle, "#!/bin/sh\necho hi\n").unwrap();
+    let bad_err = exec_bundle_file(&bad_bundle, &[]).expect_err("missing marker must error");
+    assert_eq!(bad_err.kind, RuntimeErrorKind::ParseError);
 
     let _ = fs::remove_dir_all(&dir);
 }

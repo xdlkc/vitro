@@ -63,7 +63,7 @@ fn bad() -> Int {
 
 ### 控制流分析：全路径返回与不可达警告（`W3002`）
 
-Vitro v2 的静态检查器引入了严谨的控制流分析（CFA）：
+Vitro `0.0.1` 的静态检查器提供了严谨的控制流分析（CFA）：
 
 1. **全路径确定返回（`E2003`）**：如果函数声明了非 `Unit` 返回类型，编译器会验证**每一条可达控制路径**是否都能给出返回值。例如只有 `if` 没有 `else` 且末尾没有尾表达式，或者仅在 `while cond { return 1 }` 里写返回（因为循环可能一次都不执行），都会触发 `E2003`。
 2. **不可达代码检测（`W3002`）**：如果在 `return`、`break`、`continue` 或双分支都显式 `return` 的 `if / else` 之后继续编写语句或尾表达式，编译器会发出 `warning[W3002]` 提醒清理死代码。
@@ -105,7 +105,7 @@ Vitro 提供一组零副作用的全局纯函数与内建集合方法，它们�
 - `.len() -> Int`：返回字节长度。
 - `.contains(s: String) -> Bool` / `.starts_with(s: String) -> Bool`：子串与前缀判断。
 - `.trim() -> String` / `.to_upper() -> String` / `.to_lower() -> String`：空白裁剪与大小写转换。
-- `.split(sep: String) -> List<String>` / `.replace(from: String, to: String) -> String`（v2 新增）：按分隔符切分或全量替换子串。
+- `.split(sep: String) -> List<String>` / `.replace(from: String, to: String) -> String`：按分隔符切分或全量替换子串。
 
 ### `List<T>` 与 `Map<K, V>`
 
@@ -113,7 +113,7 @@ Vitro 提供一组零副作用的全局纯函数与内建集合方法，它们�
   - `xs[i]`：下标访问返回 `T`（越界会在运行时报错）。
   - `.get(i: Int) -> Option<T>`：安全下标访问，越界时返回 `None`。
   - `.len() -> Int`、`.is_empty() -> Bool`、`.push(v: T) -> List<T>`。
-  - v2 高阶方法 `.map(...)`、`.filter(...)`、`.fold(...)` 与字符串专用 `.join(sep)` 将在第 4 章详细展开。
+  - 高阶方法 `.map(...)`、`.filter(...)`、`.fold(...)` 与字符串专用 `.join(sep)` 将在第 4 章详细展开。
 - **`Map<K, V>`**：
   - `Map::new() -> Map<K, V>`：创建空映射。
   - `m[k]` 或 `.get(k: K) -> Option<V>`：查找键对应的值（不抛异常，缺失返回 `None`）。

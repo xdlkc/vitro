@@ -1,34 +1,47 @@
-# 第 9 章：原生 AOT 编译、格式化与 Agent 语义编辑
+# 第 9 章：Bundle 与原生构建、文档生成与 Agent 语义编辑
 
-在体外沙箱（VM）完成所有单元测试、属性模糊测试和轨迹回放之后，Vitro 提供了一条无缝衔接**生产级原生可执行文件构建**与 **AI Coding Agent 自动化重构闭环**的工具链。本章讲解 `vitro build` 原生编译原理、保留注释的规范格式化 `vitro fmt`，以及 `vitro query` + `vitro edit` 语义编辑流水线。
+在体外沙箱（VM）完成所有单元测试、属性模糊测试和轨迹回放之后，Vitro 提供了一条无缝衔接**零 `rustc` 独立打包构建 / 可选原生 AOT 编译**与 **AI Coding Agent 自动化重构闭环**的工具链。本章讲解 `vitro build`（`--backend bundle` 与 `--backend native`）、`vitro install`/`clean`、`vitro doc`、保留注释的规范格式化 `vitro fmt`，以及 `vitro query` + `vitro edit` 语义编辑流水线。
 
 ---
 
-## 9.1 原生 AOT 编译：`vitro build`
+## 9.1 构建后端与产物目录：`vitro build`
 
-`vitro build [--emit-rust] [-o <output>] <path>` 将通过静态检查的单文件模块或 `vitro.toml` 多文件工程转译为自包含的 **Rust（Edition 2024，零外部 crate 依赖）** 源码，并自动调用本地 `rustc --edition 2024 -O` 生成独立原生机器码二进制文件：
+`vitro build [--release] [--backend bundle|native] [--emit-rust] [-o <output>] [path]` 支持两种构建后端，并且针对 `vitro.toml` 工程默认遵循 Cargo 目录布局输出到 `target/debug/<pkg>`（或 `--release` 下的 `target/release/<pkg>`）：
+
+1. **默认后端 `--backend bundle`（零 `rustc` 依赖）**：
+   - 静态检查后将解析好的全部模块序列化为确定性 Bundle 可执行文件（`#!/bin/sh` 启动头调用 `vitro __exec` + `###VITRO_BUNDLE_V1###` + JSON 负载，自动赋予 `0o755` 权限）；
+   - 构建与运行阶段完全**不需要 `rustc` 或 C 编译器**，毫秒级产出即可直接运行（`--release` 生成紧凑负载，非 release 生成格式化负载）。
+2. **原生后端 `--backend native`（可选 AOT 编译）**：
+   - 将通过静态检查的单文件模块或 `vitro.toml` 多文件工程（含 `[dependencies]`）转译为自包含的 **Rust（Edition 2024，零外部 crate 依赖）** 源码，并调用本地 `rustc --edition 2024 -O` 生成独立原生机器码二进制文件。
 
 ```bash
-# 仅预览转译后的 Rust 源码
-vitro build --emit-rust examples/hello_service.vt
+# 1. 默认 bundle 构建（零 rustc 依赖）-> target/debug/hello_service
+vitro build examples/hello_service.vt -o target/debug/hello_service
+./target/debug/hello_service
 
-# 编译单文件或整个 vitro.toml 工程为原生可执行文件
-vitro build examples/hello_service.vt -o target/hello_service
-./target/hello_service
+# 2. release 原生 AOT 构建（--backend native）-> target/release/task_hub
+vitro build --release --backend native examples/task_hub
+./examples/task_hub/target/release/task_hub
+
+# 3. 仅预览原生转译生成的 Rust 源码，或安装/清理产物
+vitro build --emit-rust examples/hello_service.vt
+vitro install examples/task_hub
+vitro clean examples/task_hub
 ```
 
-### 原生编译的关键行为
+### 构建与安装的关键行为
 
-1. **多文件命名空间隔离**：多文件工程中的每个 `.vt` 模块会被转译为独立的 Rust 模块 `pub mod __vt_mod_<idx>_<slug>`，自动连接跨模块类型、函数、能力与精化校验函数。
-2. **契约与精化零妥协**：`requires`、`ensures` 以及精化类型校验全部编译为原生运行时断言；当 `fn main() -> Result<Unit, String>` 返回 `Err(...)` 或契约检查失败时，二进制会打印错误并以非零状态码退出。
-3. **测试桩自动剥离**：所有 `test` 与 `mock` 声明在生成生产 Rust 代码时自动忽略。
-4. **泛型与闭包降级**：自定义泛型根据方法体需求自动生成对应 Rust trait 约束（`Clone` / `PartialEq` / `PartialOrd` / `Ord`）；一等公民 `Fn(...) -> ...` 与闭包降级为 `std::rc::Rc<dyn Fn(...) -> ...>`，按值语义安全捕获自由变量。
+1. **多文件与跨依赖隔离**：多文件工程与 `[dependencies]` 中的每个 `.vt` 模块在原生模式下会编译为独立的 Rust 模块 `pub mod __vt_mod_<idx>_<slug>`，自动连接跨模块类型、函数、能力与精化校验函数；在 Bundle 模式下也会完整携带依赖图与入口模块信息。
+2. **契约与精化零妥协**：`requires`、`ensures` 以及精化类型校验在 Bundle 与原生后端均会严格执行；当 `fn main() -> Result<Unit, String>` 返回 `Err(...)` 或契约检查失败时，程序会打印错误并以非零状态码退出。
+3. **测试桩自动剥离**：在生成原生二进制时自动忽略所有 `test` 与 `mock` 声明，避免测试桩混入生产可执行文件。
+4. **泛型与闭包降级**：原生后端中自定义泛型根据方法体需求自动生成对应 Rust trait 约束（`Clone` / `PartialEq` / `PartialOrd` / `Ord`）；一等公民 `Fn(...) -> ...` 与闭包降级为 `std::rc::Rc<dyn Fn(...) -> ...>`，按值语义安全捕获自由变量。
+5. **一键生成文档与用户态安装**：`vitro doc [-o <dir>] [path]` 从 `pub` 项、前置注释、签名、`effects` 与契约生成 Markdown API 参考到 `target/doc/`；`vitro install [--backend bundle|native] [--root <dir>] [path]` 与 `vitro uninstall` 将可执行文件安装/移除到 `<root>/bin/<name>`（默认 `$HOME/.vitro`）。
 
 ---
 
 ## 9.2 保留注释的规范格式化：`vitro fmt`
 
-Vitro 坚持“每种语法结构只有唯一规范形式”，消除无意义的代码风格 diff。在 Vitro v2 中，`vitro fmt` 进一步升级为**保留 `//` 注释的幂等格式化器**：
+Vitro 坚持“每种语法结构只有唯一规范形式”，消除无意义的代码风格 diff。在 Vitro `0.0.1` 中，`vitro fmt` 提供**保留 `//` 注释的幂等格式化器**：
 
 - 统一使用 2 空格缩进；
 - 根据运算符优先级自动保留或补充必要括号，确保重新解析后的 AST 完全一致；
@@ -131,8 +144,9 @@ test "ch09 job status rendering" {
 
 ## 小结与练习
 
-- **核心要点**：`vitro build` 生成 Edition 2024 纯 `std` 原生二进制且不丢失契约检验；`vitro fmt` 保证幂等规范输出且完整保留注释；`vitro query --impact` 与 `vitro edit` 构成安全可控的 Agent 重构闭环。
+- **核心要点**：`vitro build` 默认走零 `rustc` 的 `--backend bundle`（输出到 `target/debug/` 与 `target/release/`），需要原生机器码时可切换 `--backend native`；`vitro fmt` 保证幂等规范输出且完整保留注释；`vitro doc` 生成 Markdown 文档；`vitro query --impact` 与 `vitro edit` 构成安全可控的 Agent 重构闭环。
 - **动手练习**：将上面的示例保存为 `ch09_demo.vt`，依次执行：
   1. `vitro query --impact ch09_demo.vt JobStatus`
   2. `vitro edit --json add-variant --dry-run ch09_demo.vt JobStatus "Cancelled(String)"`（观察返回的 `E2002` 诊断）
   3. `vitro build ch09_demo.vt -o /tmp/ch09_demo && /tmp/ch09_demo`
+  4. `vitro build --release --backend native ch09_demo.vt -o /tmp/ch09_demo_native && /tmp/ch09_demo_native`

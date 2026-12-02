@@ -1,6 +1,6 @@
 # 第 10 章：综合实战——`examples/task_hub` 多文件服务剖析
 
-在前 9 章中，我们分别掌握了 Vitro v2 的语法、代数类型、泛型、闭包、副作用、契约、沙箱回放、多文件模块与原生编译。本章将以仓库中的旗舰多文件工程 **[examples/task_hub](../../examples/task_hub/vitro.toml)** 为蓝本，逐文件拆解一个真实后端服务在 Vitro 中的分层设计、测试策略与运行方式。
+在前 9 章中，我们分别掌握了 Vitro `0.0.1` 的语法、代数类型、泛型、闭包、副作用、契约、沙箱回放、多文件模块与 Bundle/原生构建。本章将以仓库中的旗舰多文件工程 **[examples/task_hub](../../examples/task_hub/vitro.toml)** 为蓝本，逐文件拆解一个真实后端服务在 Vitro 中的分层设计、测试策略与运行方式。
 
 ---
 
@@ -10,7 +10,7 @@
 
 ```text
 examples/task_hub/
-├── vitro.toml        # 包清单：name = "task_hub", version = "0.1.0", entry = "src/main.vt"
+├── vitro.toml        # 包清单：name = "task_hub", version = "0.0.1", entry = "src/main.vt"
 └── src/
     ├── models.vt     # 领域模型层：精化类型、枚举、结构体与泛型分页容器 Page<T>
     ├── store.vt      # 存储与解析层：JSON 解析、SHA-256 摘要与 audit_sink 能力边界
@@ -39,7 +39,7 @@ flowchart TD
 ```toml
 [package]
 name = "task_hub"
-version = "0.1.0"
+version = "0.0.1"
 entry = "src/main.vt"
 ```
 
@@ -190,33 +190,41 @@ fn main() -> Result<Unit, String> effects [io.write, log.write] {
 
 ## 10.6 全流程命令行演练
 
-在仓库根目录执行以下命令，亲手验证 `examples/task_hub` 的静检、查询、测试、VM 运行、轨迹回放与原生二进制编译：
+确保已按第 1 章安装 `vitro` 并加入 `PATH` 后，在仓库根目录执行以下 Cargo 对齐命令，亲手验证 `examples/task_hub` 的静检、依赖树、文档生成、测试、VM 运行、轨迹回放、默认 Bundle 构建与可选原生二进制编译：
 
 ```bash
-export PATH="$HOME/.cargo/bin:$PATH"
+export PATH="$HOME/.vitro/bin:$PATH"
 
-# 1. 多文件静态检查（加载全部 4 个模块）
-cargo run -p vitro-cli -- check examples/task_hub
+# 1. 多文件静态检查与依赖/元数据查看（加载全部 4 个模块）
+vitro check examples/task_hub
+vitro tree examples/task_hub
+vitro metadata --json examples/task_hub
 
-# 2. 检查规范格式化（包括保留注释）
-cargo run -p vitro-cli -- fmt --check examples/task_hub
+# 2. 检查规范格式化（包括保留注释）并生成 Markdown API 文档（target/doc/）
+vitro fmt --check examples/task_hub
+vitro doc examples/task_hub
 
 # 3. 查询服务层符号与影响面
-cargo run -p vitro-cli -- query examples/task_hub/src/service.vt
-cargo run -p vitro-cli -- query --impact examples/task_hub/src/models.vt Task
+vitro query examples/task_hub/src/service.vt
+vitro query --impact examples/task_hub/src/models.vt Task
 
 # 4. 运行跨模块单元测试 + 契约属性模糊测试，并录制轨迹
-cargo run -p vitro-cli -- test --trace-dir target/task_hub_traces examples/task_hub
+vitro test --trace-dir target/task_hub_traces examples/task_hub
 
 # 5. 离线回放生成的测试轨迹 JSON
-cargo run -p vitro-cli -- replay --source examples/task_hub target/task_hub_traces/trace_task_hub_main_and_mocked_priority_audit_succeed.json
+vitro replay --source examples/task_hub target/task_hub_traces/trace_task_hub_main_and_mocked_priority_audit_succeed.json
 
 # 6. 在确定性 VM 中运行服务入口
-cargo run -p vitro-cli -- run examples/task_hub
+vitro run examples/task_hub
 
-# 7. 编译为独立原生可执行文件并运行
-cargo run -p vitro-cli -- build examples/task_hub -o target/task_hub
-./target/task_hub
+# 7. 默认 Bundle 构建（--backend bundle，零 rustc）-> examples/task_hub/target/debug/task_hub
+vitro build examples/task_hub
+./examples/task_hub/target/debug/task_hub
+
+# 8. 可选：--release + --backend native 生成原生 AOT 二进制并运行
+export PATH="$HOME/.cargo/bin:$PATH"
+vitro build --release --backend native examples/task_hub
+./examples/task_hub/target/release/task_hub
 ```
 
 > 延伸探索：你也可以将本章学到的多文件架构与第 8 章的 `http.serve(port, max_requests, handler)` 结合起来，把 `parse_task` 与 `paginate_priority` 接入本地 HTTP 服务端点，在原生二进制中提供实时响应！
@@ -225,11 +233,11 @@ cargo run -p vitro-cli -- build examples/task_hub -o target/task_hub
 
 ## 全书总结
 
-恭喜你读完《Vitro 实战指南》全部 10 章！至此，你已经系统掌握了 Vitro v2 的全部语言特性与工程工作流：
+恭喜你读完《Vitro 实战指南》核心实战章节！至此，你已经系统掌握了 **Vitro 0.0.1** 的全部语言特性与工程工作流：
 
 - **值语义与穷尽代数类型**：告别 `null`、隐式转换与分支遗漏；
 - **泛型与一等闭包管道**：以零生命周期负担编写简洁且可组合的纯业务转换；
 - **显式副作用与契约测试**：把权限边界和业务不变量直接刻在函数签名上，由工具链自动模糊验证；
-- ***In Vitro* 沙箱、轨迹回放与原生构建**：开发期享受毫秒级确定性沙箱与离线回放，发布期一键编译出零依赖原生机器码。
+- ***In Vitro* 沙箱、轨迹回放与双后端构建**：开发期享受毫秒级确定性沙箱与离线回放，默认用零 `rustc` 的 `--backend bundle` 快速交付，需要极致性能时一键 `--backend native` 编译出零依赖原生机器码。
 
-返回 [书目总览](./README.md) 或深入阅读 [Vitro v2 语言规范](../spec-v2.md)。
+返回 [书目总览](./README.md) 或深入阅读 [Vitro 0.0.1 语言规范](../spec-v2.md)。

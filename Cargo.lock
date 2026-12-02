@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "vitro-check"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "vitro-syntax",
 ]
 
 [[package]]
 name = "vitro-cli"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "vitro-check",
  "vitro-codegen",
@@ -22,7 +22,7 @@ dependencies = [
 
 [[package]]
 name = "vitro-codegen"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "vitro-check",
  "vitro-syntax",
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "vitro-edit"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "vitro-check",
  "vitro-syntax",
@@ -38,11 +38,11 @@ dependencies = [
 
 [[package]]
 name = "vitro-syntax"
-version = "0.1.0"
+version = "0.0.1"
 
 [[package]]
 name = "vitro-vm"
-version = "0.1.0"
+version = "0.0.1"
 dependencies = [
  "vitro-check",
  "vitro-syntax",

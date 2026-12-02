@@ -5,7 +5,10 @@ pub mod query;
 pub mod types;
 
 pub use diagnostic::{CheckReport, Diagnostic, Fix, Severity};
-pub use project::{LoadedModule, LoadedProgram, Manifest, check_program, load_program};
+pub use project::{
+    DependencySpec, LoadedModule, LoadedProgram, Lockfile, LockedPackage, Manifest,
+    ResolvedDependency, check_program, compute_package_checksum, load_program,
+};
 pub use query::{ImpactReport, QueryReport, SymbolEntry, query_impact, query_module};
 
 use vitro_syntax::parse_module;

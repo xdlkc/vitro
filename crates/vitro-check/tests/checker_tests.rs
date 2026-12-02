@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vitro_check::query::{query_impact, query_module};
 use vitro_check::{
-    Fix, Manifest, Severity, check_files, check_program, check_source, load_program,
+    DependencySpec, Fix, LockedPackage, Lockfile, Manifest, Severity, check_files, check_program,
+    check_source, compute_package_checksum, load_program,
 };
 use vitro_syntax::parse_module;
 
@@ -883,5 +884,231 @@ fn main() -> Int {
     assert!(
         cyc_errs.iter().any(|d| d.code == "E1003"),
         "expected E1003 cyclic import diagnostic, got: {cyc_errs:?}"
+    );
+}
+
+#[test]
+fn manifest_version_defaults_to_001_and_dependencies_roundtrip_toml() {
+    let min = Manifest::parse("[package]\nname = \"app\"\n", "vitro.toml")
+        .expect("minimal manifest parses");
+    assert_eq!(min.version, "0.0.1");
+    assert_eq!(min.entry, "src/main.vt");
+    assert!(min.dependencies.is_empty());
+
+    let src = r#"
+[package]
+name = "web_app"
+
+[dependencies]
+auth = { path = "../auth" }
+math = "../math"
+"#;
+    let parsed = Manifest::parse(src, "vitro.toml").expect("manifest with deps parses");
+    assert_eq!(parsed.version, "0.0.1");
+    assert_eq!(
+        parsed.dependencies.get("auth"),
+        Some(&DependencySpec {
+            path: "../auth".to_string()
+        })
+    );
+    assert_eq!(
+        parsed.dependencies.get("math"),
+        Some(&DependencySpec {
+            path: "../math".to_string()
+        })
+    );
+
+    let serialized = parsed.to_toml();
+    let reparsed = Manifest::parse(&serialized, "vitro.toml").expect("serialized manifest parses");
+    assert_eq!(reparsed, parsed);
+
+    let bad = Manifest::parse(
+        "[package]\nname = \"bad\"\n[dependencies]\nfoo = { version = \"0.0.1\" }\n",
+        "vitro.toml",
+    )
+    .expect_err("missing path must error");
+    assert_eq!(bad[0].code, "E0001");
+}
+
+#[test]
+fn lockfile_roundtrip_and_package_checksum_determinism() {
+    let tmp = TempDir::new("lock_pkg");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("src/lib.vt"),
+        "module pkg\npub fn one() -> Int { 1 }\n",
+    )
+    .unwrap();
+
+    let h1 = compute_package_checksum(tmp.path()).expect("checksum 1");
+    let h2 = compute_package_checksum(tmp.path()).expect("checksum 2");
+    assert!(h1.starts_with("sha256:"));
+    assert_eq!(h1.len(), "sha256:".len() + 64);
+    assert_eq!(h1, h2);
+
+    fs::write(
+        tmp.path().join("src/lib.vt"),
+        "module pkg\npub fn one() -> Int { 2 }\n",
+    )
+    .unwrap();
+    let h3 = compute_package_checksum(tmp.path()).expect("checksum 3");
+    assert_ne!(h1, h3);
+
+    let lock = Lockfile {
+        packages: vec![
+            LockedPackage {
+                name: "alpha".to_string(),
+                version: "0.0.1".to_string(),
+                path: "../alpha".to_string(),
+                checksum: h1,
+            },
+            LockedPackage {
+                name: "beta".to_string(),
+                version: "0.0.2".to_string(),
+                path: "../beta".to_string(),
+                checksum: h3,
+            },
+        ],
+    };
+    let toml = lock.to_toml();
+    let parsed = Lockfile::parse(&toml, "vitro.lock").expect("lockfile roundtrips");
+    assert_eq!(parsed, lock);
+
+    let err = Lockfile::parse("[[package]]\nname = \"broken\"\n", "vitro.lock")
+        .expect_err("incomplete lockfile entry must error");
+    assert_eq!(err[0].code, "E0001");
+}
+
+#[test]
+fn path_dependencies_resolve_transitively_and_enforce_pub_and_cycles() {
+    let ws = TempDir::new("path_deps_ws");
+    let leaf_dir = ws.path().join("leaf");
+    let mid_dir = ws.path().join("mid");
+    let app_dir = ws.path().join("app");
+
+    fs::create_dir_all(leaf_dir.join("src")).unwrap();
+    fs::write(
+        leaf_dir.join("vitro.toml"),
+        "[package]\nname = \"leaf\"\nversion = \"0.0.1\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        leaf_dir.join("src/lib.vt"),
+        "module leaf\npub fn base() -> Int { 10 }\nfn hidden_leaf() -> Int { 99 }\n",
+    )
+    .unwrap();
+    fs::write(
+        leaf_dir.join("src/sub.vt"),
+        "module sub\npub fn extra() -> Int { 5 }\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(mid_dir.join("src")).unwrap();
+    fs::write(
+        mid_dir.join("vitro.toml"),
+        "[package]\nname = \"mid\"\nversion = \"0.0.1\"\nentry = \"src/lib.vt\"\n\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        mid_dir.join("src/helpers.vt"),
+        "module helpers\npub fn mid_bonus() -> Int { 3 }\n",
+    )
+    .unwrap();
+    fs::write(
+        mid_dir.join("src/lib.vt"),
+        "module mid\nimport helpers\nimport leaf::{base}\nimport leaf::sub\npub fn compute() -> Int { base() + sub::extra() + helpers::mid_bonus() }\n",
+    )
+    .unwrap();
+
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        app_dir.join("vitro.toml"),
+        "[package]\nname = \"app\"\n\n[dependencies]\nmid = { path = \"../mid\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/helpers.vt"),
+        "module helpers\npub fn app_bonus() -> Int { 2 }\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.vt"),
+        "module main\nimport helpers\nimport mid\nfn main() -> Int { mid::compute() + helpers::app_bonus() }\n",
+    )
+    .unwrap();
+
+    let prog = load_program(&app_dir).expect("app with transitive path deps loads");
+    assert_eq!(prog.modules.len(), 6);
+    assert_eq!(prog.dependencies.len(), 2);
+    assert!(prog.dependencies.iter().any(|d| d.name == "mid" && d.modules.len() == 2));
+    assert!(prog.dependencies.iter().any(|d| d.name == "leaf" && d.modules.len() == 2));
+
+    let rep = check_program(&prog);
+    assert!(
+        rep.is_ok() && rep.diagnostics.is_empty(),
+        "expected 0 diagnostics, got:\n{}",
+        rep.to_human()
+    );
+
+    // Private item in dependency must trigger E1004
+    let priv_dir = TempDir::new("priv_dep");
+    let p_app = priv_dir.path().join("app");
+    let p_dep = priv_dir.path().join("dep");
+    fs::create_dir_all(p_app.join("src")).unwrap();
+    fs::create_dir_all(p_dep.join("src")).unwrap();
+    fs::write(
+        p_dep.join("vitro.toml"),
+        "[package]\nname = \"dep\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(p_dep.join("src/lib.vt"), "module dep\nfn secret() -> Int { 1 }\n").unwrap();
+    fs::write(
+        p_app.join("vitro.toml"),
+        "[package]\nname = \"app\"\n[dependencies]\ndep = \"../dep\"\n",
+    )
+    .unwrap();
+    fs::write(
+        p_app.join("src/main.vt"),
+        "module main\nimport dep::{secret}\nfn main() -> Int { secret() }\n",
+    )
+    .unwrap();
+    let priv_prog = load_program(&p_app).expect("loads before visibility check");
+    let priv_rep = check_program(&priv_prog);
+    assert!(
+        priv_rep.diagnostics.iter().any(|d| d.code == "E1004"),
+        "expected E1004 for private dependency import, got:\n{}",
+        priv_rep.to_human()
+    );
+
+    // Cyclic path dependency must trigger E1003
+    let cyc_ws = TempDir::new("cyc_dep");
+    let c_a = cyc_ws.path().join("a");
+    let c_b = cyc_ws.path().join("b");
+    fs::create_dir_all(c_a.join("src")).unwrap();
+    fs::create_dir_all(c_b.join("src")).unwrap();
+    fs::write(
+        c_a.join("vitro.toml"),
+        "[package]\nname = \"a\"\n[dependencies]\nb = { path = \"../b\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        c_b.join("vitro.toml"),
+        "[package]\nname = \"b\"\n[dependencies]\na = { path = \"../a\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        c_a.join("src/main.vt"),
+        "module a\nimport b\nfn main() -> Int { 1 }\n",
+    )
+    .unwrap();
+    fs::write(
+        c_b.join("src/lib.vt"),
+        "module b\nimport a\npub fn f() -> Int { 2 }\n",
+    )
+    .unwrap();
+    let cyc_errs = load_program(&c_a).expect_err("cyclic path dependency must fail");
+    assert!(
+        cyc_errs.iter().any(|d| d.code == "E1003"),
+        "expected E1003 for cyclic dependency, got: {cyc_errs:?}"
     );
 }

@@ -262,8 +262,9 @@ fn cli_build_emits_rust_and_compiles_executable_binary() {
     assert!(bin_path.exists());
 
     let run_bin = Command::new(&bin_path)
+        .env("VITRO_BIN", vitro_bin())
         .output()
-        .expect("execute compiled native binary");
+        .expect("execute compiled bundle binary");
     assert!(
         run_bin.status.success(),
         "stderr: {}",
@@ -273,6 +274,25 @@ fn cli_build_emits_rust_and_compiles_executable_binary() {
     assert!(bin_stdout.contains("\"service\":\"edge-gateway\""));
     assert!(bin_stdout.contains("\"served\":1"));
     assert!(bin_stdout.contains("\"total_cost\":20"));
+
+    let native_bin_path = dir.join("hello_service_native_bin");
+    let build_native = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&native_bin_path)
+        .arg(&hello)
+        .output()
+        .expect("run vitro build --backend native -o");
+    assert!(
+        build_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_native.stderr)
+    );
+    let run_native = Command::new(&native_bin_path)
+        .output()
+        .expect("execute compiled native binary");
+    assert!(run_native.status.success());
+    let native_stdout = String::from_utf8_lossy(&run_native.stdout);
+    assert!(native_stdout.contains("\"service\":\"edge-gateway\""));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -498,6 +518,7 @@ fn cli_new_scaffolds_formatted_runnable_and_buildable_project() {
         String::from_utf8_lossy(&build.stderr)
     );
     let bin_out = Command::new(&bin_path)
+        .env("VITRO_BIN", vitro_bin())
         .output()
         .expect("execute scaffolded binary");
     assert!(bin_out.status.success());
@@ -639,6 +660,7 @@ fn cli_task_hub_multifile_project_check_query_test_replay_run_and_build() {
     );
 
     let bin_out = Command::new(&bin_path)
+        .env("VITRO_BIN", vitro_bin())
         .output()
         .expect("execute task_hub binary");
     assert!(
@@ -724,6 +746,7 @@ fn main() -> Result<Unit, String> effects [io.write] {
         String::from_utf8_lossy(&build.stderr)
     );
     let bin_out = Command::new(&feature_bin)
+        .env("VITRO_BIN", vitro_bin())
         .output()
         .expect("execute v2 feature binary");
     assert!(bin_out.status.success());
@@ -760,6 +783,7 @@ fn main() -> Result<Unit, String> effects [net.http, io.write] {{
     );
 
     let child = Command::new(&server_bin)
+        .env("VITRO_BIN", vitro_bin())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
@@ -797,4 +821,413 @@ fn main() -> Result<Unit, String> effects [net.http, io.write] {{
     assert_eq!(String::from_utf8_lossy(&srv_out.stdout).trim(), "served=2");
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_version_and_help_cover_cargo_parity_subcommands() {
+    let ver = Command::new(vitro_bin())
+        .arg("--version")
+        .output()
+        .expect("run vitro --version");
+    assert!(ver.status.success());
+    assert_eq!(String::from_utf8_lossy(&ver.stdout).trim(), "vitro 0.0.1");
+
+    let help = Command::new(vitro_bin())
+        .arg("--help")
+        .output()
+        .expect("run vitro --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for cmd in [
+        "new", "init", "add", "remove", "check", "build", "run", "test", "replay", "fmt", "query",
+        "edit", "doc", "tree", "metadata", "clean", "install", "uninstall",
+    ] {
+        assert!(stdout.contains(cmd), "help missing subcommand `{cmd}`");
+    }
+    assert!(
+        !stdout.contains("__exec"),
+        "hidden `__exec` must not appear in --help"
+    );
+}
+
+#[test]
+fn cli_new_init_add_remove_tree_metadata_doc_and_clean_e2e() {
+    let base = unique_temp_dir("cargo_parity");
+    let lib_dir = base.join("shared_math");
+    let app_dir = base.join("my_service");
+    let bad_dep = base.join("not_a_pkg");
+    fs::create_dir_all(&bad_dep).unwrap();
+
+    // 1. `vitro new` scaffolds vitro.toml (0.0.1) + .gitignore + src/{models,main}.vt
+    let new_lib = Command::new(vitro_bin())
+        .arg("new")
+        .arg(&lib_dir)
+        .output()
+        .expect("run vitro new shared_math");
+    assert!(
+        new_lib.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&new_lib.stderr)
+    );
+    let lib_toml = fs::read_to_string(lib_dir.join("vitro.toml")).unwrap();
+    assert!(lib_toml.contains("version = \"0.0.1\""));
+    assert!(lib_dir.join(".gitignore").is_file());
+    fs::write(
+        lib_dir.join("vitro.toml"),
+        "[package]\nname = \"shared_math\"\nversion = \"0.0.1\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        lib_dir.join("src/lib.vt"),
+        r#"module shared_math
+
+// Adds a fixed offset to an integer.
+pub fn boost(x: Int) -> Int
+  requires x >= 0
+  ensures |r| r > x
+{
+  x + 10
+}
+"#,
+    )
+    .unwrap();
+
+    // 2. `vitro init` in existing directory preserves existing src/main.vt
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    let custom_main = r#"module main
+
+import shared_math
+
+// Entrypoint of my_service.
+pub fn greet_args(args: List<String>) -> String
+  requires args.len() >= 0
+{
+  if args.len() > 0 {
+    "arg=" + args[0]
+  } else {
+    "no-args"
+  }
+}
+
+fn main() -> Int effects [env.read, io.write] {
+  let args = env.args()
+  io.println(greet_args(args))
+  shared_math::boost(args.len())
+}
+
+test "greet_args works" {
+  assert(greet_args(["hi"]) == "arg=hi", "forwards first arg")
+}
+"#;
+    fs::write(app_dir.join("src/main.vt"), custom_main).unwrap();
+
+    let init_app = Command::new(vitro_bin())
+        .arg("init")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro init in cwd");
+    assert!(
+        init_app.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&init_app.stderr)
+    );
+    let app_toml = fs::read_to_string(app_dir.join("vitro.toml")).unwrap();
+    assert!(app_toml.contains("name = \"my_service\""));
+    assert!(app_toml.contains("version = \"0.0.1\""));
+    assert!(app_dir.join(".gitignore").is_file());
+    assert_eq!(
+        fs::read_to_string(app_dir.join("src/main.vt")).unwrap(),
+        custom_main
+    );
+
+    // 3. `vitro add` rejects dir without vitro.toml, then succeeds with valid dep and creates vitro.lock
+    let add_bad = Command::new(vitro_bin())
+        .args(["add", "not_a_pkg", "--path", "../not_a_pkg"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro add on invalid dir");
+    assert!(!add_bad.status.success());
+
+    let add_ok = Command::new(vitro_bin())
+        .args(["add", "shared_math", "--path", "../shared_math"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro add shared_math");
+    assert!(
+        add_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_ok.stderr)
+    );
+    let updated_toml = fs::read_to_string(app_dir.join("vitro.toml")).unwrap();
+    assert!(updated_toml.contains("[dependencies]"));
+    assert!(updated_toml.contains("shared_math = { path = \"../shared_math\" }"));
+    let lock_src = fs::read_to_string(app_dir.join("vitro.lock")).unwrap();
+    assert!(lock_src.contains("name = \"shared_math\""));
+    assert!(lock_src.contains("checksum = \"sha256:"));
+
+    // 4. Default `.` behavior for check, test, fmt, tree, metadata, doc
+    let check_cwd = Command::new(vitro_bin())
+        .arg("check")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro check in cwd");
+    assert!(
+        check_cwd.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&check_cwd.stdout),
+        String::from_utf8_lossy(&check_cwd.stderr)
+    );
+
+    let test_cwd = Command::new(vitro_bin())
+        .arg("test")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro test in cwd");
+    assert!(
+        test_cwd.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&test_cwd.stdout)
+    );
+
+    let tree_human = Command::new(vitro_bin())
+        .arg("tree")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro tree");
+    assert!(tree_human.status.success());
+    let tree_out = String::from_utf8_lossy(&tree_human.stdout);
+    assert!(tree_out.contains("my_service v0.0.1"));
+    assert!(tree_out.contains("shared_math v0.0.1"));
+    assert!(tree_out.contains("module main"));
+
+    let tree_json = Command::new(vitro_bin())
+        .args(["tree", "--json"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro tree --json");
+    assert!(tree_json.status.success());
+    let tree_json_out = String::from_utf8_lossy(&tree_json.stdout);
+    assert!(tree_json_out.contains("\"name\": \"my_service\""));
+    assert!(tree_json_out.contains("\"name\": \"shared_math\""));
+
+    let meta_json = Command::new(vitro_bin())
+        .args(["metadata", "--json"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro metadata --json");
+    assert!(meta_json.status.success());
+    let meta_out = String::from_utf8_lossy(&meta_json.stdout);
+    assert!(meta_out.contains("\"entry\": \"src/main.vt\""));
+    assert!(meta_out.contains("\"entry_module\": \"main\""));
+    assert!(meta_out.contains("\"shared_math\""));
+
+    // 5. `vitro doc` writes Markdown reference into target/doc/
+    let doc_out = Command::new(vitro_bin())
+        .arg("doc")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro doc");
+    assert!(
+        doc_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_dir = app_dir.join("target").join("doc");
+    assert!(doc_dir.join("index.md").is_file());
+    let main_doc = fs::read_to_string(doc_dir.join("main.md")).unwrap();
+    assert!(main_doc.contains("greet_args"));
+    assert!(main_doc.contains("Entrypoint of my_service."));
+    let dep_doc = fs::read_to_string(doc_dir.join("shared_math.md")).unwrap();
+    assert!(dep_doc.contains("boost"));
+    assert!(dep_doc.contains("Adds a fixed offset to an integer."));
+    assert!(dep_doc.contains("**Requires:** `x >= 0`"));
+    assert!(dep_doc.contains("**Ensures:** `|r| r > x`"));
+
+    // 6. `vitro clean` removes target/
+    assert!(app_dir.join("target").is_dir());
+    let clean = Command::new(vitro_bin())
+        .arg("clean")
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro clean");
+    assert!(clean.status.success());
+    assert!(!app_dir.join("target").exists());
+
+    // 7. `vitro remove` removes dependency from vitro.toml and updates vitro.lock
+    let rem = Command::new(vitro_bin())
+        .args(["remove", "shared_math"])
+        .current_dir(&app_dir)
+        .output()
+        .expect("run vitro remove shared_math");
+    assert!(
+        rem.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rem.stderr)
+    );
+    let toml_after_rem = fs::read_to_string(app_dir.join("vitro.toml")).unwrap();
+    assert!(!toml_after_rem.contains("shared_math"));
+    let lock_after_rem = fs::read_to_string(app_dir.join("vitro.lock")).unwrap();
+    assert!(!lock_after_rem.contains("[[package]]"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_build_bundle_without_rustc_run_args_and_install_uninstall_e2e() {
+    let base = unique_temp_dir("bundle_install");
+    let proj = base.join("cli_tool");
+    let install_root = base.join("vitro_home");
+    fs::create_dir_all(proj.join("src")).unwrap();
+
+    fs::write(
+        proj.join("vitro.toml"),
+        "[package]\nname = \"cli_tool\"\nversion = \"0.0.1\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        proj.join("src/main.vt"),
+        r#"module main
+
+fn main() -> Int effects [env.read, io.write] {
+  let args = env.args()
+  io.println("count=" + to_string(args.len()))
+  for a in args {
+    io.println("arg:" + a)
+  }
+  args.len()
+}
+"#,
+    )
+    .unwrap();
+
+    // 1. `vitro run -- <args...>` forwards args to env.args()
+    let run = Command::new(vitro_bin())
+        .args(["run", "--", "alpha", "--flag"])
+        .current_dir(&proj)
+        .output()
+        .expect("run vitro run -- args");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    assert!(run_out.contains("count=2"));
+    assert!(run_out.contains("arg:alpha"));
+    assert!(run_out.contains("arg:--flag"));
+    assert!(run_out.contains("=> 2"));
+
+    // 2. Default `vitro build` (bundle) works WITHOUT rustc on PATH and outputs target/debug/cli_tool
+    let build_debug = Command::new(vitro_bin())
+        .arg("build")
+        .env("PATH", "/bin:/usr/bin")
+        .current_dir(&proj)
+        .output()
+        .expect("run vitro build without rustc");
+    assert!(
+        build_debug.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_debug.stderr)
+    );
+    let debug_bin = proj.join("target/debug/cli_tool");
+    assert!(debug_bin.is_file());
+
+    let exec_debug = Command::new(&debug_bin)
+        .args(["one", "two", "three"])
+        .env("VITRO_BIN", vitro_bin())
+        .output()
+        .expect("execute debug bundle");
+    assert!(
+        exec_debug.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&exec_debug.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&exec_debug.stdout).trim(),
+        "count=3\narg:one\narg:two\narg:three"
+    );
+
+    // 3. `vitro build --release` outputs target/release/cli_tool
+    let build_rel = Command::new(vitro_bin())
+        .args(["build", "--release"])
+        .env("PATH", "/bin:/usr/bin")
+        .current_dir(&proj)
+        .output()
+        .expect("run vitro build --release");
+    assert!(build_rel.status.success());
+    assert!(proj.join("target/release/cli_tool").is_file());
+
+    // 4. `vitro build --backend native` compiles native AOT binary
+    let native_out_path = base.join("cli_tool_native");
+    let build_native = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&native_out_path)
+        .arg(&proj)
+        .output()
+        .expect("run vitro build --backend native");
+    assert!(
+        build_native.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_native.stderr)
+    );
+    let exec_native = Command::new(&native_out_path)
+        .arg("native_arg")
+        .output()
+        .expect("execute native binary");
+    assert!(exec_native.status.success());
+    let native_stdout = String::from_utf8_lossy(&exec_native.stdout);
+    assert!(native_stdout.contains("count=2"), "stdout: {native_stdout}");
+    assert!(
+        native_stdout.contains("arg:native_arg"),
+        "stdout: {native_stdout}"
+    );
+
+    // 5. `vitro install --root <tmp>` & `vitro uninstall --root <tmp>`
+    let install = Command::new(vitro_bin())
+        .args(["install", "--root"])
+        .arg(&install_root)
+        .current_dir(&proj)
+        .output()
+        .expect("run vitro install");
+    assert!(
+        install.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let installed_bin = install_root.join("bin/cli_tool");
+    assert!(installed_bin.is_file());
+
+    let exec_installed = Command::new(&installed_bin)
+        .arg("hi")
+        .env("VITRO_BIN", vitro_bin())
+        .output()
+        .expect("execute installed bundle");
+    assert!(exec_installed.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&exec_installed.stdout).trim(),
+        "count=1\narg:hi"
+    );
+
+    let uninstall = Command::new(vitro_bin())
+        .args(["uninstall", "--root"])
+        .arg(&install_root)
+        .arg("cli_tool")
+        .output()
+        .expect("run vitro uninstall");
+    assert!(
+        uninstall.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&uninstall.stderr)
+    );
+    assert!(!installed_bin.exists());
+
+    let uninstall_missing = Command::new(vitro_bin())
+        .args(["uninstall", "--root"])
+        .arg(&install_root)
+        .arg("cli_tool")
+        .output()
+        .expect("run vitro uninstall on missing binary");
+    assert!(!uninstall_missing.status.success());
+
+    let _ = fs::remove_dir_all(&base);
 }

@@ -47,11 +47,11 @@ Vitro 内置了以下标准能力（无需手写 `capability` 即可直接使用
 | `fs` | `fs.exists(path: String) -> Bool` | `fs.read` | 判断路径是否存在 |
 | `fs` | `fs.write_text(path: String, content: String) -> Result<Unit, String>` | `fs.write` | 写入文本文件 |
 | `log` | `log.info(event: String, detail: String) -> Unit`、`log.warn(...)` | `log.write` | 记录结构化日志事件 |
-| `env` | `env.args() -> List<String>`、`env.get(key: String) -> Option<String>` | `env.read` | 读取命令行参数与环境变量（v2 新增） |
-| `task` | `task.sleep_ms(ms: Int) -> Unit` | `clock.sleep` | 休眠指定毫秒数（v2 新增） |
+| `env` | `env.args() -> List<String>`、`env.get(key: String) -> Option<String>` | `env.read` | 读取命令行参数与环境变量 |
+| `task` | `task.sleep_ms(ms: Int) -> Unit` | `clock.sleep` | 休眠指定毫秒数 |
 | `http` | `http.get(url)`、`http.respond_once(port, status, body)`、`http.serve(port, max_req, handler)` | `net.http` | HTTP 客户端与服务端能力 |
 | `json` | `stringify_str`、`stringify_int`、`pair`、`object`、`parse_object`、`get_str`、`get_int` | **无（0 副作用）** | 纯 JSON 编解码能力 |
-| `hash` | `hash.sha256(input: String) -> String` | **无（0 副作用）** | 纯 FIPS 180-4 SHA-256 哈希（v2 新增） |
+| `hash` | `hash.sha256(input: String) -> String` | **无（0 副作用）** | 纯 FIPS 180-4 SHA-256 哈希 |
 
 注意看最后两项：`json` 与 `hash` 虽然以能力命名空间的形式组织调用（`json.parse_object(...)`、`hash.sha256(...)`），但它们是**纯计算**，调用它们**不需要**声明 `effects`！
 

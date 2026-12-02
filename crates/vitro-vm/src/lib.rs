@@ -1,3 +1,4 @@
+pub mod bundle;
 pub mod error;
 pub mod fuzz;
 pub mod json;
@@ -14,6 +15,9 @@ pub use vitro_syntax;
 use vitro_check::LoadedProgram;
 use vitro_syntax::{Module, parse_module};
 
+pub use bundle::{
+    BUNDLE_MARKER, BundleBuildReport, build_bundle_executable, exec_bundle_file,
+};
 pub use error::{RuntimeError, RuntimeErrorKind};
 pub use fuzz::{DEFAULT_FUZZ_ITERATIONS, SplitMix64};
 pub use report::{
@@ -48,6 +52,13 @@ pub fn run_main(file: &str, module: &Module) -> Result<RunReport, RuntimeError> 
 }
 
 pub fn run_program_main(program: &LoadedProgram) -> Result<RunReport, RuntimeError> {
+    run_program_main_with_args(program, None)
+}
+
+pub fn run_program_main_with_args(
+    program: &LoadedProgram,
+    prog_args: Option<Vec<String>>,
+) -> Result<RunReport, RuntimeError> {
     let vm_program = Program::from_loaded_program(program);
     let entry_idx = vm_program.entry_module_idx;
     if !vm_program
@@ -61,7 +72,7 @@ pub fn run_program_main(program: &LoadedProgram) -> Result<RunReport, RuntimeErr
         ));
     }
 
-    let mut vm = Vm::new_live_in_module(&vm_program, entry_idx);
+    let mut vm = Vm::new_live_in_module(&vm_program, entry_idx).with_prog_args(prog_args);
     let return_value = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
     let stdout = vm.stdout;
     let logs = vm.logs;

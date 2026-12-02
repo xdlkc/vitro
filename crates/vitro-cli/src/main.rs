@@ -1,3 +1,6 @@
+mod doc;
+mod pkg;
+
 use std::collections::HashSet;
 use std::env;
 use std::fs;
@@ -11,9 +14,30 @@ use vitro_check::{
 use vitro_codegen::{build_native_binary, build_program_binary, emit_program_rust, emit_rust};
 use vitro_edit::{add_enum_variant, apply_add_effect, format_source, replace_fn_body};
 use vitro_syntax::{Item, parse_module};
-use vitro_vm::{TraceDocument, replay_program_trace, run_program_main, run_program_tests};
+use vitro_vm::{
+    TraceDocument, Value, build_bundle_executable, exec_bundle_file, replay_program_trace,
+    run_program_main_with_args, run_program_tests,
+};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuildBackend {
+    Bundle,
+    Native,
+}
+
+impl BuildBackend {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "bundle" => Ok(BuildBackend::Bundle),
+            "native" => Ok(BuildBackend::Native),
+            other => Err(format!(
+                "invalid `--backend` value `{other}` (expected `bundle` or `native`)"
+            )),
+        }
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -31,15 +55,25 @@ fn main() -> ExitCode {
             println!("vitro {VERSION}");
             ExitCode::SUCCESS
         }
+        "new" => pkg::run_cmd_new(&args[1..]),
+        "init" => pkg::run_cmd_init(&args[1..]),
+        "add" => pkg::run_cmd_add(&args[1..]),
+        "remove" => pkg::run_cmd_remove(&args[1..]),
         "check" => run_check(&args[1..]),
-        "query" => run_query(&args[1..]),
+        "build" => run_cmd_build(&args[1..]),
         "run" => run_cmd_run(&args[1..]),
         "test" => run_cmd_test(&args[1..]),
         "replay" => run_cmd_replay(&args[1..]),
-        "build" => run_cmd_build(&args[1..]),
         "fmt" => run_cmd_fmt(&args[1..]),
+        "query" => run_query(&args[1..]),
         "edit" => run_cmd_edit(&args[1..]),
-        "new" => run_cmd_new(&args[1..]),
+        "doc" => doc::run_cmd_doc(&args[1..]),
+        "tree" => pkg::run_cmd_tree(&args[1..]),
+        "metadata" => pkg::run_cmd_metadata(&args[1..]),
+        "clean" => run_cmd_clean(&args[1..]),
+        "install" => run_cmd_install(&args[1..]),
+        "uninstall" => run_cmd_uninstall(&args[1..]),
+        "__exec" => run_cmd_exec_bundle(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
             eprintln!("Run `vitro --help` for usage.");
@@ -51,30 +85,48 @@ fn main() -> ExitCode {
 fn print_help() {
     println!(
         "\
-vitro {VERSION} — Vitro compiler, sandbox VM, AOT builder, and agent toolchain
+vitro {VERSION} — Vitro compiler, sandbox VM, bundle & AOT builder, and agent toolchain
 
 USAGE:
-  vitro check [--json] <path...>
-  vitro query [--json] [--impact] <path> [symbol]
-  vitro run [--json] <path>
-  vitro test [--json] [--trace-dir <dir>] <path...>
-  vitro replay [--json] [--source <path>] <trace.json>
-  vitro build [--emit-rust] [-o <output>] <path>
-  vitro fmt [--check] <path...>
-  vitro edit [--json] <add-effect|replace-fn|add-variant> ...
   vitro new <dir>
+  vitro init [dir]
+  vitro add <name> --path <dir>
+  vitro remove <name>
+  vitro check [--json] [path...]
+  vitro build [--release] [--backend bundle|native] [--emit-rust] [-o <output>] [path]
+  vitro run [--release] [--json] [path] [-- <args...>]
+  vitro test [--json] [--trace-dir <dir>] [path...]
+  vitro replay [--json] [--source <path>] <trace.json>
+  vitro fmt [--check] [path...]
+  vitro query [--json] [--impact] [path] [symbol]
+  vitro edit [--json] <add-effect|replace-fn|add-variant> [--dry-run] <file.vt> <target> <value>
+  vitro doc [-o <dir>] [path]
+  vitro tree [--json] [path]
+  vitro metadata [--json] [path]
+  vitro clean [path]
+  vitro install [--backend bundle|native] [--root <dir>] [path]
+  vitro uninstall [--root <dir>] <name>
   vitro --help | --version
 
 SUBCOMMANDS:
-  check    Type, effect, and exhaustiveness check .vt files, projects, or directories
-  query    Inspect module symbols, signatures, effects, contracts, and impact
-  run      Typecheck and execute `fn main()` inside the deterministic VM
-  test     Run unit tests and seeded contract property tests across .vt files or projects
-  replay   Deterministically replay a recorded capability trace JSON
-  build    Compile a .vt file or project to a native binary (or emit Rust source)
-  fmt      Format .vt files into canonical syntax (or check formatting)
-  edit     Perform AST-backed semantic edits (`add-effect`, `replace-fn`, `add-variant`)
-  new      Scaffold a runnable multi-file Vitro project (`vitro.toml` + `src/`)"
+  new        Scaffold a runnable multi-file Vitro project (`vitro.toml` + `src/`)
+  init       Initialize a Vitro project in an existing directory
+  add        Add a local path dependency to `vitro.toml` and update `vitro.lock`
+  remove     Remove a dependency from `vitro.toml` and update `vitro.lock`
+  check      Type, effect, and exhaustiveness check .vt files, projects, or directories
+  build      Build a Vitro project or .vt file to a bundle or native AOT executable
+  run        Typecheck and execute `fn main()` inside the deterministic VM
+  test       Run unit tests and seeded contract property tests across .vt files or projects
+  replay     Deterministically replay a recorded capability trace JSON
+  fmt        Format .vt files into canonical syntax (or check formatting)
+  query      Inspect module symbols, signatures, effects, contracts, and impact
+  edit       Perform AST-backed semantic edits (`add-effect`, `replace-fn`, `add-variant`)
+  doc        Generate Markdown API reference docs for public items
+  tree       Display dependency and module import tree
+  metadata   Print package, dependency, resolved module, and entry metadata
+  clean      Remove the `target/` build directory
+  install    Build and install executable into `<root>/bin/<name>` (default `$HOME/.vitro`)
+  uninstall  Remove an installed binary from `<root>/bin/<name>`"
     );
 }
 
@@ -86,7 +138,7 @@ fn run_check(args: &[String]) -> ExitCode {
         match arg.as_str() {
             "--json" => json = true,
             "-h" | "--help" => {
-                println!("USAGE: vitro check [--json] <path...>");
+                println!("USAGE: vitro check [--json] [path...]");
                 return ExitCode::SUCCESS;
             }
             flag if flag.starts_with('-') => {
@@ -98,8 +150,7 @@ fn run_check(args: &[String]) -> ExitCode {
     }
 
     if inputs.is_empty() {
-        eprintln!("error: `vitro check` requires at least one file or directory path");
-        return ExitCode::from(2);
+        inputs.push(PathBuf::from("."));
     }
 
     let targets = match collect_program_targets(&inputs) {
@@ -173,7 +224,7 @@ fn run_query(args: &[String]) -> ExitCode {
             "--json" => json = true,
             "--impact" => impact = true,
             "-h" | "--help" => {
-                println!("USAGE: vitro query [--json] [--impact] <path> [symbol]");
+                println!("USAGE: vitro query [--json] [--impact] [path] [symbol]");
                 return ExitCode::SUCCESS;
             }
             flag if flag.starts_with('-') => {
@@ -184,13 +235,30 @@ fn run_query(args: &[String]) -> ExitCode {
         }
     }
 
-    if positional.is_empty() || positional.len() > 2 {
-        eprintln!("error: `vitro query` expects `<path> [symbol]`");
+    if positional.len() > 2 {
+        eprintln!("error: `vitro query` expects `[path] [symbol]`");
         return ExitCode::from(2);
     }
 
-    let target_path = positional[0];
-    let symbol_filter = positional.get(1).copied();
+    let (target_path, symbol_filter): (&str, Option<&str>) = match positional.len() {
+        0 => (".", None),
+        1 => {
+            let arg = positional[0];
+            if Path::new(arg).exists() {
+                (arg, None)
+            } else if Path::new("vitro.toml").is_file()
+                && !arg.ends_with(".vt")
+                && !arg.contains('/')
+                && !arg.contains('\\')
+            {
+                (".", Some(arg))
+            } else {
+                (arg, None)
+            }
+        }
+        2 => (positional[0], Some(positional[1])),
+        _ => unreachable!(),
+    };
 
     if impact && symbol_filter.is_none() {
         eprintln!("error: `vitro query --impact` requires `<symbol>`");
@@ -333,14 +401,21 @@ fn run_query(args: &[String]) -> ExitCode {
 }
 
 fn run_cmd_run(args: &[String]) -> ExitCode {
+    let (cli_args, prog_args) = match args.iter().position(|a| a == "--") {
+        Some(idx) => (&args[..idx], args[idx + 1..].to_vec()),
+        None => (args, Vec::new()),
+    };
+
     let mut json = false;
+    let mut _release = false;
     let mut positional = Vec::new();
 
-    for arg in args {
+    for arg in cli_args {
         match arg.as_str() {
             "--json" => json = true,
+            "--release" => _release = true,
             "-h" | "--help" => {
-                println!("USAGE: vitro run [--json] <path>");
+                println!("USAGE: vitro run [--release] [--json] [path] [-- <args...>]");
                 return ExitCode::SUCCESS;
             }
             flag if flag.starts_with('-') => {
@@ -351,12 +426,12 @@ fn run_cmd_run(args: &[String]) -> ExitCode {
         }
     }
 
-    if positional.len() != 1 {
-        eprintln!("error: `vitro run` expects `<path>`");
+    if positional.len() > 1 {
+        eprintln!("error: `vitro run` expects at most one `<path>`");
         return ExitCode::from(2);
     }
 
-    let target_path = positional[0];
+    let target_path = positional.first().copied().unwrap_or(".");
     let program = match load_program_for_cmd(target_path, json) {
         Ok(p) => p,
         Err(code) => return code,
@@ -366,7 +441,7 @@ fn run_cmd_run(args: &[String]) -> ExitCode {
         return code;
     }
 
-    match run_program_main(&program) {
+    match run_program_main_with_args(&program, Some(prog_args)) {
         Ok(report) => {
             if json {
                 println!("{}", report.to_json());
@@ -397,32 +472,36 @@ fn run_cmd_test(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json = true,
-            "--trace-dir" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("error: `--trace-dir` requires a directory path");
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--trace-dir=") {
+            trace_dir = Some(PathBuf::from(val));
+        } else {
+            match arg {
+                "--json" => json = true,
+                "--trace-dir" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--trace-dir` requires a directory path");
+                        return ExitCode::from(2);
+                    }
+                    trace_dir = Some(PathBuf::from(&args[i]));
+                }
+                "-h" | "--help" => {
+                    println!("USAGE: vitro test [--json] [--trace-dir <dir>] [path...]");
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro test`");
                     return ExitCode::from(2);
                 }
-                trace_dir = Some(PathBuf::from(&args[i]));
+                path => inputs.push(PathBuf::from(path)),
             }
-            "-h" | "--help" => {
-                println!("USAGE: vitro test [--json] [--trace-dir <dir>] <path...>");
-                return ExitCode::SUCCESS;
-            }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro test`");
-                return ExitCode::from(2);
-            }
-            path => inputs.push(PathBuf::from(path)),
         }
         i += 1;
     }
 
     if inputs.is_empty() {
-        eprintln!("error: `vitro test` requires at least one file or directory path");
-        return ExitCode::from(2);
+        inputs.push(PathBuf::from("."));
     }
 
     let targets = match collect_program_targets(&inputs) {
@@ -549,25 +628,30 @@ fn run_cmd_replay(args: &[String]) -> ExitCode {
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--json" => json = true,
-            "--source" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("error: `--source` requires a `.vt` or project path");
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--source=") {
+            source_override = Some(val.to_string());
+        } else {
+            match arg {
+                "--json" => json = true,
+                "--source" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--source` requires a `.vt` or project path");
+                        return ExitCode::from(2);
+                    }
+                    source_override = Some(args[i].clone());
+                }
+                "-h" | "--help" => {
+                    println!("USAGE: vitro replay [--json] [--source <path>] <trace.json>");
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro replay`");
                     return ExitCode::from(2);
                 }
-                source_override = Some(args[i].clone());
+                val => positional.push(val.to_string()),
             }
-            "-h" | "--help" => {
-                println!("USAGE: vitro replay [--json] [--source <path>] <trace.json>");
-                return ExitCode::SUCCESS;
-            }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro replay`");
-                return ExitCode::from(2);
-            }
-            val => positional.push(val.to_string()),
         }
         i += 1;
     }
@@ -652,41 +736,73 @@ fn run_cmd_replay(args: &[String]) -> ExitCode {
 }
 
 fn run_cmd_build(args: &[String]) -> ExitCode {
+    let mut release = false;
+    let mut backend = BuildBackend::Bundle;
     let mut emit_rust_only = false;
     let mut output_path: Option<PathBuf> = None;
     let mut positional = Vec::new();
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
-            "--emit-rust" => emit_rust_only = true,
-            "-o" | "--output" => {
-                i += 1;
-                if i >= args.len() {
-                    eprintln!("error: `-o` requires an output path");
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--backend=") {
+            match BuildBackend::parse(val) {
+                Ok(b) => backend = b,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
                     return ExitCode::from(2);
                 }
-                output_path = Some(PathBuf::from(&args[i]));
             }
-            "-h" | "--help" => {
-                println!("USAGE: vitro build [--emit-rust] [-o <output>] <path>");
-                return ExitCode::SUCCESS;
+        } else if let Some(val) = arg.strip_prefix("--output=") {
+            output_path = Some(PathBuf::from(val));
+        } else {
+            match arg {
+                "--release" => release = true,
+                "--emit-rust" => emit_rust_only = true,
+                "--backend" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--backend` requires `bundle` or `native`");
+                        return ExitCode::from(2);
+                    }
+                    match BuildBackend::parse(&args[i]) {
+                        Ok(b) => backend = b,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                "-o" | "--output" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `-o` requires an output path");
+                        return ExitCode::from(2);
+                    }
+                    output_path = Some(PathBuf::from(&args[i]));
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "USAGE: vitro build [--release] [--backend bundle|native] [--emit-rust] [-o <output>] [path]"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro build`");
+                    return ExitCode::from(2);
+                }
+                val => positional.push(val.to_string()),
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro build`");
-                return ExitCode::from(2);
-            }
-            val => positional.push(val.to_string()),
         }
         i += 1;
     }
 
-    if positional.len() != 1 {
-        eprintln!("error: `vitro build` expects `<path>`");
+    if positional.len() > 1 {
+        eprintln!("error: `vitro build` expects at most one `<path>`");
         return ExitCode::from(2);
     }
 
-    let target_path = &positional[0];
+    let target_path = positional.first().map(String::as_str).unwrap_or(".");
     let program = match load_program_for_cmd(target_path, false) {
         Ok(p) => p,
         Err(code) => return code,
@@ -716,42 +832,88 @@ fn run_cmd_build(args: &[String]) -> ExitCode {
         }
     }
 
-    let out_path = output_path.unwrap_or_else(|| default_build_output(target_path, &program));
+    let out_path =
+        output_path.unwrap_or_else(|| default_build_output(target_path, &program, release));
 
-    let res = if is_single_standalone {
-        build_native_binary(&program.modules[0].module, &out_path)
-    } else {
-        build_program_binary(&program, &out_path)
-    };
+    build_artifact(&program, &out_path, backend, release)
+}
 
-    match res {
-        Ok(report) => {
-            println!(
-                "Built {} ({} bytes Rust)",
-                report.output_path.display(),
-                report.emitted_rust_bytes
-            );
-            ExitCode::SUCCESS
-        }
-        Err(err) => {
-            eprintln!("build error: {err}");
-            ExitCode::from(1)
+fn build_artifact(
+    program: &LoadedProgram,
+    out_path: &Path,
+    backend: BuildBackend,
+    release: bool,
+) -> ExitCode {
+    match backend {
+        BuildBackend::Bundle => match build_bundle_executable(program, out_path, release) {
+            Ok(report) => {
+                let profile = if release { "release" } else { "debug" };
+                println!(
+                    "Built {} ({} bytes, {} module(s), bundle/{profile})",
+                    report.output_path.display(),
+                    report.bundle_bytes,
+                    report.modules_bundled
+                );
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("build error: {err}");
+                ExitCode::from(1)
+            }
+        },
+        BuildBackend::Native => {
+            let is_single_standalone = program.modules.len() == 1 && program.manifest.is_none();
+            let res = if is_single_standalone {
+                build_native_binary(&program.modules[0].module, out_path)
+            } else {
+                build_program_binary(program, out_path)
+            };
+            match res {
+                Ok(report) => {
+                    println!(
+                        "Built {} ({} bytes Rust, native)",
+                        report.output_path.display(),
+                        report.emitted_rust_bytes
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("build error: {err}");
+                    ExitCode::from(1)
+                }
+            }
         }
     }
 }
 
-fn default_build_output(target_path: &str, program: &LoadedProgram) -> PathBuf {
+fn default_build_output(target_path: &str, program: &LoadedProgram, release: bool) -> PathBuf {
     if let Some(manifest) = &program.manifest {
-        return PathBuf::from(format!("./{}", manifest.name));
+        let profile = if release { "release" } else { "debug" };
+        return program
+            .root_dir
+            .join("target")
+            .join(profile)
+            .join(&manifest.name);
     }
+    let stem = binary_stem(target_path);
+    PathBuf::from(format!("./{stem}"))
+}
+
+fn binary_stem(target_path: &str) -> String {
     let path = Path::new(target_path);
     let stem = if path.is_dir() {
-        path.file_name().and_then(|s| s.to_str())
+        if path == Path::new(".") {
+            env::current_dir()
+                .ok()
+                .and_then(|cwd| cwd.file_name().map(|n| n.to_string_lossy().into_owned()))
+        } else {
+            path.file_name().map(|s| s.to_string_lossy().into_owned())
+        }
     } else {
-        path.file_stem().and_then(|s| s.to_str())
-    }
-    .unwrap_or("vitro_out");
-    PathBuf::from(format!("./{stem}"))
+        path.file_stem().map(|s| s.to_string_lossy().into_owned())
+    };
+    stem.filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "vitro_out".to_string())
 }
 
 fn run_cmd_fmt(args: &[String]) -> ExitCode {
@@ -762,7 +924,7 @@ fn run_cmd_fmt(args: &[String]) -> ExitCode {
         match arg.as_str() {
             "--check" => check_only = true,
             "-h" | "--help" => {
-                println!("USAGE: vitro fmt [--check] <path...>");
+                println!("USAGE: vitro fmt [--check] [path...]");
                 return ExitCode::SUCCESS;
             }
             flag if flag.starts_with('-') => {
@@ -774,8 +936,7 @@ fn run_cmd_fmt(args: &[String]) -> ExitCode {
     }
 
     if inputs.is_empty() {
-        eprintln!("error: `vitro fmt` requires at least one file or directory path");
-        return ExitCode::from(2);
+        inputs.push(PathBuf::from("."));
     }
 
     let loaded = match load_vt_files(&inputs) {
@@ -914,130 +1075,277 @@ USAGE:
     }
 }
 
-fn run_cmd_new(args: &[String]) -> ExitCode {
+fn run_cmd_clean(args: &[String]) -> ExitCode {
     let mut positional = Vec::new();
     for arg in args {
         match arg.as_str() {
             "-h" | "--help" => {
-                println!("USAGE: vitro new <dir>");
+                println!("USAGE: vitro clean [path]");
                 return ExitCode::SUCCESS;
             }
             flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro new`");
+                eprintln!("error: unknown flag `{flag}` for `vitro clean`");
                 return ExitCode::from(2);
             }
             val => positional.push(val),
         }
     }
 
-    if positional.len() != 1 {
-        eprintln!("error: `vitro new` expects `<dir>`");
+    if positional.len() > 1 {
+        eprintln!("error: `vitro clean` expects at most one `<path>`");
         return ExitCode::from(2);
     }
 
-    let target_dir = PathBuf::from(positional[0]);
-    let manifest_path = target_dir.join("vitro.toml");
-    let src_dir = target_dir.join("src");
-    let models_path = src_dir.join("models.vt");
-    let main_path = src_dir.join("main.vt");
+    let target_path = Path::new(positional.first().copied().unwrap_or("."));
+    if !target_path.exists() {
+        eprintln!("error: path does not exist: `{}`", target_path.display());
+        return ExitCode::from(2);
+    }
 
-    if manifest_path.exists() || main_path.exists() {
-        eprintln!(
-            "error: target `{}` already contains a Vitro project",
+    let root_dir = resolve_project_root_for_clean(target_path);
+    let target_dir = root_dir.join("target");
+
+    if target_dir.exists() {
+        if let Err(err) = fs::remove_dir_all(&target_dir) {
+            eprintln!("error: failed to remove `{}`: {err}", target_dir.display());
+            return ExitCode::from(1);
+        }
+        println!("Removed `{}`", target_dir.display());
+    } else {
+        println!(
+            "Nothing to clean (`{}` does not exist)",
             target_dir.display()
         );
-        return ExitCode::from(1);
     }
-
-    let pkg_name = sanitize_package_name(&target_dir);
-    let manifest_src = format!(
-        "[package]\nname = \"{pkg_name}\"\nversion = \"0.1.0\"\nentry = \"src/main.vt\"\n"
-    );
-
-    let models_raw = r#"module models
-
-pub type NonEmpty = String(len >= 1)
-
-pub struct Greeting {
-  target: NonEmpty,
-  count: Int,
-}
-
-pub fn format_greeting(g: Greeting) -> String {
-  "Hello, " + g.target + " (#" + to_string(g.count) + ")!"
-}
-"#;
-    let main_raw = r#"module main
-
-import models::{Greeting, format_greeting}
-
-fn main() -> Unit effects [io.write] {
-  let g = Greeting { target: "world", count: 1 }
-  io.println(format_greeting(g))
-}
-
-test "formats greeting" {
-  let g = Greeting { target: "vitro", count: 2 }
-  assert(format_greeting(g) == "Hello, vitro (#2)!", "greeting matches")
-}
-"#;
-
-    let models_src = format_source(models_raw).expect("scaffolded models.vt must parse");
-    let main_src = format_source(main_raw).expect("scaffolded main.vt must parse");
-
-    if let Err(err) = fs::create_dir_all(&src_dir) {
-        eprintln!("error: failed to create `{}`: {err}", src_dir.display());
-        return ExitCode::from(1);
-    }
-    if let Err(err) = fs::write(&manifest_path, manifest_src) {
-        eprintln!(
-            "error: failed to write `{}`: {err}",
-            manifest_path.display()
-        );
-        return ExitCode::from(1);
-    }
-    if let Err(err) = fs::write(&models_path, models_src) {
-        eprintln!("error: failed to write `{}`: {err}", models_path.display());
-        return ExitCode::from(1);
-    }
-    if let Err(err) = fs::write(&main_path, main_src) {
-        eprintln!("error: failed to write `{}`: {err}", main_path.display());
-        return ExitCode::from(1);
-    }
-
-    println!(
-        "Created Vitro project `{pkg_name}` in `{}`\n  {}\n  {}\n  {}",
-        target_dir.display(),
-        manifest_path.display(),
-        models_path.display(),
-        main_path.display()
-    );
     ExitCode::SUCCESS
 }
 
-fn sanitize_package_name(dir: &Path) -> String {
-    let raw = dir
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("vitro_app");
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if ch.is_ascii_alphanumeric() || ch == '_' {
-            out.push(ch.to_ascii_lowercase());
-        } else if ch == '-' || ch == ' ' {
-            out.push('_');
-        }
+fn resolve_project_root_for_clean(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        return path.to_path_buf();
     }
-    if out.is_empty() {
-        return "vitro_app".to_string();
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if path.file_name().and_then(|n| n.to_str()) == Some("vitro.toml") {
+        return parent.to_path_buf();
     }
-    if out.as_bytes()[0].is_ascii_digit() {
-        return format!("app_{out}");
+    if parent.join("vitro.toml").is_file() {
+        return parent.to_path_buf();
     }
-    out
+    if let Some(gp) = parent.parent()
+        && gp.join("vitro.toml").is_file()
+    {
+        return gp.to_path_buf();
+    }
+    parent.to_path_buf()
 }
 
-fn load_program_for_cmd(target_path: &str, json: bool) -> Result<LoadedProgram, ExitCode> {
+fn run_cmd_install(args: &[String]) -> ExitCode {
+    let mut backend = BuildBackend::Bundle;
+    let mut release = true;
+    let mut root_override: Option<PathBuf> = None;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--backend=") {
+            match BuildBackend::parse(val) {
+                Ok(b) => backend = b,
+                Err(msg) => {
+                    eprintln!("error: {msg}");
+                    return ExitCode::from(2);
+                }
+            }
+        } else if let Some(val) = arg.strip_prefix("--root=") {
+            root_override = Some(PathBuf::from(val));
+        } else {
+            match arg {
+                "--release" => release = true,
+                "--backend" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--backend` requires `bundle` or `native`");
+                        return ExitCode::from(2);
+                    }
+                    match BuildBackend::parse(&args[i]) {
+                        Ok(b) => backend = b,
+                        Err(msg) => {
+                            eprintln!("error: {msg}");
+                            return ExitCode::from(2);
+                        }
+                    }
+                }
+                "--root" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--root` requires a directory path");
+                        return ExitCode::from(2);
+                    }
+                    root_override = Some(PathBuf::from(&args[i]));
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "USAGE: vitro install [--backend bundle|native] [--root <dir>] [path]"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro install`");
+                    return ExitCode::from(2);
+                }
+                val => positional.push(val.to_string()),
+            }
+        }
+        i += 1;
+    }
+
+    if positional.len() > 1 {
+        eprintln!("error: `vitro install` expects at most one `<path>`");
+        return ExitCode::from(2);
+    }
+
+    let install_root = match root_override.or_else(default_vitro_root) {
+        Some(r) => r,
+        None => {
+            eprintln!("error: could not determine install root (pass `--root <dir>`)");
+            return ExitCode::from(1);
+        }
+    };
+
+    let target_path = positional.first().map(String::as_str).unwrap_or(".");
+    let program = match load_program_for_cmd(target_path, false) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+
+    if let Err(code) = static_check_program(&program, false) {
+        return code;
+    }
+
+    let bin_name = program
+        .manifest
+        .as_ref()
+        .map(|m| m.name.clone())
+        .unwrap_or_else(|| binary_stem(target_path));
+    let bin_dir = install_root.join("bin");
+    let out_path = bin_dir.join(&bin_name);
+
+    let code = build_artifact(&program, &out_path, backend, release);
+    if code == ExitCode::SUCCESS {
+        println!("Installed `{bin_name}` to `{}`", out_path.display());
+    }
+    code
+}
+
+fn run_cmd_uninstall(args: &[String]) -> ExitCode {
+    let mut root_override: Option<PathBuf> = None;
+    let mut positional = Vec::new();
+
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--root=") {
+            root_override = Some(PathBuf::from(val));
+        } else {
+            match arg {
+                "--root" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--root` requires a directory path");
+                        return ExitCode::from(2);
+                    }
+                    root_override = Some(PathBuf::from(&args[i]));
+                }
+                "-h" | "--help" => {
+                    println!("USAGE: vitro uninstall [--root <dir>] <name>");
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro uninstall`");
+                    return ExitCode::from(2);
+                }
+                val => positional.push(val.to_string()),
+            }
+        }
+        i += 1;
+    }
+
+    if positional.len() != 1 {
+        eprintln!("error: `vitro uninstall` expects `<name>`");
+        return ExitCode::from(2);
+    }
+
+    let install_root = match root_override.or_else(default_vitro_root) {
+        Some(r) => r,
+        None => {
+            eprintln!("error: could not determine install root (pass `--root <dir>`)");
+            return ExitCode::from(1);
+        }
+    };
+
+    let name = &positional[0];
+    let bin_path = install_root.join("bin").join(name);
+    if !bin_path.exists() {
+        eprintln!(
+            "error: package `{name}` is not installed at `{}`",
+            bin_path.display()
+        );
+        return ExitCode::from(1);
+    }
+
+    if let Err(err) = fs::remove_file(&bin_path) {
+        eprintln!("error: failed to remove `{}`: {err}", bin_path.display());
+        return ExitCode::from(1);
+    }
+
+    println!("Removed `{}`", bin_path.display());
+    ExitCode::SUCCESS
+}
+
+fn default_vitro_root() -> Option<PathBuf> {
+    env::var_os("HOME")
+        .or_else(|| env::var_os("USERPROFILE"))
+        .map(PathBuf::from)
+        .map(|home| home.join(".vitro"))
+}
+
+fn run_cmd_exec_bundle(args: &[String]) -> ExitCode {
+    if args.is_empty() {
+        eprintln!("error: `vitro __exec` expects `<bundle_file> [args...]`");
+        return ExitCode::from(2);
+    }
+
+    let bundle_path = Path::new(&args[0]);
+    let prog_args = &args[1..];
+
+    match exec_bundle_file(bundle_path, prog_args) {
+        Ok(report) => {
+            for line in &report.stdout {
+                println!("{line}");
+            }
+            for log in &report.logs {
+                eprintln!("[{}] {}: {}", log.level, log.event, log.detail);
+            }
+            if let Value::Result(Err(err_val)) = &report.return_value {
+                eprintln!("Error: {err_val}");
+                return ExitCode::from(1);
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::from(1)
+        }
+    }
+}
+
+pub(crate) fn load_program_for_cmd(
+    target_path: &str,
+    json: bool,
+) -> Result<LoadedProgram, ExitCode> {
     let path = Path::new(target_path);
     if !path.exists() {
         eprintln!("error: path does not exist: `{target_path}`");
@@ -1168,7 +1476,11 @@ fn collect_targets_from_path(path: &Path, out: &mut Vec<InputTarget>) -> Result<
         }
         child_paths.sort();
         for p in child_paths {
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if p.is_dir() {
+                if name == ".git" || name == "target" {
+                    continue;
+                }
                 collect_targets_from_path(&p, out)?;
             } else if p.extension().and_then(|s| s.to_str()) == Some("vt") {
                 let kind = classify_vt_file(&p);
@@ -1256,7 +1568,11 @@ fn collect_vt_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
         for entry in entries {
             let entry = entry.map_err(|e| format!("directory entry error: {e}"))?;
             let p = entry.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
             if p.is_dir() {
+                if name == ".git" || name == "target" {
+                    continue;
+                }
                 collect_vt_files(&p, out)?;
             } else if p.extension().and_then(|s| s.to_str()) == Some("vt") {
                 out.push(p);
@@ -1267,7 +1583,7 @@ fn collect_vt_files(path: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     Err(format!("unsupported path type: `{}`", path.display()))
 }
 
-fn indent_json(json: &str, spaces: usize) -> String {
+pub(crate) fn indent_json(json: &str, spaces: usize) -> String {
     let pad = " ".repeat(spaces);
     json.lines()
         .map(|line| format!("{pad}{line}"))
