@@ -1,14 +1,22 @@
 use crate::span::Span;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Comment {
+    pub text: String,
+    pub span: Span,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Module {
     pub path: Vec<String>,
     pub items: Vec<Item>,
+    pub comments: Vec<Comment>,
     pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Item {
+    Import(ImportDecl),
     Capability(CapabilityDecl),
     TypeAlias(TypeAliasDecl),
     Struct(StructDecl),
@@ -16,6 +24,35 @@ pub enum Item {
     Function(FnDecl),
     Test(TestDecl),
     Mock(MockDecl),
+}
+
+impl Item {
+    pub fn span(&self) -> Span {
+        match self {
+            Item::Import(i) => i.span,
+            Item::Capability(c) => c.span,
+            Item::TypeAlias(t) => t.span,
+            Item::Struct(s) => s.span,
+            Item::Enum(e) => e.span,
+            Item::Function(f) => f.span,
+            Item::Test(t) => t.span,
+            Item::Mock(m) => m.span,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImportDecl {
+    pub path: Vec<String>,
+    pub items: ImportItems,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ImportItems {
+    Module,
+    All,
+    Named(Vec<String>),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +71,7 @@ pub struct MockDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct CapabilityDecl {
+    pub is_pub: bool,
     pub name: String,
     pub methods: Vec<CapMethod>,
     pub span: Span,
@@ -50,7 +88,9 @@ pub struct CapMethod {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct TypeAliasDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub base: TypeExpr,
     pub constraint: Option<Expr>,
     pub span: Span,
@@ -58,7 +98,9 @@ pub struct TypeAliasDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct StructDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub fields: Vec<FieldDecl>,
     pub span: Span,
 }
@@ -72,7 +114,9 @@ pub struct FieldDecl {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct EnumDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub variants: Vec<VariantDecl>,
     pub span: Span,
 }
@@ -93,7 +137,9 @@ pub enum VariantKind {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
+    pub is_pub: bool,
     pub name: String,
+    pub type_params: Vec<String>,
     pub params: Vec<Param>,
     pub return_type: Option<TypeExpr>,
     pub effects: Vec<EffectRef>,
@@ -111,10 +157,25 @@ pub struct Param {
 }
 
 #[derive(Debug, Clone, PartialEq)]
-pub struct TypeExpr {
-    pub name: String,
-    pub args: Vec<TypeExpr>,
-    pub span: Span,
+pub enum TypeExpr {
+    Named {
+        name: String,
+        args: Vec<TypeExpr>,
+        span: Span,
+    },
+    Fn {
+        params: Vec<TypeExpr>,
+        return_type: Box<TypeExpr>,
+        span: Span,
+    },
+}
+
+impl TypeExpr {
+    pub fn span(&self) -> Span {
+        match self {
+            TypeExpr::Named { span, .. } | TypeExpr::Fn { span, .. } => *span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +221,18 @@ pub enum Stmt {
         has_semi: bool,
         span: Span,
     },
+}
+
+impl Stmt {
+    pub fn span(&self) -> Span {
+        match self {
+            Stmt::Let { span, .. }
+            | Stmt::Assign { span, .. }
+            | Stmt::Return { span, .. }
+            | Stmt::Expr { span, .. } => *span,
+            Stmt::Mock(m) => m.span,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -210,7 +283,7 @@ pub enum ExprKind {
     ListLit(Vec<Expr>),
     Try(Box<Expr>),
     Closure {
-        params: Vec<String>,
+        params: Vec<ClosureParam>,
         body: Box<Expr>,
     },
     If {
@@ -239,6 +312,13 @@ pub enum ExprKind {
         end: Option<Box<Expr>>,
         inclusive: bool,
     },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClosureParam {
+    pub name: String,
+    pub ty: Option<TypeExpr>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]

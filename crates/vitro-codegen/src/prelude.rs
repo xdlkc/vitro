@@ -128,10 +128,39 @@ pub fn __vitro_max(a: i64, b: i64) -> i64 {
     a.max(b)
 }
 
+pub fn __vitro_parse_int(s: String) -> Result<i64, String> {
+    s.trim()
+        .parse::<i64>()
+        .map_err(|e| format!("invalid integer `{}`: {}", s, e))
+}
+
 pub fn __vt_list_push<T: Clone>(list: &[T], item: T) -> Vec<T> {
     let mut out = list.to_vec();
     out.push(item);
     out
+}
+
+pub fn __vt_list_map<T: Clone, U>(list: &[T], f: std::rc::Rc<dyn Fn(T) -> U>) -> Vec<U> {
+    list.iter().cloned().map(|item| f(item)).collect()
+}
+
+pub fn __vt_list_filter<T: Clone>(list: &[T], f: std::rc::Rc<dyn Fn(T) -> bool>) -> Vec<T> {
+    list.iter()
+        .filter(|item| f((*item).clone()))
+        .cloned()
+        .collect()
+}
+
+pub fn __vt_list_fold<T: Clone, U>(
+    list: &[T],
+    init: U,
+    f: std::rc::Rc<dyn Fn(U, T) -> U>,
+) -> U {
+    list.iter().cloned().fold(init, |acc, item| f(acc, item))
+}
+
+pub fn __vt_list_join(list: &[String], sep: String) -> String {
+    list.join(&sep)
 }
 
 pub fn __vt_map_set<K: Ord + Clone, V: Clone>(
@@ -160,8 +189,19 @@ pub fn builtin_capability_methods(cap: &str) -> Option<&'static [&'static str]> 
         "sys_clock" => Some(&["now_ms"]),
         "fs" => Some(&["read_text", "write_text", "exists"]),
         "log" => Some(&["info", "warn"]),
-        "json" => Some(&["stringify_str", "stringify_int", "pair", "object"]),
-        "http" => Some(&["get", "respond_once"]),
+        "json" => Some(&[
+            "stringify_str",
+            "stringify_int",
+            "pair",
+            "object",
+            "parse_object",
+            "get_str",
+            "get_int",
+        ]),
+        "http" => Some(&["get", "respond_once", "serve"]),
+        "env" => Some(&["args", "get"]),
+        "hash" => Some(&["sha256"]),
+        "task" => Some(&["sleep_ms"]),
         _ => None,
     }
 }
@@ -223,6 +263,331 @@ pub const BUILTIN_CAP_JSON_BODY: &str = r#"    pub fn stringify_str(s: String) -
     }
     pub fn object(pairs: Vec<String>) -> String {
         format!("{{{}}}", pairs.join(","))
+    }
+
+    enum __VtJsonValue {
+        Null,
+        Bool(bool),
+        Int(i64),
+        Float(f64),
+        String(String),
+        Array(Vec<__VtJsonValue>),
+        Object(BTreeMap<String, __VtJsonValue>),
+    }
+
+    impl __VtJsonValue {
+        fn to_compact_string(&self) -> String {
+            match self {
+                __VtJsonValue::Null => "null".to_string(),
+                __VtJsonValue::Bool(b) => {
+                    if *b {
+                        "true".to_string()
+                    } else {
+                        "false".to_string()
+                    }
+                }
+                __VtJsonValue::Int(i) => i.to_string(),
+                __VtJsonValue::Float(f) => {
+                    if f.is_finite() {
+                        let s = f.to_string();
+                        if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                            format!("{}.0", s)
+                        } else {
+                            s
+                        }
+                    } else {
+                        "null".to_string()
+                    }
+                }
+                __VtJsonValue::String(s) => stringify_str(s.clone()),
+                __VtJsonValue::Array(items) => {
+                    let parts: Vec<String> = items.iter().map(|v| v.to_compact_string()).collect();
+                    format!("[{}]", parts.join(","))
+                }
+                __VtJsonValue::Object(map) => {
+                    let parts: Vec<String> = map
+                        .iter()
+                        .map(|(k, v)| format!("{}:{}", stringify_str(k.clone()), v.to_compact_string()))
+                        .collect();
+                    format!("{{{}}}", parts.join(","))
+                }
+            }
+        }
+
+        fn to_field_string(&self) -> String {
+            match self {
+                __VtJsonValue::String(s) => s.clone(),
+                other => other.to_compact_string(),
+            }
+        }
+    }
+
+    struct __VtJsonParser<'a> {
+        bytes: &'a [u8],
+        pos: usize,
+    }
+
+    impl<'a> __VtJsonParser<'a> {
+        fn skip_ws(&mut self) {
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if matches!(b, b' ' | b'\t' | b'\n' | b'\r') {
+                    self.pos += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+
+        fn peek(&self) -> Option<u8> {
+            self.bytes.get(self.pos).copied()
+        }
+
+        fn parse_root(input: &str) -> Result<__VtJsonValue, String> {
+            let mut p = __VtJsonParser {
+                bytes: input.as_bytes(),
+                pos: 0,
+            };
+            p.skip_ws();
+            let val = p.parse_value()?;
+            p.skip_ws();
+            if p.pos < p.bytes.len() {
+                return Err(format!("unexpected trailing content at byte {}", p.pos));
+            }
+            Ok(val)
+        }
+
+        fn parse_value(&mut self) -> Result<__VtJsonValue, String> {
+            self.skip_ws();
+            match self.peek() {
+                Some(b'n') => {
+                    if self.bytes[self.pos..].starts_with(b"null") {
+                        self.pos += 4;
+                        Ok(__VtJsonValue::Null)
+                    } else {
+                        Err(format!("invalid literal at byte {}", self.pos))
+                    }
+                }
+                Some(b't') => {
+                    if self.bytes[self.pos..].starts_with(b"true") {
+                        self.pos += 4;
+                        Ok(__VtJsonValue::Bool(true))
+                    } else {
+                        Err(format!("invalid boolean at byte {}", self.pos))
+                    }
+                }
+                Some(b'f') => {
+                    if self.bytes[self.pos..].starts_with(b"false") {
+                        self.pos += 5;
+                        Ok(__VtJsonValue::Bool(false))
+                    } else {
+                        Err(format!("invalid boolean at byte {}", self.pos))
+                    }
+                }
+                Some(b'"') => self.parse_string().map(__VtJsonValue::String),
+                Some(b'[') => self.parse_array(),
+                Some(b'{') => self.parse_object_inner(),
+                Some(b'-') | Some(b'0'..=b'9') => self.parse_number(),
+                Some(other) => Err(format!(
+                    "unexpected JSON byte '{}' at {}",
+                    other as char, self.pos
+                )),
+                None => Err("unexpected end of JSON input".to_string()),
+            }
+        }
+
+        fn parse_string(&mut self) -> Result<String, String> {
+            if self.peek() != Some(b'"') {
+                return Err(format!("expected '\"' at byte {}", self.pos));
+            }
+            self.pos += 1;
+            let mut out = String::new();
+            while self.pos < self.bytes.len() {
+                let b = self.bytes[self.pos];
+                if b == b'"' {
+                    self.pos += 1;
+                    return Ok(out);
+                }
+                if b == b'\\' {
+                    self.pos += 1;
+                    let esc = *self
+                        .bytes
+                        .get(self.pos)
+                        .ok_or_else(|| "unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'b' => out.push('\x08'),
+                        b'f' => out.push('\x0c'),
+                        b'u' => {
+                            let code = self.parse_hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u") {
+                                    self.pos += 2;
+                                    let low = self.parse_hex4()?;
+                                    if (0xDC00..=0xDFFF).contains(&low) {
+                                        let combined =
+                                            0x10000 + (((code - 0xD800) << 10) | (low - 0xDC00));
+                                        if let Some(ch) = char::from_u32(combined) {
+                                            out.push(ch);
+                                            continue;
+                                        }
+                                    }
+                                }
+                                return Err("invalid UTF-16 surrogate in JSON string".to_string());
+                            }
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| "invalid unicode scalar in JSON string".to_string())?;
+                            out.push(ch);
+                        }
+                        other => return Err(format!("invalid escape '\\{}'", other as char)),
+                    }
+                } else {
+                    let s = std::str::from_utf8(&self.bytes[self.pos..])
+                        .map_err(|_| "invalid UTF-8 in JSON".to_string())?;
+                    let ch = s
+                        .chars()
+                        .next()
+                        .ok_or_else(|| "unterminated string".to_string())?;
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+            Err("unterminated JSON string".to_string())
+        }
+
+        fn parse_hex4(&mut self) -> Result<u32, String> {
+            let slice = self
+                .bytes
+                .get(self.pos..self.pos + 4)
+                .ok_or_else(|| "truncated \\u escape".to_string())?;
+            self.pos += 4;
+            let hex_str =
+                std::str::from_utf8(slice).map_err(|_| "invalid \\u escape".to_string())?;
+            u32::from_str_radix(hex_str, 16)
+                .map_err(|_| "invalid hex in \\u escape".to_string())
+        }
+
+        fn parse_number(&mut self) -> Result<__VtJsonValue, String> {
+            let start = self.pos;
+            if self.peek() == Some(b'-') {
+                self.pos += 1;
+            }
+            let mut is_float = false;
+            while let Some(b) = self.peek() {
+                match b {
+                    b'0'..=b'9' => self.pos += 1,
+                    b'.' | b'e' | b'E' => {
+                        is_float = true;
+                        self.pos += 1;
+                        if matches!(b, b'e' | b'E') && matches!(self.peek(), Some(b'+') | Some(b'-'))
+                        {
+                            self.pos += 1;
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let num_str = std::str::from_utf8(&self.bytes[start..self.pos])
+                .map_err(|_| "invalid JSON number".to_string())?;
+            if is_float {
+                let f: f64 = num_str
+                    .parse()
+                    .map_err(|_| format!("invalid JSON float `{}`", num_str))?;
+                Ok(__VtJsonValue::Float(f))
+            } else {
+                let i: i64 = num_str
+                    .parse()
+                    .map_err(|_| format!("invalid JSON int `{}`", num_str))?;
+                Ok(__VtJsonValue::Int(i))
+            }
+        }
+
+        fn parse_array(&mut self) -> Result<__VtJsonValue, String> {
+            self.pos += 1;
+            let mut items = Vec::new();
+            self.skip_ws();
+            if self.peek() == Some(b']') {
+                self.pos += 1;
+                return Ok(__VtJsonValue::Array(items));
+            }
+            loop {
+                items.push(self.parse_value()?);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b']') => {
+                        self.pos += 1;
+                        return Ok(__VtJsonValue::Array(items));
+                    }
+                    _ => return Err(format!("expected ',' or ']' in JSON array at {}", self.pos)),
+                }
+            }
+        }
+
+        fn parse_object_inner(&mut self) -> Result<__VtJsonValue, String> {
+            self.pos += 1;
+            let mut map = BTreeMap::new();
+            self.skip_ws();
+            if self.peek() == Some(b'}') {
+                self.pos += 1;
+                return Ok(__VtJsonValue::Object(map));
+            }
+            loop {
+                self.skip_ws();
+                let key = self.parse_string()?;
+                self.skip_ws();
+                if self.peek() != Some(b':') {
+                    return Err(format!("expected ':' in JSON object at {}", self.pos));
+                }
+                self.pos += 1;
+                let val = self.parse_value()?;
+                map.insert(key, val);
+                self.skip_ws();
+                match self.peek() {
+                    Some(b',') => self.pos += 1,
+                    Some(b'}') => {
+                        self.pos += 1;
+                        return Ok(__VtJsonValue::Object(map));
+                    }
+                    _ => return Err(format!("expected ',' or '}}' in JSON object at {}", self.pos)),
+                }
+            }
+        }
+    }
+
+    pub fn parse_object(raw: String) -> Result<BTreeMap<String, String>, String> {
+        match __VtJsonParser::parse_root(&raw)? {
+            __VtJsonValue::Object(map) => Ok(map
+                .into_iter()
+                .map(|(k, v)| (k, v.to_field_string()))
+                .collect()),
+            _ => Err("expected JSON object".to_string()),
+        }
+    }
+
+    pub fn get_str(raw: String, key: String) -> Option<String> {
+        match __VtJsonParser::parse_root(&raw).ok()? {
+            __VtJsonValue::Object(mut map) => match map.remove(&key)? {
+                __VtJsonValue::String(s) => Some(s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn get_int(raw: String, key: String) -> Option<i64> {
+        match __VtJsonParser::parse_root(&raw).ok()? {
+            __VtJsonValue::Object(map) => match map.get(&key)? {
+                __VtJsonValue::Int(n) => Some(*n),
+                _ => None,
+            },
+            _ => None,
+        }
     }"#;
 
 pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result<String, String> {
@@ -310,4 +675,146 @@ pub const BUILTIN_CAP_HTTP_BODY: &str = r#"    pub fn get(url: String) -> Result
         let req_text = String::from_utf8_lossy(&req);
         let first_line = req_text.lines().next().unwrap_or("").trim().to_string();
         Ok(first_line)
+    }
+    pub fn serve(
+        port: i64,
+        max_requests: i64,
+        handler: std::rc::Rc<dyn Fn(String, String) -> String>,
+    ) -> Result<i64, String> {
+        if !(1..=65535).contains(&port) {
+            return Err(format!("invalid port: {}", port));
+        }
+        if max_requests < 0 {
+            return Err(format!("invalid max_requests: {}", max_requests));
+        }
+        let listener =
+            TcpListener::bind(format!("127.0.0.1:{}", port)).map_err(|e| e.to_string())?;
+        let mut handled: i64 = 0;
+        for _ in 0..max_requests {
+            let (mut stream, _) = listener.accept().map_err(|e| e.to_string())?;
+            let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut buf = [0u8; 4096];
+            let mut req = Vec::new();
+            loop {
+                match stream.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req.extend_from_slice(&buf[..n]);
+                        if req.windows(4).any(|w| w == b"\r\n\r\n")
+                            || req.windows(2).any(|w| w == b"\n\n")
+                            || req.len() >= 65536
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            let req_text = String::from_utf8_lossy(&req);
+            let first_line = req_text.lines().next().unwrap_or("").trim();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("GET").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+            let body = handler(method, path);
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream
+                .write_all(resp.as_bytes())
+                .map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())?;
+            handled += 1;
+        }
+        Ok(handled)
+    }"#;
+
+pub const BUILTIN_CAP_ENV_BODY: &str = r#"    pub fn args() -> Vec<String> {
+        std::env::args().collect()
+    }
+    pub fn get(key: String) -> Option<String> {
+        std::env::var(&key).ok()
+    }"#;
+
+pub const BUILTIN_CAP_HASH_BODY: &str = r#"    pub fn sha256(input: String) -> String {
+        const K: [u32; 64] = [
+            0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+            0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+            0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+            0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+            0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+            0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+            0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+            0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+        ];
+        let mut h: [u32; 8] = [
+            0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+            0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+        ];
+        let mut data = input.as_bytes().to_vec();
+        let bit_len = (data.len() as u64) * 8;
+        data.push(0x80);
+        while data.len() % 64 != 56 {
+            data.push(0);
+        }
+        data.extend_from_slice(&bit_len.to_be_bytes());
+        for chunk in data.chunks_exact(64) {
+            let mut w = [0u32; 64];
+            for i in 0..16 {
+                w[i] = u32::from_be_bytes([
+                    chunk[i * 4],
+                    chunk[i * 4 + 1],
+                    chunk[i * 4 + 2],
+                    chunk[i * 4 + 3],
+                ]);
+            }
+            for i in 16..64 {
+                let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+                let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+                w[i] = w[i - 16]
+                    .wrapping_add(s0)
+                    .wrapping_add(w[i - 7])
+                    .wrapping_add(s1);
+            }
+            let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+            for i in 0..64 {
+                let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let temp1 = hh
+                    .wrapping_add(s1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[i])
+                    .wrapping_add(w[i]);
+                let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                let temp2 = s0.wrapping_add(maj);
+                hh = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(temp1);
+                d = c;
+                c = b;
+                b = a;
+                a = temp1.wrapping_add(temp2);
+            }
+            h[0] = h[0].wrapping_add(a);
+            h[1] = h[1].wrapping_add(b);
+            h[2] = h[2].wrapping_add(c);
+            h[3] = h[3].wrapping_add(d);
+            h[4] = h[4].wrapping_add(e);
+            h[5] = h[5].wrapping_add(f);
+            h[6] = h[6].wrapping_add(g);
+            h[7] = h[7].wrapping_add(hh);
+        }
+        format!(
+            "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+            h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+        )
+    }"#;
+
+pub const BUILTIN_CAP_TASK_BODY: &str = r#"    pub fn sleep_ms(ms: i64) {
+        if ms > 0 {
+            std::thread::sleep(Duration::from_millis(ms as u64));
+        }
     }"#;

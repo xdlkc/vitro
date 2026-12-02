@@ -15,6 +15,7 @@ pub struct ClosureValue {
     pub params: Vec<String>,
     pub body: Expr,
     pub env: Vec<BTreeMap<String, Binding>>,
+    pub module_idx: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +103,10 @@ pub enum Value {
         inclusive: bool,
     },
     Closure(ClosureValue),
+    Function {
+        module_idx: usize,
+        name: String,
+    },
 }
 
 impl Value {
@@ -120,6 +125,7 @@ impl Value {
             Value::Result(_) => "Result",
             Value::Range { .. } => "Range",
             Value::Closure(_) => "Closure",
+            Value::Function { .. } => "Function",
         }
     }
 
@@ -233,6 +239,7 @@ impl fmt::Display for Value {
                 Ok(())
             }
             Value::Closure(c) => write!(f, "|{}| <closure>", c.params.join(", ")),
+            Value::Function { name, .. } => write!(f, "<fn {name}>"),
         }
     }
 }

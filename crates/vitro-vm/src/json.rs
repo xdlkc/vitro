@@ -602,6 +602,11 @@ pub fn value_to_json(val: &Value) -> JsonValue {
                 JsonValue::Array(c.params.iter().cloned().map(JsonValue::String).collect()),
             );
         }
+        Value::Function { module_idx, name } => {
+            obj.insert("kind".into(), JsonValue::String("Function".into()));
+            obj.insert("module_idx".into(), JsonValue::Int(*module_idx as i64));
+            obj.insert("name".into(), JsonValue::String(name.clone()));
+        }
     }
     JsonValue::Object(obj)
 }
@@ -806,10 +811,64 @@ pub fn json_to_value(json: &JsonValue) -> Result<Value, RuntimeError> {
                 inclusive,
             })
         }
+        "Function" => {
+            let module_idx = json
+                .get("module_idx")
+                .and_then(JsonValue::as_i64)
+                .unwrap_or(0)
+                .max(0) as usize;
+            let name = json
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    RuntimeError::new(RuntimeErrorKind::InvalidTrace, "missing Function name")
+                })?
+                .to_string();
+            Ok(Value::Function { module_idx, name })
+        }
         other => Err(RuntimeError::new(
             RuntimeErrorKind::InvalidTrace,
             format!("unsupported trace value kind `{other}`"),
         )),
+    }
+}
+
+pub fn json_parse_object_map(raw: &str) -> Result<BTreeMap<String, String>, String> {
+    let val = parse_json(raw).map_err(|e| e.message)?;
+    let JsonValue::Object(obj) = val else {
+        return Err("expected JSON object".to_string());
+    };
+    let mut out = BTreeMap::new();
+    for (k, v) in obj {
+        let formatted = match v {
+            JsonValue::String(s) => s,
+            JsonValue::Int(i) => i.to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Null => "null".to_string(),
+            other => other.to_compact_string(),
+        };
+        out.insert(k, formatted);
+    }
+    Ok(out)
+}
+
+pub fn json_get_str(raw: &str, key: &str) -> Option<String> {
+    let Ok(JsonValue::Object(obj)) = parse_json(raw) else {
+        return None;
+    };
+    match obj.get(key) {
+        Some(JsonValue::String(s)) => Some(s.clone()),
+        _ => None,
+    }
+}
+
+pub fn json_get_int(raw: &str, key: &str) -> Option<i64> {
+    let Ok(JsonValue::Object(obj)) = parse_json(raw) else {
+        return None;
+    };
+    match obj.get(key) {
+        Some(JsonValue::Int(n)) => Some(*n),
+        _ => None,
     }
 }
 
@@ -864,5 +923,24 @@ mod tests {
             let round = json_to_value(&j).expect("roundtrip value");
             assert_eq!(round, v);
         }
+    }
+
+    #[test]
+    fn json_object_and_field_extractors_handle_scalars_escapes_and_nested() {
+        let raw = r#"{"title":"hi \"vitro\"\n","count":42,"ok":true,"empty":null,"nested":{"a":1},"arr":[1,2]}"#;
+        let obj = json_parse_object_map(raw).expect("parse object");
+        assert_eq!(obj.get("title").map(String::as_str), Some("hi \"vitro\"\n"));
+        assert_eq!(obj.get("count").map(String::as_str), Some("42"));
+        assert_eq!(obj.get("ok").map(String::as_str), Some("true"));
+        assert_eq!(obj.get("empty").map(String::as_str), Some("null"));
+        assert_eq!(obj.get("nested").map(String::as_str), Some("{\"a\":1}"));
+        assert_eq!(obj.get("arr").map(String::as_str), Some("[1,2]"));
+
+        assert_eq!(json_get_str(raw, "title").as_deref(), Some("hi \"vitro\"\n"));
+        assert_eq!(json_get_str(raw, "count"), None);
+        assert_eq!(json_get_int(raw, "count"), Some(42));
+        assert_eq!(json_get_int(raw, "title"), None);
+        assert!(json_parse_object_map("[1, 2]").is_err());
+        assert!(json_parse_object_map("{bad").is_err());
     }
 }

@@ -1,6 +1,40 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use vitro_check::query::{query_impact, query_module};
-use vitro_check::{Fix, Severity, check_files, check_source};
+use vitro_check::{
+    Fix, Manifest, Severity, check_files, check_program, check_source, load_program,
+};
 use vitro_syntax::parse_module;
+
+static TEMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let id = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "vitro_check_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
 
 #[test]
 fn golden_examples_pass_with_zero_diagnostics() {
@@ -442,5 +476,412 @@ fn query_impact_tracks_callers_types_capabilities_and_effects() {
             "transfer",
             "mock db"
         ]
+    );
+}
+
+#[test]
+fn generics_and_type_inference_check_cleanly() {
+    let valid_src = r#"
+module test::generics
+
+struct Page<T> {
+  items: List<T>,
+  total: Int,
+}
+
+enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+
+type PairList<A, B> = List<Either<A, B>>
+
+fn identity<T>(x: T) -> T {
+  x
+}
+
+fn first_or<T>(xs: List<T>, fallback: T) -> T {
+  match xs.get(0) {
+    Some(v) => v,
+    None => fallback,
+  }
+}
+
+fn run() -> Int {
+  let a = identity(42)
+  let s = identity("ok")
+  let p = Page { items: [a, 10], total: 2 }
+  let empty_p: Page<Int> = Page { items: [], total: 0 }
+  let e1: Either<Int, String> = Either::Left(p.total + empty_p.total)
+  let e2 = Either::Right(s)
+  let _pair_list: PairList<Int, String> = [e1, e2]
+  let chosen = match e1 {
+    Either::Left(n) => n,
+    Either::Right(msg) => msg.len(),
+  }
+  first_or(p.items, chosen)
+}
+"#;
+    let diags = check_source("generics.vt", valid_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let invalid_src = r#"
+module test::generics_bad
+
+struct Box<T> {
+  val: T,
+}
+
+fn identity<T>(x: T) -> T {
+  x
+}
+
+fn bad() -> Int {
+  let b: Box<Int> = Box { val: "wrong" }
+  let _bad_arity: Box<Int, String> = Box { val: 1 }
+  let s: String = identity(123)
+  b.val + s.len()
+}
+"#;
+    let bad_diags = check_source("generics_bad.vt", invalid_src);
+    let e2003_count = bad_diags.iter().filter(|d| d.code == "E2003").count();
+    assert!(
+        e2003_count >= 3,
+        "expected >= 3 E2003 errors, got: {bad_diags:?}"
+    );
+}
+
+#[test]
+fn first_class_functions_and_closures_check_types_and_effects() {
+    let valid_src = r#"
+module test::closures
+
+fn apply_twice(x: Int, f: Fn(Int) -> Int) -> Int {
+  f(f(x))
+}
+
+fn double(n: Int) -> Int {
+  n * 2
+}
+
+fn test_closures() -> Int effects [io.write] {
+  let add_one: Fn(Int) -> Int = |x| x + 1
+  let sum = |a: Int, b: Int| a + b
+  let zero: Fn() -> Int = || 0
+  let xs = [1, 2, 3]
+  let mapped = xs.map(|n| n * 10).map(double)
+  let filtered = mapped.filter(|n| {
+    io.println(to_string(n))
+    n > 10
+  })
+  let total = filtered.fold(zero(), |acc, item| acc + item)
+  apply_twice(sum(add_one(1), total), |v| v + 2)
+}
+"#;
+    let diags = check_source("closures.vt", valid_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let invalid_src = r#"
+module test::closures_bad
+
+fn apply(x: Int, f: Fn(Int) -> Int) -> Int {
+  f(x)
+}
+
+fn bad(xs: List<Int>) -> Int {
+  let _a = xs.map(|x: String| x.len())
+  let _b = xs.filter(|x| x + 1)
+  let _c = apply(1, |x| "not_int")
+  let n = 5
+  n(1)
+}
+"#;
+    let bad_diags = check_source("closures_bad.vt", invalid_src);
+    let e2003_count = bad_diags.iter().filter(|d| d.code == "E2003").count();
+    assert!(
+        e2003_count >= 4,
+        "expected >= 4 E2003 errors, got: {bad_diags:?}"
+    );
+}
+
+#[test]
+fn control_flow_definite_return_and_unreachable_w3002() {
+    let valid_src = r#"
+module test::cfa_ok
+
+fn abs_if(x: Int) -> Int {
+  if x < 0 {
+    return -x
+  } else {
+    return x
+  }
+}
+
+fn unwrap_match(opt: Option<Int>) -> Int {
+  match opt {
+    Some(v) => { return v },
+    None => { return 0 },
+  }
+}
+
+fn mixed_diverge(b: Bool) -> Int {
+  if b {
+    10
+  } else {
+    return 20
+  }
+}
+"#;
+    let diags = check_source("cfa_ok.vt", valid_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let bad_src = r#"
+module test::cfa_bad
+
+fn missing_else(b: Bool) -> Int {
+  if b {
+    return 1
+  }
+}
+
+fn partial_else(b: Bool) -> Int {
+  if b {
+    return 1
+  } else {
+    let _x = 2
+  }
+}
+
+fn loop_not_guaranteed(cond: Bool) -> Int {
+  while cond {
+    return 1
+  }
+}
+
+fn dead_after_return() -> Int {
+  return 1
+  let _dead = 2
+  3
+}
+
+fn dead_after_if_return(b: Bool) -> Int {
+  if b {
+    return 1
+  } else {
+    return 2
+  }
+  42
+}
+
+fn dead_in_loop(xs: List<Int>) -> Int {
+  let mut acc = 0
+  for x in xs {
+    if x == 0 {
+      continue
+      acc = acc + 1
+    }
+    break
+    acc = acc + x
+  }
+  acc
+}
+"#;
+    let bad_diags = check_source("cfa_bad.vt", bad_src);
+    let e2003_count = bad_diags.iter().filter(|d| d.code == "E2003").count();
+    let w3002_count = bad_diags.iter().filter(|d| d.code == "W3002").count();
+    assert_eq!(e2003_count, 3, "expected 3 definite-return E2003s: {bad_diags:?}");
+    assert_eq!(w3002_count, 4, "expected 4 unreachable W3002 warnings: {bad_diags:?}");
+}
+
+#[test]
+fn wave2_builtins_and_capabilities_type_and_effect_check() {
+    let valid_src = r#"
+module test::wave2_builtins
+
+fn pure_pipeline(raw: String) -> Result<Int, String> {
+  let parts = raw.replace(";", ",").split(",")
+  let joined = parts.join("|")
+  let digest = hash.sha256(joined)
+  let _obj = json.parse_object(raw)?
+  let _s = json.get_str(raw, "name")
+  let n_opt = json.get_int(raw, "count")
+  let parsed = parse_int("42")?
+  match n_opt {
+    Some(n) => Ok(n + parsed + digest.len()),
+    None => Ok(parsed),
+  }
+}
+
+fn impure_pipeline() -> Result<Int, String>
+  effects [env.read, clock.sleep, net.http]
+{
+  let args = env.args()
+  let _port_str = env.get("PORT")
+  task.sleep_ms(10)
+  let _n = args.len()
+  http.serve(8080, 1, |method, path| method + ":" + path)
+}
+"#;
+    let diags = check_source("wave2_builtins.vt", valid_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let invalid_src = r#"
+module test::wave2_builtins_bad
+
+fn bad_calls() -> Unit {
+  let _ = env.args()
+  task.sleep_ms(5)
+  let _ = http.serve(8080, 1, |m, p| m + p)
+  let _ = [1, 2].join(",")
+  ()
+}
+"#;
+    let bad_diags = check_source("wave2_builtins_bad.vt", invalid_src);
+    let effects: Vec<_> = bad_diags
+        .iter()
+        .filter(|d| d.code == "E2001")
+        .filter_map(|d| d.fix.as_ref().map(|Fix::AddEffect { effect, .. }| effect.as_str()))
+        .collect();
+    assert_eq!(effects, vec!["env.read", "clock.sleep", "net.http"]);
+    assert!(bad_diags
+        .iter()
+        .any(|d| d.code == "E2003" && d.message.contains("List.join")));
+}
+
+#[test]
+fn manifest_parser_handles_defaults_and_errors() {
+    let m = Manifest::parse(
+        "[package]\nname = \"task_hub\"\nversion = \"0.2.0\"\n",
+        "vitro.toml",
+    )
+    .expect("valid manifest");
+    assert_eq!(m.name, "task_hub");
+    assert_eq!(m.version, "0.2.0");
+    assert_eq!(m.entry, "src/main.vt");
+
+    let err = Manifest::parse("name = \"orphan\"\n", "vitro.toml")
+        .expect_err("missing [package] should error");
+    assert_eq!(err[0].code, "E0001");
+}
+
+#[test]
+fn multi_file_project_loads_checks_and_enforces_pub_and_cycles() {
+    // 1. Valid multi-file project with vitro.toml + diamond imports + all import forms
+    let tmp = TempDir::new("valid_proj");
+    fs::create_dir_all(tmp.path().join("src")).unwrap();
+    fs::write(
+        tmp.path().join("vitro.toml"),
+        "[package]\nname = \"task_hub\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/models.vt"),
+        r#"module models
+
+pub type NonEmpty = String(len >= 1)
+
+pub struct Task<T> {
+  id: Int,
+  title: NonEmpty,
+  meta: T,
+}
+
+pub enum State {
+  Todo,
+  Done(Int),
+}
+
+fn secret_helper() -> Int {
+  99
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/store.vt"),
+        r#"module store
+
+import models::{Task, State}
+
+pub capability repo {
+  fn save(t: Task<String>) -> State effects [repo.write]
+}
+
+pub fn make_task(id: Int, title: String) -> Task<String> {
+  Task { id: id, title: title, meta: "ok" }
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        tmp.path().join("src/main.vt"),
+        r#"module main
+
+import models
+import store::*
+
+fn main() -> Int effects [repo.write] {
+  let t: models::Task<String> = make_task(1, "ship v2")
+  match repo.save(t) {
+    models::State::Todo => t.id,
+    models::State::Done(n) => n,
+  }
+}
+"#,
+    )
+    .unwrap();
+
+    let prog = load_program(tmp.path()).expect("project should load cleanly");
+    assert_eq!(prog.modules.len(), 3);
+    assert_eq!(prog.entry_module, vec!["main"]);
+    let report = check_program(&prog);
+    assert!(
+        report.is_ok() && report.diagnostics.is_empty(),
+        "expected 0 diagnostics, got:\n{}",
+        report.to_human()
+    );
+
+    // 2. Sibling-dir multi-file project without vitro.toml
+    let sib = TempDir::new("sibling_proj");
+    fs::write(
+        sib.path().join("util.vt"),
+        "module util\npub fn inc(x: Int) -> Int { x + 1 }\nfn priv_fn() -> Int { 0 }\n",
+    )
+    .unwrap();
+    fs::write(
+        sib.path().join("app.vt"),
+        r#"module app
+import util
+import util::{priv_fn}
+
+fn main() -> Int {
+  let _a = util::priv_fn()
+  let _b = priv_fn()
+  util::inc(1)
+}
+"#,
+    )
+    .unwrap();
+    let sib_prog = load_program(&sib.path().join("app.vt")).expect("sibling project loads");
+    let sib_report = check_program(&sib_prog);
+    let e1004_count = sib_report
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == "E1004")
+        .count();
+    assert_eq!(
+        e1004_count, 2,
+        "expected 2 E1004 private access errors, got:\n{}",
+        sib_report.to_human()
+    );
+
+    // 3. Cyclic import detection -> E1003
+    let cyc = TempDir::new("cyclic_proj");
+    fs::write(cyc.path().join("a.vt"), "module a\nimport b\nfn fa() -> Int { 1 }\n").unwrap();
+    fs::write(cyc.path().join("b.vt"), "module b\nimport a\nfn fb() -> Int { 2 }\n").unwrap();
+    let cyc_errs = load_program(&cyc.path().join("a.vt")).expect_err("cycle must fail");
+    assert!(
+        cyc_errs.iter().any(|d| d.code == "E1003"),
+        "expected E1003 cyclic import diagnostic, got: {cyc_errs:?}"
     );
 }

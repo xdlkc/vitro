@@ -1,0 +1,77 @@
+module store
+
+import models::{Priority, Task, TaskStatus, Title}
+
+// External audit sink capability, mocked during offline unit tests.
+pub capability audit_sink {
+  fn record(event: String, digest: String) -> Unit effects [audit.write]
+}
+
+pub fn compute_digest(title: Title, priority: Priority) -> String {
+  hash.sha256(title + ":" + to_string(priority))
+}
+
+fn parse_status(raw_status: Option<String>) -> TaskStatus {
+  match raw_status {
+    Some(s) => {
+      if s == "in_progress" {
+        TaskStatus::InProgress
+      } else if s == "done" {
+        TaskStatus::Done
+      } else {
+        TaskStatus::Open
+      }
+    },
+    None => TaskStatus::Open,
+  }
+}
+
+pub fn parse_task(id: Int, raw: String) -> Result<Task, String> {
+  let _obj = json.parse_object(raw)?
+  let raw_title = match json.get_str(raw, "title") {
+    Some(t) => t.trim(),
+    None => "",
+  }
+  if raw_title.len() < 1 {
+    return Err("`title` must be non-empty")
+  }
+  let priority = match json.get_int(raw, "priority") {
+    Some(p) => p,
+    None => 0,
+  }
+  if priority < 1 || priority > 5 {
+    return Err("`priority` must be in 1..=5")
+  }
+  let status = parse_status(json.get_str(raw, "status"))
+  let digest = compute_digest(raw_title, priority)
+  Ok(Task {
+    id: id,
+    title: raw_title,
+    priority: priority,
+    status: status,
+    digest: digest,
+  })
+}
+
+pub fn record_audit(task: Task, action: String) -> Unit effects [audit.write] {
+  audit_sink.record(action, task.digest)
+}
+
+test "parse_task computes sha256 digest and records audit" {
+  let raw = "{\"title\":\"Ship v2\",\"priority\":5,\"status\":\"in_progress\"}"
+  match parse_task(101, raw) {
+    Ok(task) => {
+      assert(task.title == "Ship v2", "title parsed")
+      assert(task.priority == 5, "priority parsed")
+      assert(task.digest == hash.sha256("Ship v2:5"), "digest matches sha256")
+      mock audit_sink {
+        fn record(event: String, digest: String) -> Unit {
+          assert(event == "created", "audit event matches")
+          assert(digest.len() == 64, "sha256 hex length is 64")
+        }
+      }
+      record_audit(task, "created")
+    },
+    Err(err) => assert(false, err),
+  }
+}

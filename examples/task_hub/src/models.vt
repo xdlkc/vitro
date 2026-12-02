@@ -1,0 +1,38 @@
+module models
+
+// Domain models, refinement types, and generic pagination container for task_hub.
+pub type Title = String(len >= 1)
+
+pub type Priority = Int(1..=5)
+
+pub enum TaskStatus {
+  Open,
+  InProgress,
+  Done,
+}
+
+pub struct Task {
+  id: Int,
+  title: Title,
+  priority: Priority,
+  status: TaskStatus,
+  digest: String,
+}
+
+pub struct Page<T> {
+  items: List<T>,
+  total: Int,
+  page: Int,
+}
+
+pub fn status_label(status: TaskStatus) -> String {
+  match status {
+    TaskStatus::Open => "open",
+    TaskStatus::InProgress => "in_progress",
+    TaskStatus::Done => "done",
+  }
+}
+
+pub fn make_page<T>(items: List<T>, total: Int, page: Int) -> Page<T> {
+  Page { items: items, total: total, page: page }
+}

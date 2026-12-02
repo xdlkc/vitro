@@ -7,14 +7,14 @@ pub mod token;
 
 pub use ast::*;
 pub use fmt::format_module;
-pub use lexer::{SyntaxError, lex};
+pub use lexer::{SyntaxError, lex, lex_with_comments};
 pub use parser::Parser;
 pub use span::{LineIndex, Span};
 pub use token::{Token, TokenKind};
 
 pub fn parse_module(source: &str) -> Result<Module, Vec<SyntaxError>> {
-    let tokens = lex(source)?;
-    Parser::new(tokens).parse_module()
+    let (tokens, comments) = lex_with_comments(source)?;
+    Parser::new_with_comments(tokens, comments).parse_module()
 }
 
 #[cfg(test)]
@@ -199,5 +199,153 @@ test "loops \"and\" indexing" {
         assert!(f1.contains("-(a + b)"));
         assert!(f1.contains("1.0"));
         assert!(f1.contains("if (Flag { ok: true }).ok"));
+    }
+
+    #[test]
+    fn parses_and_formats_wave2_imports_pub_generics_and_fn_types() {
+        let src = r#"
+module app::wave2
+
+import app::models
+import app::store::{Repo, save}
+import app::prelude::*
+
+pub capability cache {
+  fn get(key: String) -> Option<String> effects [cache.read]
+}
+
+pub type Id<T> = T
+
+pub struct Page<T> {
+  items: List<T>,
+  total: Int,
+}
+
+pub enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+
+pub fn apply<T, U>(x: T, f: Fn(T) -> U) -> U {
+  f(x)
+}
+
+fn demo(xs: List<Int>, m: models::Page<String>) -> List<Int> {
+  let zero: Fn() -> Int = || 42
+  let add = |a: Int, b: Int| a + b
+  let _z = add(zero(), m.total)
+  xs.map(|n| n + 1)
+}
+"#;
+        let m1 = parse_module(src).expect("wave2 syntax should parse");
+        assert!(matches!(&m1.items[0], Item::Import(i) if i.items == ImportItems::Module && i.path == vec!["app", "models"]));
+        assert!(matches!(&m1.items[1], Item::Import(i) if i.items == ImportItems::Named(vec!["Repo".into(), "save".into()])));
+        assert!(matches!(&m1.items[2], Item::Import(i) if i.items == ImportItems::All));
+
+        if let Item::Function(f) = &m1.items[7] {
+            assert!(f.is_pub);
+            assert_eq!(f.type_params, vec!["T", "U"]);
+            assert!(matches!(f.params[1].ty, TypeExpr::Fn { .. }));
+        } else {
+            panic!("expected function");
+        }
+
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse formatted wave2");
+        let f2 = format_module(&m2);
+        assert_eq!(f1, f2, "wave2 formatting must be idempotent");
+        assert!(f1.contains("import app::models\nimport app::store::{Repo, save}\nimport app::prelude::*"));
+        assert!(f1.contains("pub struct Page<T>"));
+        assert!(f1.contains("pub enum Either<L, R>"));
+        assert!(f1.contains("pub fn apply<T, U>(x: T, f: Fn(T) -> U) -> U"));
+        assert!(f1.contains("|| 42"));
+        assert!(f1.contains("|a: Int, b: Int| a + b"));
+    }
+
+    #[test]
+    fn rejects_invalid_pub_targets() {
+        for bad in [
+            "module m\npub import a::b",
+            "module m\npub test \"x\" { () }",
+            "module m\npub mock io { fn println(s: String) -> Unit { () } }",
+        ] {
+            assert!(parse_module(bad).is_err(), "expected error for: {bad}");
+        }
+    }
+
+    #[test]
+    fn preserves_comments_idempotently() {
+        let src = r#"// File header comment
+module fmt::comments // module trailing
+
+// Section: imports
+import app::models // import trailing
+
+// Struct doc comment
+pub struct Box<T> { // struct brace comment
+  // Field doc
+  value: T, // inline field
+}
+
+enum Choice {
+  A, // variant A
+  // before B
+  B(Int),
+}
+
+// Function doc
+fn compute(x: Int) -> Int
+  requires x >= 0 // non-negative
+{ // fn open
+  // inside block
+  let y = x + 1 // add one
+  match y {
+    // arm one
+    1 => 10, // ten
+    _ => y,
+  }
+  // before end
+}
+
+fn empty_with_comment() -> Unit { // empty body
+  // intentionally blank
+}
+
+// EOF comment
+"#;
+        let m1 = parse_module(src).expect("parse with comments");
+        assert!(!m1.comments.is_empty());
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse formatted with comments");
+        let f2 = format_module(&m2);
+        assert_eq!(f1, f2, "comment formatting must be idempotent:\n{f1}");
+        for expected in [
+            "// File header comment",
+            "// module trailing",
+            "// Section: imports",
+            "// import trailing",
+            "// Struct doc comment",
+            "// struct brace comment",
+            "// Field doc",
+            "// inline field",
+            "// variant A",
+            "// before B",
+            "// Function doc",
+            "// non-negative",
+            "// fn open",
+            "// inside block",
+            "// add one",
+            "// arm one",
+            "// ten",
+            "// before end",
+            "// empty body",
+            "// intentionally blank",
+            "// EOF comment",
+        ] {
+            assert!(
+                f1.contains(expected),
+                "formatted output missing comment `{expected}`:\n{f1}"
+            );
+        }
     }
 }

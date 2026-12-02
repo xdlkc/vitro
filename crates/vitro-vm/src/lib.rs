@@ -2,6 +2,7 @@ pub mod error;
 pub mod fuzz;
 pub mod json;
 pub mod report;
+pub mod stdlib;
 pub mod value;
 pub mod vm;
 
@@ -10,6 +11,7 @@ use std::path::Path;
 pub use vitro_check;
 pub use vitro_syntax;
 
+use vitro_check::LoadedProgram;
 use vitro_syntax::{Module, parse_module};
 
 pub use error::{RuntimeError, RuntimeErrorKind};
@@ -38,6 +40,35 @@ pub fn run_main(file: &str, module: &Module) -> Result<RunReport, RuntimeError> 
     Ok(RunReport {
         file: file.to_string(),
         module_name: program.module_name,
+        return_value,
+        stdout,
+        logs,
+        trace,
+    })
+}
+
+pub fn run_program_main(program: &LoadedProgram) -> Result<RunReport, RuntimeError> {
+    let vm_program = Program::from_loaded_program(program);
+    let entry_idx = vm_program.entry_module_idx;
+    if !vm_program
+        .modules
+        .get(entry_idx)
+        .is_some_and(|m| m.functions.contains_key("main"))
+    {
+        return Err(RuntimeError::new(
+            RuntimeErrorKind::MissingMain,
+            format!("no `fn main()` found in `{}`", vm_program.file),
+        ));
+    }
+
+    let mut vm = Vm::new_live_in_module(&vm_program, entry_idx);
+    let return_value = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
+    let stdout = vm.stdout;
+    let logs = vm.logs;
+    let trace = vm.trace;
+    Ok(RunReport {
+        file: vm_program.file,
+        module_name: vm_program.module_name,
         return_value,
         stdout,
         logs,
@@ -74,58 +105,69 @@ pub fn run_tests(
     trace_dir: Option<&Path>,
 ) -> TestReport {
     let program = Program::from_module(file, module);
+    run_compiled_program_tests(&program, trace_dir)
+}
+
+pub fn run_program_tests(program: &LoadedProgram, trace_dir: Option<&Path>) -> TestReport {
+    let vm_program = Program::from_loaded_program(program);
+    run_compiled_program_tests(&vm_program, trace_dir)
+}
+
+fn run_compiled_program_tests(program: &Program, trace_dir: Option<&Path>) -> TestReport {
     let mut results = Vec::new();
 
-    for test in &program.tests {
-        let mut vm = Vm::new_live(&program);
-        let outcome = vm.run_test(test);
-        let (passed, return_value, error) = match outcome {
-            Ok(val) => (true, Some(val), None),
-            Err(err) => (false, None, Some(err.to_string())),
-        };
+    for (mod_idx, m_env) in program.modules.iter().enumerate() {
+        for test in &m_env.tests {
+            let mut vm = Vm::new_live_in_module(program, mod_idx);
+            let outcome = vm.run_test_in_module(mod_idx, test);
+            let (passed, return_value, error) = match outcome {
+                Ok(val) => (true, Some(val), None),
+                Err(err) => (false, None, Some(err.to_string())),
+            };
 
-        let doc = TraceDocument {
-            file: file.to_string(),
-            module_name: program.module_name.clone(),
-            target_kind: "test".into(),
-            target_name: test.name.clone(),
-            args: Vec::new(),
-            passed,
-            return_value,
-            error: error.clone(),
-            stdout: vm.stdout.clone(),
-            logs: vm.logs.clone(),
-            events: vm.trace.clone(),
-        };
-        let trace_json = doc.to_json();
-        let trace_file = fuzz::write_trace_if_requested(trace_dir, &test.name, &trace_json);
-        let stored_trace_json = if !passed || trace_dir.is_some() {
-            Some(trace_json)
-        } else {
-            None
-        };
+            let doc = TraceDocument {
+                file: m_env.file.clone(),
+                module_name: m_env.module_name.clone(),
+                target_kind: "test".into(),
+                target_name: test.name.clone(),
+                args: Vec::new(),
+                passed,
+                return_value,
+                error: error.clone(),
+                stdout: vm.stdout.clone(),
+                logs: vm.logs.clone(),
+                events: vm.trace.clone(),
+            };
+            let trace_json = doc.to_json();
+            let trace_file = fuzz::write_trace_if_requested(trace_dir, &test.name, &trace_json);
+            let stored_trace_json = if !passed || trace_dir.is_some() {
+                Some(trace_json)
+            } else {
+                None
+            };
 
-        results.push(TestCaseResult {
-            name: test.name.clone(),
-            kind: TestKind::UnitTest,
-            passed,
-            iterations: 1,
-            stdout: vm.stdout,
-            logs: vm.logs,
-            error,
-            counterexample: None,
-            trace: vm.trace,
-            trace_json: stored_trace_json,
-            trace_file,
-        });
+            results.push(TestCaseResult {
+                name: test.name.clone(),
+                kind: TestKind::UnitTest,
+                passed,
+                iterations: 1,
+                stdout: vm.stdout,
+                logs: vm.logs,
+                error,
+                counterexample: None,
+                trace: vm.trace,
+                trace_json: stored_trace_json,
+                trace_file,
+            });
+        }
     }
 
-    let prop_results = fuzz::fuzz_contract_functions(&program, trace_dir);
+    let prop_results = fuzz::fuzz_contract_functions(program, trace_dir);
     results.extend(prop_results);
 
     TestReport {
-        file: file.to_string(),
-        module_name: program.module_name,
+        file: program.file.clone(),
+        module_name: program.module_name.clone(),
         results,
     }
 }
@@ -141,30 +183,45 @@ pub fn replay_trace(trace_json: &str, source: &str) -> Result<ReplayReport, Runt
     })?;
 
     let program = Program::from_module(&doc.file, &module);
-    let mut vm = Vm::new_replay(&program, doc.events.clone());
+    replay_compiled_program_trace(doc, &program)
+}
+
+pub fn replay_program_trace(
+    trace_json: &str,
+    program: &LoadedProgram,
+) -> Result<ReplayReport, RuntimeError> {
+    let doc = TraceDocument::from_json(trace_json)?;
+    let vm_program = Program::from_loaded_program(program);
+    replay_compiled_program_trace(doc, &vm_program)
+}
+
+fn replay_compiled_program_trace(
+    doc: TraceDocument,
+    program: &Program,
+) -> Result<ReplayReport, RuntimeError> {
+    let target_mod_idx = locate_replay_module(program, &doc);
+    let mut vm = Vm::new_replay_in_module(program, target_mod_idx, doc.events.clone());
 
     let exec_res = match doc.target_kind.as_str() {
         "test" => {
-            let test = program
-                .tests
-                .iter()
-                .find(|t| t.name == doc.target_name)
+            let (mod_idx, test) = find_test_for_replay(program, target_mod_idx, &doc.target_name)
                 .ok_or_else(|| {
                     RuntimeError::new(
                         RuntimeErrorKind::UndefinedSymbol,
                         format!("test `{}` not found in source", doc.target_name),
                     )
                 })?;
-            vm.run_test(test)
+            vm.run_test_in_module(mod_idx, &test)
         }
         "fn" => {
-            if !program.functions.contains_key(&doc.target_name) {
-                return Err(RuntimeError::new(
-                    RuntimeErrorKind::UndefinedSymbol,
-                    format!("function `{}` not found in source", doc.target_name),
-                ));
-            }
-            vm.call_function(&doc.target_name, doc.args.clone())
+            let mod_idx = find_fn_module_for_replay(program, target_mod_idx, &doc.target_name)
+                .ok_or_else(|| {
+                    RuntimeError::new(
+                        RuntimeErrorKind::UndefinedSymbol,
+                        format!("function `{}` not found in source", doc.target_name),
+                    )
+                })?;
+            vm.invoke_module_fn(mod_idx, &doc.target_name, doc.args.clone(), None)
         }
         other => {
             return Err(RuntimeError::new(
@@ -225,4 +282,62 @@ pub fn replay_trace(trace_json: &str, source: &str) -> Result<ReplayReport, Runt
         logs: vm.logs,
         mismatch_reason,
     })
+}
+
+fn locate_replay_module(program: &Program, doc: &TraceDocument) -> usize {
+    if let Some(idx) = program
+        .modules
+        .iter()
+        .position(|m| m.file == doc.file && m.module_name == doc.module_name)
+    {
+        return idx;
+    }
+    if !doc.module_name.is_empty()
+        && let Some(idx) = program
+            .modules
+            .iter()
+            .position(|m| m.module_name == doc.module_name)
+    {
+        return idx;
+    }
+    if let Some(idx) = program.modules.iter().position(|m| m.file == doc.file) {
+        return idx;
+    }
+    program.entry_module_idx
+}
+
+fn find_test_for_replay(
+    program: &Program,
+    preferred_mod_idx: usize,
+    test_name: &str,
+) -> Option<(usize, vitro_syntax::TestDecl)> {
+    if let Some(m) = program.modules.get(preferred_mod_idx)
+        && let Some(t) = m.tests.iter().find(|t| t.name == test_name)
+    {
+        return Some((preferred_mod_idx, t.clone()));
+    }
+    for (idx, m) in program.modules.iter().enumerate() {
+        if let Some(t) = m.tests.iter().find(|t| t.name == test_name) {
+            return Some((idx, t.clone()));
+        }
+    }
+    None
+}
+
+fn find_fn_module_for_replay(
+    program: &Program,
+    preferred_mod_idx: usize,
+    fn_name: &str,
+) -> Option<usize> {
+    if program
+        .modules
+        .get(preferred_mod_idx)
+        .is_some_and(|m| m.functions.contains_key(fn_name))
+    {
+        return Some(preferred_mod_idx);
+    }
+    program
+        .modules
+        .iter()
+        .position(|m| m.functions.contains_key(fn_name))
 }

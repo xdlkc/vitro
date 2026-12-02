@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use vitro_syntax::*;
 
-use crate::diagnostic::{Diagnostic, Fix, Severity};
+use crate::diagnostic::{CheckReport, Diagnostic, Fix, Severity};
+use crate::project::LoadedProgram;
 use crate::types::Ty;
 
 #[derive(Debug, Clone)]
@@ -18,6 +19,7 @@ struct CapabilityInfo {
 
 #[derive(Debug, Clone)]
 struct StructInfo {
+    type_params: Vec<String>,
     fields: HashMap<String, Ty>,
     field_order: Vec<String>,
 }
@@ -31,15 +33,23 @@ enum VariantInfo {
 
 #[derive(Debug, Clone)]
 struct EnumInfo {
+    type_params: Vec<String>,
     variants: HashMap<String, VariantInfo>,
     variant_order: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
 struct FnInfo {
+    type_params: Vec<String>,
     params: Vec<(String, Ty)>,
     return_type: Ty,
     effects: Vec<(String, Span)>,
+}
+
+#[derive(Debug, Clone)]
+struct AliasInfo {
+    type_params: Vec<String>,
+    ty: Ty,
 }
 
 #[derive(Debug, Clone)]
@@ -48,7 +58,7 @@ struct Binding {
     mutable: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopSymbolKind {
     Capability,
     TypeAlias,
@@ -57,24 +67,111 @@ enum TopSymbolKind {
     Function,
 }
 
+#[derive(Debug, Clone)]
+struct TopSymbolEntry {
+    kind: TopSymbolKind,
+    is_pub: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ModuleExports {
+    top_symbols: HashMap<String, TopSymbolEntry>,
+    aliases: HashMap<String, AliasInfo>,
+    capabilities: HashMap<String, CapabilityInfo>,
+    structs: HashMap<String, StructInfo>,
+    enums: HashMap<String, EnumInfo>,
+    functions: HashMap<String, FnInfo>,
+    known_structs: HashMap<String, StructInfo>,
+    known_enums: HashMap<String, EnumInfo>,
+}
+
 pub fn check_module(file: &str, module: &Module) -> Vec<Diagnostic> {
     let mut checker = Checker::new(file);
-    checker.collect_symbols(module);
+    checker.collect_symbols(module, None, None);
     checker.check_all_items(module);
     checker.diagnostics
+}
+
+pub(crate) fn check_loaded_program(program: &LoadedProgram) -> CheckReport {
+    let n = program.modules.len();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (idx, lm) in program.modules.iter().enumerate() {
+        for item in &lm.module.items {
+            if let Item::Import(imp) = item
+                && let Some(target_idx) = program.resolve_import_index(idx, &imp.path)
+            {
+                deps[idx].push(target_idx);
+            }
+        }
+    }
+
+    let order = topo_order(n, &deps);
+    let mut exports: Vec<Option<ModuleExports>> = vec![None; n];
+    let mut diagnostics_by_mod: Vec<Vec<Diagnostic>> = vec![Vec::new(); n];
+
+    // Phase 1: Collect symbols & signatures in dependency order
+    let mut checkers: Vec<Option<Checker<'_>>> = (0..n).map(|_| None).collect();
+    for &idx in &order {
+        let lm = &program.modules[idx];
+        let mut checker = Checker::new(&lm.file);
+        checker.collect_symbols(&lm.module, Some((program, idx)), Some(&exports));
+        exports[idx] = Some(checker.export_summary());
+        checkers[idx] = Some(checker);
+    }
+
+    // Phase 2: Check all bodies in original module order
+    for (idx, lm) in program.modules.iter().enumerate() {
+        if let Some(mut checker) = checkers[idx].take() {
+            checker.check_all_items(&lm.module);
+            diagnostics_by_mod[idx] = checker.diagnostics;
+        }
+    }
+
+    let diagnostics = diagnostics_by_mod.into_iter().flatten().collect();
+    CheckReport {
+        files_checked: program.modules.len(),
+        diagnostics,
+    }
+}
+
+fn topo_order(n: usize, deps: &[Vec<usize>]) -> Vec<usize> {
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    fn dfs(u: usize, deps: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+        if visited[u] {
+            return;
+        }
+        visited[u] = true;
+        for &v in &deps[u] {
+            dfs(v, deps, visited, order);
+        }
+        order.push(u);
+    }
+    for i in 0..n {
+        dfs(i, deps, &mut visited, &mut order);
+    }
+    order
 }
 
 struct Checker<'a> {
     file: &'a str,
     diagnostics: Vec<Diagnostic>,
 
-    top_symbols: HashMap<String, TopSymbolKind>,
+    top_symbols: HashMap<String, TopSymbolEntry>,
+    local_symbols: HashSet<String>,
     raw_aliases: HashMap<String, TypeAliasDecl>,
-    resolved_aliases: HashMap<String, Ty>,
+    resolved_aliases: HashMap<String, AliasInfo>,
+    struct_type_params: HashMap<String, Vec<String>>,
+    enum_type_params: HashMap<String, Vec<String>>,
     capabilities: HashMap<String, CapabilityInfo>,
     structs: HashMap<String, StructInfo>,
     enums: HashMap<String, EnumInfo>,
     functions: HashMap<String, FnInfo>,
+
+    imported_modules: HashMap<String, usize>,
+    imported_exports: HashMap<usize, ModuleExports>,
+    known_structs: HashMap<String, StructInfo>,
+    known_enums: HashMap<String, EnumInfo>,
 }
 
 impl<'a> Checker<'a> {
@@ -83,15 +180,41 @@ impl<'a> Checker<'a> {
             file,
             diagnostics: Vec::new(),
             top_symbols: HashMap::new(),
+            local_symbols: HashSet::new(),
             raw_aliases: HashMap::new(),
             resolved_aliases: HashMap::new(),
+            struct_type_params: HashMap::new(),
+            enum_type_params: HashMap::new(),
             capabilities: HashMap::new(),
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
+            imported_modules: HashMap::new(),
+            imported_exports: HashMap::new(),
+            known_structs: HashMap::new(),
+            known_enums: HashMap::new(),
         };
         checker.register_builtin_capabilities();
         checker
+    }
+
+    fn export_summary(&self) -> ModuleExports {
+        let mut local_top = HashMap::new();
+        for name in &self.local_symbols {
+            if let Some(entry) = self.top_symbols.get(name) {
+                local_top.insert(name.clone(), entry.clone());
+            }
+        }
+        ModuleExports {
+            top_symbols: local_top,
+            aliases: self.resolved_aliases.clone(),
+            capabilities: self.capabilities.clone(),
+            structs: self.structs.clone(),
+            enums: self.enums.clone(),
+            functions: self.functions.clone(),
+            known_structs: self.known_structs.clone(),
+            known_enums: self.known_enums.clone(),
+        }
     }
 
     fn register_builtin_capabilities(&mut self) {
@@ -109,8 +232,12 @@ impl<'a> Checker<'a> {
             "println".to_string(),
             cap_method(vec![("msg", Ty::String)], Ty::Unit, vec!["io.write"]),
         );
-        self.capabilities
-            .insert("io".to_string(), CapabilityInfo { methods: io_methods });
+        self.capabilities.insert(
+            "io".to_string(),
+            CapabilityInfo {
+                methods: io_methods,
+            },
+        );
 
         let mut sys_clock_methods = HashMap::new();
         sys_clock_methods.insert(
@@ -145,8 +272,12 @@ impl<'a> Checker<'a> {
             "exists".to_string(),
             cap_method(vec![("path", Ty::String)], Ty::Bool, vec!["fs.read"]),
         );
-        self.capabilities
-            .insert("fs".to_string(), CapabilityInfo { methods: fs_methods });
+        self.capabilities.insert(
+            "fs".to_string(),
+            CapabilityInfo {
+                methods: fs_methods,
+            },
+        );
 
         let mut log_methods = HashMap::new();
         log_methods.insert(
@@ -165,8 +296,12 @@ impl<'a> Checker<'a> {
                 vec!["log.write"],
             ),
         );
-        self.capabilities
-            .insert("log".to_string(), CapabilityInfo { methods: log_methods });
+        self.capabilities.insert(
+            "log".to_string(),
+            CapabilityInfo {
+                methods: log_methods,
+            },
+        );
 
         let mut json_methods = HashMap::new();
         json_methods.insert(
@@ -190,6 +325,33 @@ impl<'a> Checker<'a> {
             cap_method(
                 vec![("pairs", Ty::List(Box::new(Ty::String)))],
                 Ty::String,
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "parse_object".to_string(),
+            cap_method(
+                vec![("raw", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::String), Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "get_str".to_string(),
+            cap_method(
+                vec![("raw", Ty::String), ("key", Ty::String)],
+                Ty::Option(Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "get_int".to_string(),
+            cap_method(
+                vec![("raw", Ty::String), ("key", Ty::String)],
+                Ty::Option(Box::new(Ty::Int)),
                 vec![],
             ),
         );
@@ -221,10 +383,69 @@ impl<'a> Checker<'a> {
                 vec!["net.http"],
             ),
         );
+        http_methods.insert(
+            "serve".to_string(),
+            cap_method(
+                vec![
+                    ("port", Ty::Int),
+                    ("max_requests", Ty::Int),
+                    (
+                        "handler",
+                        Ty::Fn(vec![Ty::String, Ty::String], Box::new(Ty::String)),
+                    ),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.http"],
+            ),
+        );
         self.capabilities.insert(
             "http".to_string(),
             CapabilityInfo {
                 methods: http_methods,
+            },
+        );
+
+        let mut env_methods = HashMap::new();
+        env_methods.insert(
+            "args".to_string(),
+            cap_method(vec![], Ty::List(Box::new(Ty::String)), vec!["env.read"]),
+        );
+        env_methods.insert(
+            "get".to_string(),
+            cap_method(
+                vec![("key", Ty::String)],
+                Ty::Option(Box::new(Ty::String)),
+                vec!["env.read"],
+            ),
+        );
+        self.capabilities.insert(
+            "env".to_string(),
+            CapabilityInfo {
+                methods: env_methods,
+            },
+        );
+
+        let mut hash_methods = HashMap::new();
+        hash_methods.insert(
+            "sha256".to_string(),
+            cap_method(vec![("input", Ty::String)], Ty::String, vec![]),
+        );
+        self.capabilities.insert(
+            "hash".to_string(),
+            CapabilityInfo {
+                methods: hash_methods,
+            },
+        );
+
+        let mut task_methods = HashMap::new();
+        task_methods.insert(
+            "sleep_ms".to_string(),
+            cap_method(vec![("ms", Ty::Int)], Ty::Unit, vec!["clock.sleep"]),
+        );
+        self.capabilities.insert(
+            "task".to_string(),
+            CapabilityInfo {
+                methods: task_methods,
             },
         );
     }
@@ -249,7 +470,13 @@ impl<'a> Checker<'a> {
         });
     }
 
-    fn register_top_symbol(&mut self, name: &str, kind: TopSymbolKind, span: Span) -> bool {
+    fn register_top_symbol(
+        &mut self,
+        name: &str,
+        kind: TopSymbolKind,
+        is_pub: bool,
+        span: Span,
+    ) -> bool {
         if self.top_symbols.contains_key(name) {
             self.emit(
                 "E1002",
@@ -261,47 +488,218 @@ impl<'a> Checker<'a> {
             );
             false
         } else {
-            self.top_symbols.insert(name.to_string(), kind);
+            self.top_symbols
+                .insert(name.to_string(), TopSymbolEntry { kind, is_pub });
+            self.local_symbols.insert(name.to_string());
             true
         }
     }
 
-    fn collect_symbols(&mut self, module: &Module) {
-        // 1a. Reserve names & collect type aliases first
+    fn import_item_from_exports(
+        &mut self,
+        name: &str,
+        entry: &TopSymbolEntry,
+        target: &ModuleExports,
+        span: Span,
+    ) {
+        if self.top_symbols.contains_key(name) {
+            self.emit(
+                "E1002",
+                Severity::Error,
+                span,
+                format!("imported symbol `{name}` duplicates an existing definition"),
+                None,
+                None,
+            );
+            return;
+        }
+        self.top_symbols.insert(name.to_string(), entry.clone());
+        match entry.kind {
+            TopSymbolKind::TypeAlias => {
+                if let Some(a) = target.aliases.get(name) {
+                    self.resolved_aliases.insert(name.to_string(), a.clone());
+                }
+            }
+            TopSymbolKind::Struct => {
+                if let Some(s) = target.structs.get(name) {
+                    self.structs.insert(name.to_string(), s.clone());
+                    self.known_structs.insert(name.to_string(), s.clone());
+                }
+            }
+            TopSymbolKind::Enum => {
+                if let Some(e) = target.enums.get(name) {
+                    self.enums.insert(name.to_string(), e.clone());
+                    self.known_enums.insert(name.to_string(), e.clone());
+                }
+            }
+            TopSymbolKind::Capability => {
+                if let Some(c) = target.capabilities.get(name) {
+                    self.capabilities.insert(name.to_string(), c.clone());
+                }
+            }
+            TopSymbolKind::Function => {
+                if let Some(f) = target.functions.get(name) {
+                    self.functions.insert(name.to_string(), f.clone());
+                }
+            }
+        }
+    }
+
+    fn process_imports(
+        &mut self,
+        module: &Module,
+        program_ctx: Option<(&LoadedProgram, usize)>,
+        exports: Option<&[Option<ModuleExports>]>,
+    ) {
+        for item in &module.items {
+            let Item::Import(imp) = item else {
+                continue;
+            };
+            let import_name = imp.path.join("::");
+            let (Some((program, mod_idx)), Some(exports_slice)) = (program_ctx, exports) else {
+                self.emit(
+                    "E1001",
+                    Severity::Error,
+                    imp.span,
+                    format!("cannot resolve `import {import_name}` in single-file mode"),
+                    Some("Check the project with `load_program` / `check_program`.".to_string()),
+                    None,
+                );
+                continue;
+            };
+            let Some(target_idx) = program.resolve_import_index(mod_idx, &imp.path) else {
+                self.emit(
+                    "E1001",
+                    Severity::Error,
+                    imp.span,
+                    format!("cannot resolve module `{import_name}`"),
+                    None,
+                    None,
+                );
+                continue;
+            };
+            let Some(target) = exports_slice.get(target_idx).and_then(|o| o.as_ref()) else {
+                continue;
+            };
+
+            self.imported_exports
+                .entry(target_idx)
+                .or_insert_with(|| target.clone());
+
+            for (k, v) in &target.known_structs {
+                self.known_structs.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+            for (k, v) in &target.known_enums {
+                self.known_enums.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+
+            match &imp.items {
+                ImportItems::Module => {
+                    self.imported_modules.insert(import_name.clone(), target_idx);
+                    if let Some(short) = imp.path.last() {
+                        self.imported_modules.insert(short.clone(), target_idx);
+                    }
+                }
+                ImportItems::All => {
+                    let mut keys: Vec<_> = target.top_symbols.keys().cloned().collect();
+                    keys.sort();
+                    for name in keys {
+                        if let Some(entry) = target.top_symbols.get(&name)
+                            && entry.is_pub
+                        {
+                            self.import_item_from_exports(&name, entry, target, imp.span);
+                        }
+                    }
+                }
+                ImportItems::Named(names) => {
+                    for name in names {
+                        match target.top_symbols.get(name) {
+                            Some(entry) if entry.is_pub => {
+                                self.import_item_from_exports(name, entry, target, imp.span);
+                            }
+                            Some(_) => {
+                                self.emit(
+                                    "E1004",
+                                    Severity::Error,
+                                    imp.span,
+                                    format!(
+                                        "item `{name}` in module `{import_name}` is private"
+                                    ),
+                                    Some(format!(
+                                        "Mark `{name}` with `pub` in `{import_name}` to export it."
+                                    )),
+                                    None,
+                                );
+                            }
+                            None => {
+                                self.emit(
+                                    "E1001",
+                                    Severity::Error,
+                                    imp.span,
+                                    format!("module `{import_name}` has no item `{name}`"),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_symbols(
+        &mut self,
+        module: &Module,
+        program_ctx: Option<(&LoadedProgram, usize)>,
+        exports: Option<&[Option<ModuleExports>]>,
+    ) {
+        // 1a. Process imports first
+        self.process_imports(module, program_ctx, exports);
+
+        // 1b. Reserve local top-level names & collect type aliases
         for item in &module.items {
             match item {
+                Item::Import(_) | Item::Test(_) | Item::Mock(_) => {}
                 Item::Capability(c) => {
-                    self.register_top_symbol(&c.name, TopSymbolKind::Capability, c.span);
+                    self.register_top_symbol(&c.name, TopSymbolKind::Capability, c.is_pub, c.span);
                 }
                 Item::TypeAlias(t) => {
-                    if self.register_top_symbol(&t.name, TopSymbolKind::TypeAlias, t.span) {
+                    if self.register_top_symbol(&t.name, TopSymbolKind::TypeAlias, t.is_pub, t.span)
+                    {
                         self.raw_aliases.insert(t.name.clone(), t.clone());
                     }
                 }
                 Item::Struct(s) => {
-                    self.register_top_symbol(&s.name, TopSymbolKind::Struct, s.span);
+                    if self.register_top_symbol(&s.name, TopSymbolKind::Struct, s.is_pub, s.span) {
+                        self.struct_type_params
+                            .insert(s.name.clone(), s.type_params.clone());
+                    }
                 }
                 Item::Enum(e) => {
-                    self.register_top_symbol(&e.name, TopSymbolKind::Enum, e.span);
+                    if self.register_top_symbol(&e.name, TopSymbolKind::Enum, e.is_pub, e.span) {
+                        self.enum_type_params
+                            .insert(e.name.clone(), e.type_params.clone());
+                    }
                 }
                 Item::Function(f) => {
-                    self.register_top_symbol(&f.name, TopSymbolKind::Function, f.span);
+                    self.register_top_symbol(&f.name, TopSymbolKind::Function, f.is_pub, f.span);
                 }
-                Item::Test(_) | Item::Mock(_) => {}
             }
         }
 
-        // 1b. Resolve type aliases (with cycle detection)
+        // 1c. Resolve type aliases (with cycle detection)
         let alias_names: Vec<String> = self.raw_aliases.keys().cloned().collect();
         for name in alias_names {
             let mut visiting = HashSet::new();
             self.resolve_alias(&name, &mut visiting);
         }
 
-        // 1c. Populate structs, enums, capabilities, and function signatures
+        // 1d. Populate structs, enums, capabilities, and function signatures
         for item in &module.items {
             match item {
                 Item::Struct(s) => {
+                    self.check_unique_type_params(&s.type_params, &s.name, s.span);
                     let mut fields = HashMap::new();
                     let mut field_order = Vec::new();
                     for f in &s.fields {
@@ -315,20 +713,21 @@ impl<'a> Checker<'a> {
                                 None,
                             );
                         } else {
-                            let ty = self.resolve_type_expr(&f.ty);
+                            let ty = self.resolve_type_expr(&f.ty, &s.type_params);
                             fields.insert(f.name.clone(), ty);
                             field_order.push(f.name.clone());
                         }
                     }
-                    self.structs.insert(
-                        s.name.clone(),
-                        StructInfo {
-                            fields,
-                            field_order,
-                        },
-                    );
+                    let info = StructInfo {
+                        type_params: s.type_params.clone(),
+                        fields,
+                        field_order,
+                    };
+                    self.structs.insert(s.name.clone(), info.clone());
+                    self.known_structs.insert(s.name.clone(), info);
                 }
                 Item::Enum(e) => {
+                    self.check_unique_type_params(&e.type_params, &e.name, e.span);
                     let mut variants = HashMap::new();
                     let mut variant_order = Vec::new();
                     for v in &e.variants {
@@ -346,7 +745,10 @@ impl<'a> Checker<'a> {
                         let v_info = match &v.kind {
                             VariantKind::Unit => VariantInfo::Unit,
                             VariantKind::Tuple(tys) => {
-                                let resolved = tys.iter().map(|t| self.resolve_type_expr(t)).collect();
+                                let resolved = tys
+                                    .iter()
+                                    .map(|t| self.resolve_type_expr(t, &e.type_params))
+                                    .collect();
                                 VariantInfo::Tuple(resolved)
                             }
                             VariantKind::Struct(fields) => {
@@ -365,7 +767,10 @@ impl<'a> Checker<'a> {
                                             None,
                                         );
                                     } else {
-                                        map.insert(f.name.clone(), self.resolve_type_expr(&f.ty));
+                                        map.insert(
+                                            f.name.clone(),
+                                            self.resolve_type_expr(&f.ty, &e.type_params),
+                                        );
                                     }
                                 }
                                 VariantInfo::Struct(map)
@@ -374,13 +779,13 @@ impl<'a> Checker<'a> {
                         variants.insert(v.name.clone(), v_info);
                         variant_order.push(v.name.clone());
                     }
-                    self.enums.insert(
-                        e.name.clone(),
-                        EnumInfo {
-                            variants,
-                            variant_order,
-                        },
-                    );
+                    let info = EnumInfo {
+                        type_params: e.type_params.clone(),
+                        variants,
+                        variant_order,
+                    };
+                    self.enums.insert(e.name.clone(), info.clone());
+                    self.known_enums.insert(e.name.clone(), info);
                 }
                 Item::Capability(c) => {
                     let mut methods = self
@@ -404,12 +809,12 @@ impl<'a> Checker<'a> {
                         let params = m
                             .params
                             .iter()
-                            .map(|p| (p.name.clone(), self.resolve_type_expr(&p.ty)))
+                            .map(|p| (p.name.clone(), self.resolve_type_expr(&p.ty, &[])))
                             .collect();
                         let return_type = m
                             .return_type
                             .as_ref()
-                            .map(|t| self.resolve_type_expr(t))
+                            .map(|t| self.resolve_type_expr(t, &[]))
                             .unwrap_or(Ty::Unit);
                         let effects = m.effects.iter().map(EffectRef::as_dotted).collect();
                         methods.insert(
@@ -421,10 +826,15 @@ impl<'a> Checker<'a> {
                             },
                         );
                     }
-                    self.capabilities
-                        .insert(c.name.clone(), CapabilityInfo { methods });
+                    self.capabilities.insert(
+                        c.name.clone(),
+                        CapabilityInfo {
+                            methods,
+                        },
+                    );
                 }
                 Item::Function(f) => {
+                    self.check_unique_type_params(&f.type_params, &f.name, f.span);
                     let mut seen_params = HashSet::new();
                     let mut params = Vec::new();
                     for p in &f.params {
@@ -438,12 +848,12 @@ impl<'a> Checker<'a> {
                                 None,
                             );
                         }
-                        params.push((p.name.clone(), self.resolve_type_expr(&p.ty)));
+                        params.push((p.name.clone(), self.resolve_type_expr(&p.ty, &f.type_params)));
                     }
                     let return_type = f
                         .return_type
                         .as_ref()
-                        .map(|t| self.resolve_type_expr(t))
+                        .map(|t| self.resolve_type_expr(t, &f.type_params))
                         .unwrap_or(Ty::Unit);
                     let effects = f
                         .effects
@@ -453,20 +863,37 @@ impl<'a> Checker<'a> {
                     self.functions.insert(
                         f.name.clone(),
                         FnInfo {
+                            type_params: f.type_params.clone(),
                             params,
                             return_type,
                             effects,
                         },
                     );
                 }
-                Item::TypeAlias(_) | Item::Test(_) | Item::Mock(_) => {}
+                Item::Import(_) | Item::TypeAlias(_) | Item::Test(_) | Item::Mock(_) => {}
             }
         }
     }
 
-    fn resolve_alias(&mut self, name: &str, visiting: &mut HashSet<String>) -> Ty {
-        if let Some(ty) = self.resolved_aliases.get(name) {
-            return ty.clone();
+    fn check_unique_type_params(&mut self, type_params: &[String], owner: &str, span: Span) {
+        let mut seen = HashSet::new();
+        for tp in type_params {
+            if !seen.insert(tp.clone()) {
+                self.emit(
+                    "E1002",
+                    Severity::Error,
+                    span,
+                    format!("duplicate type parameter `{tp}` on `{owner}`"),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn resolve_alias(&mut self, name: &str, visiting: &mut HashSet<String>) -> AliasInfo {
+        if let Some(info) = self.resolved_aliases.get(name) {
+            return info.clone();
         }
         if !visiting.insert(name.to_string()) {
             if let Some(decl) = self.raw_aliases.get(name) {
@@ -479,127 +906,300 @@ impl<'a> Checker<'a> {
                     None,
                 );
             }
-            return Ty::Unknown;
+            return AliasInfo {
+                type_params: Vec::new(),
+                ty: Ty::Unknown,
+            };
         }
-        let ty = if let Some(decl) = self.raw_aliases.get(name).cloned() {
-            self.resolve_type_expr_inner(&decl.base, visiting)
+        let info = if let Some(decl) = self.raw_aliases.get(name).cloned() {
+            self.check_unique_type_params(&decl.type_params, name, decl.span);
+            let ty = self.resolve_type_expr_inner(&decl.base, &decl.type_params, visiting);
+            AliasInfo {
+                type_params: decl.type_params,
+                ty,
+            }
         } else {
-            Ty::Unknown
+            AliasInfo {
+                type_params: Vec::new(),
+                ty: Ty::Unknown,
+            }
         };
         visiting.remove(name);
-        self.resolved_aliases.insert(name.to_string(), ty.clone());
-        ty
+        self.resolved_aliases.insert(name.to_string(), info.clone());
+        info
     }
 
-    fn resolve_type_expr(&mut self, expr: &TypeExpr) -> Ty {
+    fn resolve_type_expr(&mut self, expr: &TypeExpr, type_params: &[String]) -> Ty {
         let mut visiting = HashSet::new();
-        self.resolve_type_expr_inner(expr, &mut visiting)
+        self.resolve_type_expr_inner(expr, type_params, &mut visiting)
     }
 
     fn resolve_type_expr_inner(
         &mut self,
         expr: &TypeExpr,
+        type_params: &[String],
         visiting: &mut HashSet<String>,
     ) -> Ty {
-        match expr.name.as_str() {
-            "Int" => {
-                self.check_no_type_args(expr, 0);
-                Ty::Int
+        match expr {
+            TypeExpr::Fn {
+                params,
+                return_type,
+                ..
+            } => {
+                let p_tys = params
+                    .iter()
+                    .map(|p| self.resolve_type_expr_inner(p, type_params, visiting))
+                    .collect();
+                let r_ty = self.resolve_type_expr_inner(return_type, type_params, visiting);
+                Ty::Fn(p_tys, Box::new(r_ty))
             }
-            "Float" => {
-                self.check_no_type_args(expr, 0);
-                Ty::Float
-            }
-            "Bool" => {
-                self.check_no_type_args(expr, 0);
-                Ty::Bool
-            }
-            "String" => {
-                self.check_no_type_args(expr, 0);
-                Ty::String
-            }
-            "Unit" => {
-                self.check_no_type_args(expr, 0);
-                Ty::Unit
-            }
-            "Option" => {
-                if expr.args.len() != 1 {
-                    self.emit(
-                        "E2003",
-                        Severity::Error,
-                        expr.span,
-                        format!("`Option` expects 1 type argument, found {}", expr.args.len()),
-                        None,
-                        None,
-                    );
-                    return Ty::Option(Box::new(Ty::Unknown));
+            TypeExpr::Named { name, args, span } => {
+                if args.is_empty() && type_params.iter().any(|tp| tp == name) {
+                    return Ty::TypeVar(name.clone());
                 }
-                let inner = self.resolve_type_expr_inner(&expr.args[0], visiting);
-                Ty::Option(Box::new(inner))
+
+                match name.as_str() {
+                    "Int" => {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::Int
+                    }
+                    "Float" => {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::Float
+                    }
+                    "Bool" => {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::Bool
+                    }
+                    "String" => {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::String
+                    }
+                    "Unit" => {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::Unit
+                    }
+                    "Option" => {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Option` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Option(Box::new(Ty::Unknown));
+                        }
+                        let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::Option(Box::new(inner))
+                    }
+                    "Result" => {
+                        if args.len() != 2 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Result` expects 2 type arguments, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        let ok = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        let err = self.resolve_type_expr_inner(&args[1], type_params, visiting);
+                        Ty::Result(Box::new(ok), Box::new(err))
+                    }
+                    "List" => {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`List` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::List(Box::new(Ty::Unknown));
+                        }
+                        let item = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::List(Box::new(item))
+                    }
+                    "Map" => {
+                        if args.len() != 2 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`Map` expects 2 type arguments, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
+                        let k = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        let v = self.resolve_type_expr_inner(&args[1], type_params, visiting);
+                        Ty::Map(Box::new(k), Box::new(v))
+                    }
+                    other => {
+                        if let Some((mod_alias, item_name)) = other.rsplit_once("::") {
+                            return self.resolve_qualified_type(
+                                mod_alias,
+                                item_name,
+                                args,
+                                *span,
+                                type_params,
+                                visiting,
+                            );
+                        }
+
+                        if self.raw_aliases.contains_key(other)
+                            || (self.top_symbols.get(other).map(|e| e.kind)
+                                == Some(TopSymbolKind::TypeAlias))
+                        {
+                            let alias = if self.raw_aliases.contains_key(other) {
+                                self.resolve_alias(other, visiting)
+                            } else {
+                                self.resolved_aliases.get(other).cloned().unwrap_or(AliasInfo {
+                                    type_params: Vec::new(),
+                                    ty: Ty::Unknown,
+                                })
+                            };
+                            return self.instantiate_alias(
+                                other,
+                                &alias,
+                                args,
+                                *span,
+                                type_params,
+                                visiting,
+                            );
+                        }
+
+                        if matches!(
+                            self.top_symbols.get(other).map(|e| e.kind),
+                            Some(TopSymbolKind::Struct | TopSymbolKind::Enum)
+                        ) {
+                            let expected_tp_count = self
+                                .structs
+                                .get(other)
+                                .map(|s| s.type_params.len())
+                                .or_else(|| self.enums.get(other).map(|e| e.type_params.len()))
+                                .or_else(|| self.struct_type_params.get(other).map(Vec::len))
+                                .or_else(|| self.enum_type_params.get(other).map(Vec::len))
+                                .unwrap_or(0);
+                            return self.instantiate_nominal_type(
+                                other,
+                                expected_tp_count,
+                                args,
+                                *span,
+                                type_params,
+                                visiting,
+                            );
+                        }
+
+                        self.emit(
+                            "E1001",
+                            Severity::Error,
+                            *span,
+                            format!("undefined type `{other}`"),
+                            None,
+                            None,
+                        );
+                        Ty::Unknown
+                    }
+                }
             }
-            "Result" => {
-                if expr.args.len() != 2 {
-                    self.emit(
-                        "E2003",
-                        Severity::Error,
-                        expr.span,
-                        format!("`Result` expects 2 type arguments, found {}", expr.args.len()),
-                        None,
-                        None,
-                    );
-                    return Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+        }
+    }
+
+    fn resolve_qualified_type(
+        &mut self,
+        mod_alias: &str,
+        item_name: &str,
+        args: &[TypeExpr],
+        span: Span,
+        type_params: &[String],
+        visiting: &mut HashSet<String>,
+    ) -> Ty {
+        let Some(&target_idx) = self.imported_modules.get(mod_alias) else {
+            self.emit(
+                "E1001",
+                Severity::Error,
+                span,
+                format!("undefined module `{mod_alias}` in type `{mod_alias}::{item_name}`"),
+                None,
+                None,
+            );
+            return Ty::Unknown;
+        };
+        let Some(target) = self.imported_exports.get(&target_idx).cloned() else {
+            return Ty::Unknown;
+        };
+        let Some(entry) = target.top_symbols.get(item_name) else {
+            self.emit(
+                "E1001",
+                Severity::Error,
+                span,
+                format!("module `{mod_alias}` has no type `{item_name}`"),
+                None,
+                None,
+            );
+            return Ty::Unknown;
+        };
+        if !entry.is_pub {
+            self.emit(
+                "E1004",
+                Severity::Error,
+                span,
+                format!("type `{item_name}` in module `{mod_alias}` is private"),
+                Some(format!("Mark `{item_name}` with `pub` in `{mod_alias}`.")),
+                None,
+            );
+        }
+        match entry.kind {
+            TopSymbolKind::TypeAlias => {
+                if let Some(alias) = target.aliases.get(item_name) {
+                    self.instantiate_alias(item_name, alias, args, span, type_params, visiting)
+                } else {
+                    Ty::Unknown
                 }
-                let ok = self.resolve_type_expr_inner(&expr.args[0], visiting);
-                let err = self.resolve_type_expr_inner(&expr.args[1], visiting);
-                Ty::Result(Box::new(ok), Box::new(err))
             }
-            "List" => {
-                if expr.args.len() != 1 {
-                    self.emit(
-                        "E2003",
-                        Severity::Error,
-                        expr.span,
-                        format!("`List` expects 1 type argument, found {}", expr.args.len()),
-                        None,
-                        None,
-                    );
-                    return Ty::List(Box::new(Ty::Unknown));
-                }
-                let item = self.resolve_type_expr_inner(&expr.args[0], visiting);
-                Ty::List(Box::new(item))
+            TopSymbolKind::Struct => {
+                let tp_count = target
+                    .structs
+                    .get(item_name)
+                    .map(|s| s.type_params.len())
+                    .unwrap_or(0);
+                self.instantiate_nominal_type(
+                    item_name,
+                    tp_count,
+                    args,
+                    span,
+                    type_params,
+                    visiting,
+                )
             }
-            "Map" => {
-                if expr.args.len() != 2 {
-                    self.emit(
-                        "E2003",
-                        Severity::Error,
-                        expr.span,
-                        format!("`Map` expects 2 type arguments, found {}", expr.args.len()),
-                        None,
-                        None,
-                    );
-                    return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
-                }
-                let k = self.resolve_type_expr_inner(&expr.args[0], visiting);
-                let v = self.resolve_type_expr_inner(&expr.args[1], visiting);
-                Ty::Map(Box::new(k), Box::new(v))
+            TopSymbolKind::Enum => {
+                let tp_count = target
+                    .enums
+                    .get(item_name)
+                    .map(|e| e.type_params.len())
+                    .unwrap_or(0);
+                self.instantiate_nominal_type(
+                    item_name,
+                    tp_count,
+                    args,
+                    span,
+                    type_params,
+                    visiting,
+                )
             }
-            other => {
-                if self.raw_aliases.contains_key(other) {
-                    return self.resolve_alias(other, visiting);
-                }
-                if matches!(
-                    self.top_symbols.get(other),
-                    Some(TopSymbolKind::Struct | TopSymbolKind::Enum)
-                ) {
-                    self.check_no_type_args(expr, 0);
-                    return Ty::Named(other.to_string());
-                }
+            _ => {
                 self.emit(
                     "E1001",
                     Severity::Error,
-                    expr.span,
-                    format!("undefined type `{other}`"),
+                    span,
+                    format!("`{mod_alias}::{item_name}` is not a type"),
                     None,
                     None,
                 );
@@ -608,17 +1208,69 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_no_type_args(&mut self, expr: &TypeExpr, expected: usize) {
-        if expr.args.len() != expected {
+    fn instantiate_alias(
+        &mut self,
+        name: &str,
+        alias: &AliasInfo,
+        args: &[TypeExpr],
+        span: Span,
+        type_params: &[String],
+        visiting: &mut HashSet<String>,
+    ) -> Ty {
+        self.check_type_arg_count(name, args, alias.type_params.len(), span);
+        if alias.type_params.is_empty() {
+            return alias.ty.clone();
+        }
+        let mut subst = HashMap::new();
+        for (i, tp) in alias.type_params.iter().enumerate() {
+            let arg_ty = args
+                .get(i)
+                .map(|a| self.resolve_type_expr_inner(a, type_params, visiting))
+                .unwrap_or(Ty::Unknown);
+            subst.insert(tp.clone(), arg_ty);
+        }
+        substitute_ty(&alias.ty, &subst)
+    }
+
+    fn instantiate_nominal_type(
+        &mut self,
+        name: &str,
+        expected_tp_count: usize,
+        args: &[TypeExpr],
+        span: Span,
+        type_params: &[String],
+        visiting: &mut HashSet<String>,
+    ) -> Ty {
+        self.check_type_arg_count(name, args, expected_tp_count, span);
+        if expected_tp_count == 0 {
+            return Ty::Named(name.to_string());
+        }
+        let mut resolved_args = Vec::with_capacity(expected_tp_count);
+        for i in 0..expected_tp_count {
+            let arg_ty = args
+                .get(i)
+                .map(|a| self.resolve_type_expr_inner(a, type_params, visiting))
+                .unwrap_or(Ty::Unknown);
+            resolved_args.push(arg_ty);
+        }
+        Ty::Applied(name.to_string(), resolved_args)
+    }
+
+    fn check_type_arg_count(
+        &mut self,
+        name: &str,
+        args: &[TypeExpr],
+        expected: usize,
+        span: Span,
+    ) {
+        if args.len() != expected {
             self.emit(
                 "E2003",
                 Severity::Error,
-                expr.span,
+                span,
                 format!(
-                    "type `{}` expects {} type argument(s), found {}",
-                    expr.name,
-                    expected,
-                    expr.args.len()
+                    "type `{name}` expects {expected} type argument(s), found {}",
+                    args.len()
                 ),
                 None,
                 None,
@@ -645,6 +1297,7 @@ impl<'a> Checker<'a> {
         let mut ctx = FnCtx {
             fn_name: func.name.clone(),
             ret_ty: fn_info.return_type.clone(),
+            type_params: func.type_params.clone(),
             declared_effects: fn_info
                 .effects
                 .iter()
@@ -662,27 +1315,30 @@ impl<'a> Checker<'a> {
 
         self.check_contracts(&func.requires, &func.ensures, &fn_info.return_type, &mut ctx);
 
-        let body_ty = self.check_block(&func.body, &mut ctx);
-        if !block_diverges(&func.body) && !body_ty.is_compatible(&fn_info.return_type) {
+        let body_ty = self.check_block_expected(&func.body, Some(&fn_info.return_type), &mut ctx);
+        let diverges = block_diverges(&func.body);
+        if !diverges && !body_ty.is_compatible(&fn_info.return_type) {
             let err_span = func
                 .body
                 .tail
                 .as_ref()
                 .map(|e| e.span)
                 .unwrap_or(func.body.span);
-            self.emit(
-                "E2003",
-                Severity::Error,
-                err_span,
+            let msg = if func.body.tail.is_none() {
+                format!(
+                    "function `{}` expects return type `{}`, but not all control paths return a value",
+                    func.name,
+                    fn_info.return_type.display()
+                )
+            } else {
                 format!(
                     "function `{}` expects return type `{}`, found `{}`",
                     func.name,
                     fn_info.return_type.display(),
                     body_ty.display()
-                ),
-                None,
-                None,
-            );
+                )
+            };
+            self.emit("E2003", Severity::Error, err_span, msg, None, None);
         }
 
         for (eff_name, eff_span) in &fn_info.effects {
@@ -706,13 +1362,14 @@ impl<'a> Checker<'a> {
         let mut ctx = FnCtx {
             fn_name: format!("test \"{}\"", test.name),
             ret_ty: Ty::Unit,
+            type_params: Vec::new(),
             declared_effects: HashSet::new(),
             used_effects: HashSet::new(),
             allow_all_effects: true,
             loop_depth: 0,
             scopes: vec![HashMap::new()],
         };
-        self.check_block(&test.body, &mut ctx);
+        self.check_block_expected(&test.body, None, &mut ctx);
     }
 
     fn check_mock(&mut self, mock: &MockDecl) {
@@ -760,12 +1417,12 @@ impl<'a> Checker<'a> {
                         None,
                     );
                 }
-                params.push((p.name.clone(), self.resolve_type_expr(&p.ty)));
+                params.push((p.name.clone(), self.resolve_type_expr(&p.ty, &[])));
             }
             let ret_ty = method
                 .return_type
                 .as_ref()
-                .map(|t| self.resolve_type_expr(t))
+                .map(|t| self.resolve_type_expr(t, &[]))
                 .unwrap_or(Ty::Unit);
 
             if let Some(cap) = &cap_opt {
@@ -840,6 +1497,7 @@ impl<'a> Checker<'a> {
             let mut ctx = FnCtx {
                 fn_name: format!("{}.{} (mock)", mock.capability, method.name),
                 ret_ty: ret_ty.clone(),
+                type_params: Vec::new(),
                 declared_effects: method.effects.iter().map(EffectRef::as_dotted).collect(),
                 used_effects: HashSet::new(),
                 allow_all_effects: false,
@@ -850,7 +1508,7 @@ impl<'a> Checker<'a> {
                 ctx.insert_binding(p_name, p_ty.clone(), false);
             }
             self.check_contracts(&method.requires, &method.ensures, &ret_ty, &mut ctx);
-            let body_ty = self.check_block(&method.body, &mut ctx);
+            let body_ty = self.check_block_expected(&method.body, Some(&ret_ty), &mut ctx);
             if !block_diverges(&method.body) && !body_ty.is_compatible(&ret_ty) {
                 let err_span = method
                     .body
@@ -884,7 +1542,7 @@ impl<'a> Checker<'a> {
         ctx: &mut FnCtx,
     ) {
         for req in requires {
-            let ty = self.check_expr(req, ctx, true);
+            let ty = self.check_expr(req, ctx, true, Some(&Ty::Bool));
             if !ty.is_compatible(&Ty::Bool) {
                 self.emit(
                     "E2003",
@@ -905,7 +1563,25 @@ impl<'a> Checker<'a> {
                 ExprKind::Closure { params, body } => {
                     ctx.push_scope();
                     if params.len() == 1 {
-                        ctx.insert_binding(&params[0], return_type.clone(), false);
+                        if let Some(ann) = &params[0].ty {
+                            let ann_ty = self.resolve_type_expr(ann, &ctx.type_params);
+                            if !ann_ty.is_compatible(return_type) {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    params[0].span,
+                                    format!(
+                                        "`ensures` parameter `{}` expects `{}`, found `{}`",
+                                        params[0].name,
+                                        return_type.display(),
+                                        ann_ty.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                        ctx.insert_binding(&params[0].name, return_type.clone(), false);
                     } else {
                         self.emit(
                             "E2003",
@@ -919,7 +1595,7 @@ impl<'a> Checker<'a> {
                             None,
                         );
                     }
-                    let body_ty = self.check_expr(body, ctx, true);
+                    let body_ty = self.check_expr(body, ctx, true, Some(&Ty::Bool));
                     ctx.pop_scope();
                     if !body_ty.is_compatible(&Ty::Bool) {
                         self.emit(
@@ -936,7 +1612,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 _ => {
-                    let ty = self.check_expr(ens, ctx, true);
+                    let ty = self.check_expr(ens, ctx, true, Some(&Ty::Bool));
                     if !ty.is_compatible(&Ty::Bool) {
                         self.emit(
                             "E2003",
@@ -956,8 +1632,32 @@ impl<'a> Checker<'a> {
     }
 
     fn check_block(&mut self, block: &Block, ctx: &mut FnCtx) -> Ty {
+        self.check_block_expected(block, None, ctx)
+    }
+
+    fn check_block_expected(
+        &mut self,
+        block: &Block,
+        expected: Option<&Ty>,
+        ctx: &mut FnCtx,
+    ) -> Ty {
         ctx.push_scope();
+        let mut terminated = false;
+        let mut warned_unreachable = false;
+
         for stmt in &block.stmts {
+            if terminated && !warned_unreachable {
+                self.emit(
+                    "W3002",
+                    Severity::Warning,
+                    stmt.span(),
+                    "unreachable statement",
+                    Some("Remove unreachable code after `return`, `break`, or `continue`.".into()),
+                    None,
+                );
+                warned_unreachable = true;
+            }
+
             match stmt {
                 Stmt::Let {
                     mutable,
@@ -966,9 +1666,11 @@ impl<'a> Checker<'a> {
                     value,
                     span,
                 } => {
-                    let val_ty = self.check_expr(value, ctx, false);
-                    let final_ty = if let Some(ann) = ty {
-                        let ann_ty = self.resolve_type_expr(ann);
+                    let ann_ty_opt = ty
+                        .as_ref()
+                        .map(|ann| self.resolve_type_expr(ann, &ctx.type_params));
+                    let val_ty = self.check_expr(value, ctx, false, ann_ty_opt.as_ref());
+                    let final_ty = if let Some(ann_ty) = ann_ty_opt {
                         if !val_ty.is_compatible(&ann_ty) {
                             self.emit(
                                 "E2003",
@@ -994,8 +1696,10 @@ impl<'a> Checker<'a> {
                     value,
                     span,
                 } => {
-                    let val_ty = self.check_expr(value, ctx, false);
-                    if let Some(binding) = ctx.lookup_binding(target).cloned() {
+                    let binding_opt = ctx.lookup_binding(target).cloned();
+                    let expected_val = binding_opt.as_ref().map(|b| &b.ty);
+                    let val_ty = self.check_expr(value, ctx, false, expected_val);
+                    if let Some(binding) = binding_opt {
                         if !binding.mutable {
                             self.emit(
                                 "E2004",
@@ -1032,8 +1736,9 @@ impl<'a> Checker<'a> {
                     }
                 }
                 Stmt::Return { value, span } => {
+                    let expected_ret = ctx.ret_ty.clone();
                     let ret_val_ty = if let Some(expr) = value {
-                        self.check_expr(expr, ctx, false)
+                        self.check_expr(expr, ctx, false, Some(&expected_ret))
                     } else {
                         Ty::Unit
                     };
@@ -1051,17 +1756,32 @@ impl<'a> Checker<'a> {
                             None,
                         );
                     }
+                    terminated = true;
                 }
                 Stmt::Mock(mock) => {
                     self.check_mock(mock);
                 }
                 Stmt::Expr { expr, .. } => {
-                    self.check_expr(expr, ctx, false);
+                    self.check_expr(expr, ctx, false, None);
+                    if expr_diverges(expr) {
+                        terminated = true;
+                    }
                 }
             }
         }
+
         let tail_ty = if let Some(tail) = &block.tail {
-            self.check_expr(tail, ctx, false)
+            if terminated && !warned_unreachable {
+                self.emit(
+                    "W3002",
+                    Severity::Warning,
+                    tail.span,
+                    "unreachable expression",
+                    Some("Remove unreachable code after `return`, `break`, or `continue`.".into()),
+                    None,
+                );
+            }
+            self.check_expr(tail, ctx, false, expected)
         } else {
             Ty::Unit
         };
@@ -1069,7 +1789,13 @@ impl<'a> Checker<'a> {
         tail_ty
     }
 
-    fn check_expr(&mut self, expr: &Expr, ctx: &mut FnCtx, in_contract: bool) -> Ty {
+    fn check_expr(
+        &mut self,
+        expr: &Expr,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
         match &expr.kind {
             ExprKind::Int(_) => Ty::Int,
             ExprKind::Float(_) => Ty::Float,
@@ -1078,16 +1804,38 @@ impl<'a> Checker<'a> {
             ExprKind::Unit => Ty::Unit,
             ExprKind::Ident(name) => {
                 if name == "None" {
-                    return Ty::Option(Box::new(Ty::Unknown));
+                    return if let Some(Ty::Option(inner)) = expected {
+                        Ty::Option(inner.clone())
+                    } else {
+                        Ty::Option(Box::new(Ty::Unknown))
+                    };
                 }
                 if let Some(binding) = ctx.lookup_binding(name) {
                     return binding.ty.clone();
                 }
-                if self.functions.contains_key(name)
-                    || self.capabilities.contains_key(name)
+                if let Some(fn_info) = self.functions.get(name) {
+                    let params = fn_info
+                        .params
+                        .iter()
+                        .map(|(_, t)| replace_type_vars_with_unknown(t, &fn_info.type_params))
+                        .collect();
+                    let ret = replace_type_vars_with_unknown(
+                        &fn_info.return_type,
+                        &fn_info.type_params,
+                    );
+                    return Ty::Fn(params, Box::new(ret));
+                }
+                if self.capabilities.contains_key(name)
                     || matches!(
                         name.as_str(),
-                        "assert" | "to_string" | "min" | "max" | "Ok" | "Err" | "Some"
+                        "assert"
+                            | "to_string"
+                            | "min"
+                            | "max"
+                            | "parse_int"
+                            | "Ok"
+                            | "Err"
+                            | "Some"
                     )
                 {
                     return Ty::Unknown;
@@ -1102,10 +1850,10 @@ impl<'a> Checker<'a> {
                 );
                 Ty::Unknown
             }
-            ExprKind::Path(segments) => self.check_unit_path_expr(segments, expr.span),
+            ExprKind::Path(segments) => self.check_unit_path_expr(segments, expr.span, expected),
             ExprKind::Binary { op, left, right } => {
-                let lhs = self.check_expr(left, ctx, in_contract);
-                let rhs = self.check_expr(right, ctx, in_contract);
+                let lhs = self.check_expr(left, ctx, in_contract, None);
+                let rhs = self.check_expr(right, ctx, in_contract, None);
                 match op {
                     BinOp::Add => {
                         let is_string_add = (lhs == Ty::String && rhs.is_compatible(&Ty::String))
@@ -1202,7 +1950,7 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Unary { op, expr: inner } => {
-                let inner_ty = self.check_expr(inner, ctx, in_contract);
+                let inner_ty = self.check_expr(inner, ctx, in_contract, None);
                 match op {
                     UnaryOp::Neg => {
                         if !inner_ty.is_numeric() {
@@ -1210,7 +1958,10 @@ impl<'a> Checker<'a> {
                                 "E2003",
                                 Severity::Error,
                                 expr.span,
-                                format!("unary `-` requires numeric operand, found `{}`", inner_ty.display()),
+                                format!(
+                                    "unary `-` requires numeric operand, found `{}`",
+                                    inner_ty.display()
+                                ),
                                 None,
                                 None,
                             );
@@ -1233,214 +1984,38 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Call { callee, args } => {
-                let arg_tys: Vec<Ty> = args
-                    .iter()
-                    .map(|a| self.check_expr(a, ctx, in_contract))
-                    .collect();
-
-                match &callee.kind {
-                    ExprKind::Ident(name) => {
-                        match name.as_str() {
-                            "Ok" => {
-                                self.check_arity(name, 1, args.len(), expr.span);
-                                let ok_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
-                                return Ty::Result(Box::new(ok_ty), Box::new(Ty::Unknown));
-                            }
-                            "Err" => {
-                                self.check_arity(name, 1, args.len(), expr.span);
-                                let err_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
-                                return Ty::Result(Box::new(Ty::Unknown), Box::new(err_ty));
-                            }
-                            "Some" => {
-                                self.check_arity(name, 1, args.len(), expr.span);
-                                let some_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
-                                return Ty::Option(Box::new(some_ty));
-                            }
-                            _ => {}
-                        }
-
-                        if let Some(fn_info) = self.functions.get(name).cloned() {
-                            self.check_call_args(name, &fn_info.params, &arg_tys, args, expr.span);
-                            let effects: Vec<String> =
-                                fn_info.effects.iter().map(|(e, _)| e.clone()).collect();
-                            self.record_and_check_effects(&effects, expr.span, ctx, in_contract);
-                            return fn_info.return_type;
-                        }
-
-                        if let Some(ret_ty) = self.check_builtin_call(name, &arg_tys, args, expr.span)
-                        {
-                            return ret_ty;
-                        }
-
-                        self.emit(
-                            "E1001",
-                            Severity::Error,
-                            callee.span,
-                            format!("undefined function `{name}`"),
-                            None,
-                            None,
-                        );
-                        Ty::Unknown
-                    }
-                    ExprKind::Path(segments) => {
-                        if segments.len() == 2 && segments[0] == "Map" && segments[1] == "new" {
-                            self.check_arity("Map::new", 0, args.len(), expr.span);
-                            return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
-                        }
-                        if segments.len() == 2 {
-                            let enum_name = &segments[0];
-                            let variant_name = &segments[1];
-                            if let Some(en) = self.enums.get(enum_name).cloned() {
-                                if let Some(variant) = en.variants.get(variant_name) {
-                                    match variant {
-                                        VariantInfo::Tuple(expected_tys) => {
-                                            self.check_arity(
-                                                &format!("{enum_name}::{variant_name}"),
-                                                expected_tys.len(),
-                                                args.len(),
-                                                expr.span,
-                                            );
-                                            for (i, (actual, expected)) in
-                                                arg_tys.iter().zip(expected_tys.iter()).enumerate()
-                                            {
-                                                if !actual.is_compatible(expected) {
-                                                    self.emit(
-                                                        "E2003",
-                                                        Severity::Error,
-                                                        args[i].span,
-                                                        format!(
-                                                            "argument type mismatch for `{enum_name}::{variant_name}`: expected `{}`, found `{}`",
-                                                            expected.display(),
-                                                            actual.display()
-                                                        ),
-                                                        None,
-                                                        None,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                        VariantInfo::Unit => {
-                                            self.emit(
-                                                "E2003",
-                                                Severity::Error,
-                                                expr.span,
-                                                format!("`{enum_name}::{variant_name}` is a unit variant and takes no arguments"),
-                                                None,
-                                                None,
-                                            );
-                                        }
-                                        VariantInfo::Struct(_) => {
-                                            self.emit(
-                                                "E2003",
-                                                Severity::Error,
-                                                expr.span,
-                                                format!("`{enum_name}::{variant_name}` is a struct variant; construct it with `{enum_name}::{variant_name} {{ ... }}`"),
-                                                None,
-                                                None,
-                                            );
-                                        }
-                                    }
-                                    return Ty::Named(enum_name.clone());
-                                }
-                                self.emit(
-                                    "E1001",
-                                    Severity::Error,
-                                    callee.span,
-                                    format!("enum `{enum_name}` has no variant `{variant_name}`"),
-                                    None,
-                                    None,
-                                );
-                                return Ty::Unknown;
-                            }
-                        }
-                        self.emit(
-                            "E1001",
-                            Severity::Error,
-                            callee.span,
-                            format!("undefined constructor `{}`", segments.join("::")),
-                            None,
-                            None,
-                        );
-                        Ty::Unknown
-                    }
-                    _ => {
-                        self.check_expr(callee, ctx, in_contract);
-                        Ty::Unknown
-                    }
-                }
+                self.check_call_expr(callee, args, expr.span, ctx, in_contract, expected)
             }
             ExprKind::MethodCall {
                 receiver,
                 method,
                 args,
-            } => {
-                let arg_tys: Vec<Ty> = args
-                    .iter()
-                    .map(|a| self.check_expr(a, ctx, in_contract))
-                    .collect();
-
-                if let ExprKind::Ident(cap_name) = &receiver.kind
-                    && ctx.lookup_binding(cap_name).is_none()
-                {
-                    if let Some(cap) = self.capabilities.get(cap_name).cloned() {
-                        if let Some(m_info) = cap.methods.get(method) {
-                            let full_name = format!("{cap_name}.{method}");
-                            self.check_call_args(&full_name, &m_info.params, &arg_tys, args, expr.span);
-                            self.record_and_check_effects(
-                                &m_info.effects,
-                                expr.span,
-                                ctx,
-                                in_contract,
-                            );
-                            return m_info.return_type.clone();
-                        }
-                        self.emit(
-                            "E1001",
-                            Severity::Error,
-                            expr.span,
-                            format!("capability `{cap_name}` has no method `{method}`"),
-                            None,
-                            None,
-                        );
-                        return Ty::Unknown;
-                    }
-                    self.emit(
-                        "E1001",
-                        Severity::Error,
-                        receiver.span,
-                        format!("undefined capability or variable `{cap_name}`"),
-                        None,
-                        None,
-                    );
-                    return Ty::Unknown;
-                }
-
-                let recv_ty = self.check_expr(receiver, ctx, in_contract);
-                if recv_ty == Ty::Unknown {
-                    return Ty::Unknown;
-                }
-                if let Some(ret_ty) =
-                    self.check_builtin_method(&recv_ty, method, &arg_tys, args, expr.span)
-                {
-                    return ret_ty;
-                }
-                self.emit(
-                    "E1001",
-                    Severity::Error,
-                    expr.span,
-                    format!("type `{}` has no method `{method}`", recv_ty.display()),
-                    None,
-                    None,
-                );
-                Ty::Unknown
-            }
+            } => self.check_method_call_expr(
+                receiver,
+                method,
+                args,
+                expr.span,
+                ctx,
+                in_contract,
+                expected,
+            ),
             ExprKind::Field { object, field } => {
-                let obj_ty = self.check_expr(object, ctx, in_contract);
-                match obj_ty {
-                    Ty::Named(struct_name) => {
-                        if let Some(st) = self.structs.get(&struct_name) {
-                            if let Some(f_ty) = st.fields.get(field) {
-                                return f_ty.clone();
+                let obj_ty = self.check_expr(object, ctx, in_contract, None);
+                match &obj_ty {
+                    Ty::Named(struct_name) | Ty::Applied(struct_name, _) => {
+                        let type_args = match &obj_ty {
+                            Ty::Applied(_, args) => args.as_slice(),
+                            _ => &[],
+                        };
+                        if let Some(st) = self
+                            .structs
+                            .get(struct_name)
+                            .or_else(|| self.known_structs.get(struct_name))
+                            .cloned()
+                        {
+                            if let Some(raw_f_ty) = st.fields.get(field) {
+                                let subst = build_subst(&st.type_params, type_args);
+                                return substitute_ty(raw_f_ty, &subst);
                             }
                             self.emit(
                                 "E1001",
@@ -1477,11 +2052,16 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::StructLit { path, fields } => {
-                self.check_struct_lit(path, fields, expr.span, ctx, in_contract)
+                self.check_struct_lit(path, fields, expr.span, ctx, in_contract, expected)
             }
             ExprKind::Index { target, index } => {
-                let target_ty = self.check_expr(target, ctx, in_contract);
-                let index_ty = self.check_expr(index, ctx, in_contract);
+                let target_ty = self.check_expr(target, ctx, in_contract, None);
+                let exp_idx = match &target_ty {
+                    Ty::List(_) => Some(&Ty::Int),
+                    Ty::Map(k, _) => Some(k.as_ref()),
+                    _ => None,
+                };
+                let index_ty = self.check_expr(index, ctx, in_contract, exp_idx);
                 match target_ty {
                     Ty::List(elem_ty) => {
                         if !index_ty.is_compatible(&Ty::Int) {
@@ -1528,9 +2108,21 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::ListLit(items) => {
-                let mut elem_ty = Ty::Unknown;
+                let mut elem_ty = match expected {
+                    Some(Ty::List(inner)) => (**inner).clone(),
+                    _ => Ty::Unknown,
+                };
                 for item in items {
-                    let t = self.check_expr(item, ctx, in_contract);
+                    let t = self.check_expr(
+                        item,
+                        ctx,
+                        in_contract,
+                        if elem_ty == Ty::Unknown {
+                            None
+                        } else {
+                            Some(&elem_ty)
+                        },
+                    );
                     if elem_ty == Ty::Unknown {
                         elem_ty = t;
                     } else if !t.is_compatible(&elem_ty) {
@@ -1551,7 +2143,7 @@ impl<'a> Checker<'a> {
                 Ty::List(Box::new(elem_ty))
             }
             ExprKind::Try(inner) => {
-                let inner_ty = self.check_expr(inner, ctx, in_contract);
+                let inner_ty = self.check_expr(inner, ctx, in_contract, None);
                 match inner_ty {
                     Ty::Result(ok_ty, err_ty) => {
                         match &ctx.ret_ty {
@@ -1621,13 +2213,15 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
-            ExprKind::Closure { body, .. } => self.check_expr(body, ctx, in_contract),
+            ExprKind::Closure { params, body } => {
+                self.check_closure_expr(params, body, expr.span, ctx, in_contract, expected)
+            }
             ExprKind::If {
                 cond,
                 then_branch,
                 else_branch,
             } => {
-                let cond_ty = self.check_expr(cond, ctx, in_contract);
+                let cond_ty = self.check_expr(cond, ctx, in_contract, Some(&Ty::Bool));
                 if !cond_ty.is_compatible(&Ty::Bool) {
                     self.emit(
                         "E2003",
@@ -1638,14 +2232,22 @@ impl<'a> Checker<'a> {
                         None,
                     );
                 }
-                let then_ty = self.check_block(then_branch, ctx);
+                let then_ty = self.check_block_expected(then_branch, expected, ctx);
                 if let Some(eb) = else_branch {
                     let else_ty = match eb {
-                        ElseBranch::Block(blk) => self.check_block(blk, ctx),
-                        ElseBranch::If(elif) => self.check_expr(elif, ctx, in_contract),
+                        ElseBranch::Block(blk) => self.check_block_expected(blk, expected, ctx),
+                        ElseBranch::If(elif) => self.check_expr(elif, ctx, in_contract, expected),
                     };
-                    if block_diverges(then_branch) {
+                    let then_div = block_diverges(then_branch);
+                    let else_div = else_diverges(eb);
+                    if then_div && else_div {
+                        return Ty::Unit;
+                    }
+                    if then_div {
                         return else_ty;
+                    }
+                    if else_div {
+                        return then_ty;
                     }
                     if !then_ty.is_compatible(&else_ty) {
                         self.emit(
@@ -1667,10 +2269,10 @@ impl<'a> Checker<'a> {
                 }
             }
             ExprKind::Match { scrutinee, arms } => {
-                self.check_match(scrutinee, arms, expr.span, ctx, in_contract)
+                self.check_match(scrutinee, arms, expr.span, ctx, in_contract, expected)
             }
             ExprKind::While { cond, body } => {
-                let cond_ty = self.check_expr(cond, ctx, in_contract);
+                let cond_ty = self.check_expr(cond, ctx, in_contract, Some(&Ty::Bool));
                 if !cond_ty.is_compatible(&Ty::Bool) {
                     self.emit(
                         "E2003",
@@ -1690,7 +2292,7 @@ impl<'a> Checker<'a> {
                 Ty::Unit
             }
             ExprKind::For { var, iter, body } => {
-                let iter_ty = self.check_expr(iter, ctx, in_contract);
+                let iter_ty = self.check_expr(iter, ctx, in_contract, None);
                 let elem_ty = match iter_ty {
                     Ty::List(elem) => *elem,
                     Ty::Range => Ty::Int,
@@ -1744,10 +2346,10 @@ impl<'a> Checker<'a> {
                 }
                 Ty::Unknown
             }
-            ExprKind::Block(blk) => self.check_block(blk, ctx),
+            ExprKind::Block(blk) => self.check_block_expected(blk, expected, ctx),
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
-                    let s_ty = self.check_expr(s, ctx, in_contract);
+                    let s_ty = self.check_expr(s, ctx, in_contract, Some(&Ty::Int));
                     if !s_ty.is_compatible(&Ty::Int) {
                         self.emit(
                             "E2003",
@@ -1760,7 +2362,7 @@ impl<'a> Checker<'a> {
                     }
                 }
                 if let Some(e) = end {
-                    let e_ty = self.check_expr(e, ctx, in_contract);
+                    let e_ty = self.check_expr(e, ctx, in_contract, Some(&Ty::Int));
                     if !e_ty.is_compatible(&Ty::Int) {
                         self.emit(
                             "E2003",
@@ -1777,14 +2379,821 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_unit_path_expr(&mut self, segments: &[String], span: Span) -> Ty {
+    fn check_closure_expr(
+        &mut self,
+        params: &[ClosureParam],
+        body: &Expr,
+        span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let (exp_params, exp_ret) = match expected {
+            Some(Ty::Fn(ps, r)) => (Some(ps.as_slice()), Some((**r).clone())),
+            _ => (None, None),
+        };
+
+        if let Some(eps) = exp_params
+            && eps.len() != params.len()
+        {
+            self.emit(
+                "E2003",
+                Severity::Error,
+                span,
+                format!(
+                    "closure expects {} parameter(s), found {}",
+                    eps.len(),
+                    params.len()
+                ),
+                None,
+                None,
+            );
+        }
+
+        let mut seen = HashSet::new();
+        let mut param_tys = Vec::with_capacity(params.len());
+        for (idx, p) in params.iter().enumerate() {
+            if !seen.insert(p.name.clone()) {
+                self.emit(
+                    "E1002",
+                    Severity::Error,
+                    p.span,
+                    format!("duplicate parameter `{}` in closure", p.name),
+                    None,
+                    None,
+                );
+            }
+            let exp_p = exp_params.and_then(|eps| eps.get(idx));
+            let resolved = match &p.ty {
+                Some(ty_expr) => {
+                    let ann = self.resolve_type_expr(ty_expr, &ctx.type_params);
+                    if let Some(et) = exp_p
+                        && !ann.is_compatible(et)
+                    {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            p.span,
+                            format!(
+                                "closure parameter `{}` expects `{}`, found `{}`",
+                                p.name,
+                                et.display(),
+                                ann.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    ann
+                }
+                None => exp_p.cloned().unwrap_or(Ty::Unknown),
+            };
+            param_tys.push(resolved);
+        }
+
+        let saved_ret = std::mem::replace(&mut ctx.ret_ty, exp_ret.clone().unwrap_or(Ty::Unknown));
+        let saved_loop = std::mem::replace(&mut ctx.loop_depth, 0);
+        ctx.push_scope();
+        for (p, p_ty) in params.iter().zip(param_tys.iter()) {
+            ctx.insert_binding(&p.name, p_ty.clone(), false);
+        }
+
+        let body_ty = self.check_expr(body, ctx, in_contract, exp_ret.as_ref());
+
+        ctx.pop_scope();
+        ctx.loop_depth = saved_loop;
+        ctx.ret_ty = saved_ret;
+
+        if let Some(er) = &exp_ret
+            && !expr_diverges(body)
+            && !body_ty.is_compatible(er)
+        {
+            self.emit(
+                "E2003",
+                Severity::Error,
+                body.span,
+                format!(
+                    "closure body expects `{}`, found `{}`",
+                    er.display(),
+                    body_ty.display()
+                ),
+                None,
+                None,
+            );
+        }
+
+        let ret_ty = if body_ty == Ty::Unknown {
+            exp_ret.unwrap_or(Ty::Unknown)
+        } else {
+            body_ty
+        };
+        Ty::Fn(param_tys, Box::new(ret_ty))
+    }
+
+    fn check_call_expr(
+        &mut self,
+        callee: &Expr,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        match &callee.kind {
+            ExprKind::Ident(name) => {
+                if let Some(binding) = ctx.lookup_binding(name).cloned() {
+                    return self.check_fn_value_call(&binding.ty, args, call_span, ctx, in_contract);
+                }
+
+                match name.as_str() {
+                    "Ok" => {
+                        let exp_ok = match expected {
+                            Some(Ty::Result(ok, _)) => Some(ok.as_ref()),
+                            _ => None,
+                        };
+                        let arg_tys = self.check_args_with_expected(args, &[exp_ok], ctx, in_contract);
+                        self.check_arity(name, 1, args.len(), call_span);
+                        let ok_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
+                        let err_ty = match expected {
+                            Some(Ty::Result(_, err)) => (**err).clone(),
+                            _ => Ty::Unknown,
+                        };
+                        return Ty::Result(Box::new(ok_ty), Box::new(err_ty));
+                    }
+                    "Err" => {
+                        let exp_err = match expected {
+                            Some(Ty::Result(_, err)) => Some(err.as_ref()),
+                            _ => None,
+                        };
+                        let arg_tys = self.check_args_with_expected(args, &[exp_err], ctx, in_contract);
+                        self.check_arity(name, 1, args.len(), call_span);
+                        let err_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
+                        let ok_ty = match expected {
+                            Some(Ty::Result(ok, _)) => (**ok).clone(),
+                            _ => Ty::Unknown,
+                        };
+                        return Ty::Result(Box::new(ok_ty), Box::new(err_ty));
+                    }
+                    "Some" => {
+                        let exp_inner = match expected {
+                            Some(Ty::Option(inner)) => Some(inner.as_ref()),
+                            _ => None,
+                        };
+                        let arg_tys = self.check_args_with_expected(args, &[exp_inner], ctx, in_contract);
+                        self.check_arity(name, 1, args.len(), call_span);
+                        let some_ty = arg_tys.into_iter().next().unwrap_or(Ty::Unknown);
+                        return Ty::Option(Box::new(some_ty));
+                    }
+                    _ => {}
+                }
+
+                if let Some(fn_info) = self.functions.get(name).cloned() {
+                    return self.check_fn_info_call(
+                        name,
+                        &fn_info,
+                        args,
+                        call_span,
+                        ctx,
+                        in_contract,
+                        expected,
+                    );
+                }
+
+                if let Some(ret_ty) = self.check_builtin_call(name, args, call_span, ctx, in_contract)
+                {
+                    return ret_ty;
+                }
+
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                self.emit(
+                    "E1001",
+                    Severity::Error,
+                    callee.span,
+                    format!("undefined function `{name}`"),
+                    None,
+                    None,
+                );
+                Ty::Unknown
+            }
+            ExprKind::Path(segments) => {
+                if segments.len() == 2 && segments[0] == "Map" && segments[1] == "new" {
+                    for a in args {
+                        self.check_expr(a, ctx, in_contract, None);
+                    }
+                    self.check_arity("Map::new", 0, args.len(), call_span);
+                    return match expected {
+                        Some(Ty::Map(k, v)) => Ty::Map(k.clone(), v.clone()),
+                        _ => Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown)),
+                    };
+                }
+
+                // Check module-qualified function call `mod::fn(...)`
+                if segments.len() >= 2 {
+                    let mod_key = segments[..segments.len() - 1].join("::");
+                    let item_name = segments.last().unwrap();
+                    if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                        && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+                    {
+                        if let Some(entry) = target.top_symbols.get(item_name) {
+                            if !entry.is_pub {
+                                self.emit(
+                                    "E1004",
+                                    Severity::Error,
+                                    callee.span,
+                                    format!(
+                                        "function `{item_name}` in module `{mod_key}` is private"
+                                    ),
+                                    Some(format!(
+                                        "Mark `{item_name}` with `pub` in `{mod_key}`."
+                                    )),
+                                    None,
+                                );
+                            }
+                            if entry.kind == TopSymbolKind::Function
+                                && let Some(fn_info) = target.functions.get(item_name)
+                            {
+                                return self.check_fn_info_call(
+                                    &format!("{mod_key}::{item_name}"),
+                                    fn_info,
+                                    args,
+                                    call_span,
+                                    ctx,
+                                    in_contract,
+                                    expected,
+                                );
+                            }
+                        } else {
+                            for a in args {
+                                self.check_expr(a, ctx, in_contract, None);
+                            }
+                            self.emit(
+                                "E1001",
+                                Severity::Error,
+                                callee.span,
+                                format!("module `{mod_key}` has no function `{item_name}`"),
+                                None,
+                                None,
+                            );
+                            return Ty::Unknown;
+                        }
+                    }
+                }
+
+                // Enum tuple variant constructor: `Enum::Variant(...)` or `mod::Enum::Variant(...)`
+                if let Some((enum_name, variant_name, en_opt)) =
+                    self.resolve_enum_variant_target(segments, callee.span)
+                {
+                    if let Some(en) = en_opt {
+                        return self.check_enum_tuple_constructor(
+                            &enum_name,
+                            &variant_name,
+                            &en,
+                            args,
+                            callee.span,
+                            call_span,
+                            ctx,
+                            in_contract,
+                            expected,
+                        );
+                    }
+                    for a in args {
+                        self.check_expr(a, ctx, in_contract, None);
+                    }
+                    return Ty::Unknown;
+                }
+
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                self.emit(
+                    "E1001",
+                    Severity::Error,
+                    callee.span,
+                    format!("undefined constructor `{}`", segments.join("::")),
+                    None,
+                    None,
+                );
+                Ty::Unknown
+            }
+            _ => {
+                let callee_ty = self.check_expr(callee, ctx, in_contract, None);
+                self.check_fn_value_call(&callee_ty, args, call_span, ctx, in_contract)
+            }
+        }
+    }
+
+    fn check_fn_value_call(
+        &mut self,
+        fn_ty: &Ty,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+    ) -> Ty {
+        match fn_ty {
+            Ty::Fn(param_tys, ret_ty) => {
+                let exp_opts: Vec<Option<&Ty>> = param_tys.iter().map(Some).collect();
+                let arg_tys = self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
+                let named: Vec<(String, Ty)> = param_tys
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| (format!("arg{i}"), t.clone()))
+                    .collect();
+                self.check_call_args("closure", &named, &arg_tys, args, call_span);
+                (**ret_ty).clone()
+            }
+            Ty::Unknown => {
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                Ty::Unknown
+            }
+            other => {
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    call_span,
+                    format!("cannot call value of non-function type `{}`", other.display()),
+                    None,
+                    None,
+                );
+                Ty::Unknown
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_fn_info_call(
+        &mut self,
+        callee_name: &str,
+        fn_info: &FnInfo,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let mut subst = HashMap::new();
+        let mut arg_tys = vec![Ty::Unknown; args.len()];
+
+        // Pass 1: non-closure arguments
+        for (i, arg) in args.iter().enumerate() {
+            if matches!(arg.kind, ExprKind::Closure { .. }) {
+                continue;
+            }
+            let exp_ty = fn_info.params.get(i).map(|(_, p_ty)| {
+                let sub = substitute_ty(p_ty, &subst);
+                replace_type_vars_with_unknown(&sub, &fn_info.type_params)
+            });
+            let actual = self.check_expr(arg, ctx, in_contract, exp_ty.as_ref());
+            if let Some((_, formal)) = fn_info.params.get(i) {
+                unify_ty(formal, &actual, &fn_info.type_params, &mut subst);
+            }
+            arg_tys[i] = actual;
+        }
+
+        // Pass 2: closure arguments (now informed by type params inferred in pass 1)
+        for (i, arg) in args.iter().enumerate() {
+            if !matches!(arg.kind, ExprKind::Closure { .. }) {
+                continue;
+            }
+            let exp_ty = fn_info.params.get(i).map(|(_, p_ty)| {
+                let sub = substitute_ty(p_ty, &subst);
+                replace_type_vars_with_unknown(&sub, &fn_info.type_params)
+            });
+            let actual = self.check_expr(arg, ctx, in_contract, exp_ty.as_ref());
+            if let Some((_, formal)) = fn_info.params.get(i) {
+                unify_ty(formal, &actual, &fn_info.type_params, &mut subst);
+            }
+            arg_tys[i] = actual;
+        }
+
+        // Fill any remaining type params from expected return type
+        if let Some(exp_ret) = expected {
+            unify_ty(&fn_info.return_type, exp_ret, &fn_info.type_params, &mut subst);
+        }
+
+        let concrete_params: Vec<(String, Ty)> = fn_info
+            .params
+            .iter()
+            .map(|(p_name, p_ty)| {
+                let sub = substitute_ty(p_ty, &subst);
+                (
+                    p_name.clone(),
+                    replace_type_vars_with_unknown(&sub, &fn_info.type_params),
+                )
+            })
+            .collect();
+
+        self.check_call_args(callee_name, &concrete_params, &arg_tys, args, call_span);
+
+        let effects: Vec<String> = fn_info.effects.iter().map(|(e, _)| e.clone()).collect();
+        self.record_and_check_effects(&effects, call_span, ctx, in_contract);
+
+        let ret_sub = substitute_ty(&fn_info.return_type, &subst);
+        replace_type_vars_with_unknown(&ret_sub, &fn_info.type_params)
+    }
+
+    fn check_args_with_expected(
+        &mut self,
+        args: &[Expr],
+        expected: &[Option<&Ty>],
+        ctx: &mut FnCtx,
+        in_contract: bool,
+    ) -> Vec<Ty> {
+        args.iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let exp = expected.get(i).copied().flatten();
+                self.check_expr(a, ctx, in_contract, exp)
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_method_call_expr(
+        &mut self,
+        receiver: &Expr,
+        method: &str,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        // Direct capability call: `cap.method(...)`
+        if let ExprKind::Ident(cap_name) = &receiver.kind
+            && ctx.lookup_binding(cap_name).is_none()
+        {
+            if let Some(cap) = self.capabilities.get(cap_name).cloned() {
+                return self.check_capability_method_call(
+                    cap_name,
+                    &cap,
+                    method,
+                    args,
+                    call_span,
+                    ctx,
+                    in_contract,
+                );
+            }
+            for a in args {
+                self.check_expr(a, ctx, in_contract, None);
+            }
+            self.emit(
+                "E1001",
+                Severity::Error,
+                receiver.span,
+                format!("undefined capability or variable `{cap_name}`"),
+                None,
+                None,
+            );
+            return Ty::Unknown;
+        }
+
+        // Module-qualified capability call: `mod::cap.method(...)`
+        if let ExprKind::Path(segments) = &receiver.kind
+            && segments.len() >= 2
+        {
+            let mod_key = segments[..segments.len() - 1].join("::");
+            let cap_name = segments.last().unwrap();
+            if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+            {
+                if let Some(entry) = target.top_symbols.get(cap_name) {
+                    if !entry.is_pub {
+                        self.emit(
+                            "E1004",
+                            Severity::Error,
+                            receiver.span,
+                            format!("capability `{cap_name}` in module `{mod_key}` is private"),
+                            Some(format!("Mark `{cap_name}` with `pub` in `{mod_key}`.")),
+                            None,
+                        );
+                    }
+                    if entry.kind == TopSymbolKind::Capability
+                        && let Some(cap) = target.capabilities.get(cap_name)
+                    {
+                        return self.check_capability_method_call(
+                            &format!("{mod_key}::{cap_name}"),
+                            cap,
+                            method,
+                            args,
+                            call_span,
+                            ctx,
+                            in_contract,
+                        );
+                    }
+                } else {
+                    for a in args {
+                        self.check_expr(a, ctx, in_contract, None);
+                    }
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        receiver.span,
+                        format!("module `{mod_key}` has no capability `{cap_name}`"),
+                        None,
+                        None,
+                    );
+                    return Ty::Unknown;
+                }
+            }
+        }
+
+        // Value method call
+        let recv_ty = self.check_expr(receiver, ctx, in_contract, None);
+        if recv_ty == Ty::Unknown {
+            for a in args {
+                self.check_expr(a, ctx, in_contract, None);
+            }
+            return Ty::Unknown;
+        }
+        if let Some(ret_ty) =
+            self.check_builtin_method(&recv_ty, method, args, call_span, ctx, in_contract, expected)
+        {
+            return ret_ty;
+        }
+        self.emit(
+            "E1001",
+            Severity::Error,
+            call_span,
+            format!("type `{}` has no method `{method}`", recv_ty.display()),
+            None,
+            None,
+        );
+        Ty::Unknown
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_capability_method_call(
+        &mut self,
+        cap_name: &str,
+        cap: &CapabilityInfo,
+        method: &str,
+        args: &[Expr],
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+    ) -> Ty {
+        if let Some(m_info) = cap.methods.get(method) {
+            let full_name = format!("{cap_name}.{method}");
+            let exp_opts: Vec<Option<&Ty>> = m_info.params.iter().map(|(_, t)| Some(t)).collect();
+            let arg_tys = self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
+            self.check_call_args(&full_name, &m_info.params, &arg_tys, args, call_span);
+            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+            return m_info.return_type.clone();
+        }
+        for a in args {
+            self.check_expr(a, ctx, in_contract, None);
+        }
+        self.emit(
+            "E1001",
+            Severity::Error,
+            call_span,
+            format!("capability `{cap_name}` has no method `{method}`"),
+            None,
+            None,
+        );
+        Ty::Unknown
+    }
+
+    fn resolve_enum_variant_target(
+        &mut self,
+        segments: &[String],
+        span: Span,
+    ) -> Option<(String, String, Option<EnumInfo>)> {
         if segments.len() == 2 {
             let enum_name = &segments[0];
             let variant_name = &segments[1];
-            if let Some(en) = self.enums.get(enum_name) {
-                if let Some(v_info) = en.variants.get(variant_name) {
+            if self.top_symbols.get(enum_name).map(|e| e.kind) == Some(TopSymbolKind::Enum) {
+                return Some((
+                    enum_name.clone(),
+                    variant_name.clone(),
+                    self.enums.get(enum_name).cloned(),
+                ));
+            }
+            return None;
+        }
+        if segments.len() >= 3 {
+            let mod_key = segments[..segments.len() - 2].join("::");
+            let enum_name = &segments[segments.len() - 2];
+            let variant_name = &segments[segments.len() - 1];
+            if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+            {
+                if let Some(entry) = target.top_symbols.get(enum_name) {
+                    if !entry.is_pub {
+                        self.emit(
+                            "E1004",
+                            Severity::Error,
+                            span,
+                            format!("enum `{enum_name}` in module `{mod_key}` is private"),
+                            Some(format!("Mark `{enum_name}` with `pub` in `{mod_key}`.")),
+                            None,
+                        );
+                    }
+                    if entry.kind == TopSymbolKind::Enum {
+                        return Some((
+                            enum_name.clone(),
+                            variant_name.clone(),
+                            target.enums.get(enum_name).cloned(),
+                        ));
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        span,
+                        format!("module `{mod_key}` has no enum `{enum_name}`"),
+                        None,
+                        None,
+                    );
+                    return Some((enum_name.clone(), variant_name.clone(), None));
+                }
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_enum_tuple_constructor(
+        &mut self,
+        enum_name: &str,
+        variant_name: &str,
+        en: &EnumInfo,
+        args: &[Expr],
+        callee_span: Span,
+        call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        let Some(variant) = en.variants.get(variant_name) else {
+            for a in args {
+                self.check_expr(a, ctx, in_contract, None);
+            }
+            self.emit(
+                "E1001",
+                Severity::Error,
+                callee_span,
+                format!("enum `{enum_name}` has no variant `{variant_name}`"),
+                None,
+                None,
+            );
+            return Ty::Unknown;
+        };
+
+        let mut subst = HashMap::new();
+        if let Some(Ty::Applied(exp_name, exp_args)) = expected
+            && exp_name == enum_name
+        {
+            for (tp, arg_ty) in en.type_params.iter().zip(exp_args.iter()) {
+                if *arg_ty != Ty::Unknown {
+                    subst.insert(tp.clone(), arg_ty.clone());
+                }
+            }
+        }
+
+        match variant {
+            VariantInfo::Tuple(expected_tys) => {
+                let exp_opts: Vec<Option<Ty>> = expected_tys
+                    .iter()
+                    .map(|t| {
+                        let sub = substitute_ty(t, &subst);
+                        Some(replace_type_vars_with_unknown(&sub, &en.type_params))
+                    })
+                    .collect();
+                let exp_refs: Vec<Option<&Ty>> = exp_opts.iter().map(|o| o.as_ref()).collect();
+                let arg_tys = self.check_args_with_expected(args, &exp_refs, ctx, in_contract);
+
+                self.check_arity(
+                    &format!("{enum_name}::{variant_name}"),
+                    expected_tys.len(),
+                    args.len(),
+                    call_span,
+                );
+                for (i, (actual, formal)) in arg_tys.iter().zip(expected_tys.iter()).enumerate() {
+                    unify_ty(formal, actual, &en.type_params, &mut subst);
+                    let concrete = replace_type_vars_with_unknown(
+                        &substitute_ty(formal, &subst),
+                        &en.type_params,
+                    );
+                    if !actual.is_compatible(&concrete) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            args[i].span,
+                            format!(
+                                "argument type mismatch for `{enum_name}::{variant_name}`: expected `{}`, found `{}`",
+                                concrete.display(),
+                                actual.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                }
+            }
+            VariantInfo::Unit => {
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    call_span,
+                    format!("`{enum_name}::{variant_name}` is a unit variant and takes no arguments"),
+                    None,
+                    None,
+                );
+            }
+            VariantInfo::Struct(_) => {
+                for a in args {
+                    self.check_expr(a, ctx, in_contract, None);
+                }
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    call_span,
+                    format!("`{enum_name}::{variant_name}` is a struct variant; construct it with `{enum_name}::{variant_name} {{ ... }}`"),
+                    None,
+                    None,
+                );
+            }
+        }
+
+        instantiate_nominal_from_subst(enum_name, &en.type_params, &subst)
+    }
+
+    fn check_unit_path_expr(
+        &mut self,
+        segments: &[String],
+        span: Span,
+        expected: Option<&Ty>,
+    ) -> Ty {
+        // Module-qualified function reference (`mod::fn`)
+        if segments.len() >= 2 {
+            let mod_key = segments[..segments.len() - 1].join("::");
+            let item_name = segments.last().unwrap();
+            if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+                && let Some(entry) = target.top_symbols.get(item_name)
+            {
+                if !entry.is_pub {
+                    self.emit(
+                        "E1004",
+                        Severity::Error,
+                        span,
+                        format!("item `{item_name}` in module `{mod_key}` is private"),
+                        Some(format!("Mark `{item_name}` with `pub` in `{mod_key}`.")),
+                        None,
+                    );
+                }
+                if entry.kind == TopSymbolKind::Function
+                    && let Some(fn_info) = target.functions.get(item_name)
+                {
+                    let params = fn_info
+                        .params
+                        .iter()
+                        .map(|(_, t)| replace_type_vars_with_unknown(t, &fn_info.type_params))
+                        .collect();
+                    let ret = replace_type_vars_with_unknown(
+                        &fn_info.return_type,
+                        &fn_info.type_params,
+                    );
+                    return Ty::Fn(params, Box::new(ret));
+                }
+            }
+        }
+
+        if let Some((enum_name, variant_name, en_opt)) =
+            self.resolve_enum_variant_target(segments, span)
+        {
+            if let Some(en) = en_opt {
+                let mut subst = HashMap::new();
+                if let Some(Ty::Applied(exp_name, exp_args)) = expected
+                    && exp_name == &enum_name
+                {
+                    for (tp, arg_ty) in en.type_params.iter().zip(exp_args.iter()) {
+                        if *arg_ty != Ty::Unknown {
+                            subst.insert(tp.clone(), arg_ty.clone());
+                        }
+                    }
+                }
+                if let Some(v_info) = en.variants.get(&variant_name) {
                     match v_info {
-                        VariantInfo::Unit => return Ty::Named(enum_name.clone()),
+                        VariantInfo::Unit => {
+                            return instantiate_nominal_from_subst(
+                                &enum_name,
+                                &en.type_params,
+                                &subst,
+                            );
+                        }
                         VariantInfo::Tuple(_) => {
                             self.emit(
                                 "E2003",
@@ -1794,7 +3203,11 @@ impl<'a> Checker<'a> {
                                 None,
                                 None,
                             );
-                            return Ty::Named(enum_name.clone());
+                            return instantiate_nominal_from_subst(
+                                &enum_name,
+                                &en.type_params,
+                                &subst,
+                            );
                         }
                         VariantInfo::Struct(_) => {
                             self.emit(
@@ -1805,7 +3218,11 @@ impl<'a> Checker<'a> {
                                 None,
                                 None,
                             );
-                            return Ty::Named(enum_name.clone());
+                            return instantiate_nominal_from_subst(
+                                &enum_name,
+                                &en.type_params,
+                                &subst,
+                            );
                         }
                     }
                 }
@@ -1819,7 +3236,9 @@ impl<'a> Checker<'a> {
                 );
                 return Ty::Unknown;
             }
+            return Ty::Unknown;
         }
+
         self.emit(
             "E1001",
             Severity::Error,
@@ -1838,16 +3257,179 @@ impl<'a> Checker<'a> {
         span: Span,
         ctx: &mut FnCtx,
         in_contract: bool,
+        expected: Option<&Ty>,
     ) -> Ty {
-        let mut evaluated_fields = Vec::with_capacity(fields.len());
-        for f in fields {
-            let ty = self.check_expr(&f.value, ctx, in_contract);
-            evaluated_fields.push((f.name.clone(), ty, f.span));
-        }
+        // Resolve struct or struct-variant target
+        let mut resolved_struct: Option<(String, StructInfo)> = None;
+        let mut resolved_variant: Option<(String, String, EnumInfo)> = None;
+        let mut handled_error = false;
 
         if path.len() == 1 {
-            let struct_name = &path[0];
-            if let Some(st) = self.structs.get(struct_name).cloned() {
+            let name = &path[0];
+            if self.top_symbols.get(name).map(|e| e.kind) == Some(TopSymbolKind::Struct)
+                && let Some(st) = self.structs.get(name).cloned()
+            {
+                resolved_struct = Some((name.clone(), st));
+            }
+        } else if path.len() >= 2 {
+            // Try `mod::Struct` first
+            let mod_key = path[..path.len() - 1].join("::");
+            let item_name = path.last().unwrap();
+            if let Some(&target_idx) = self.imported_modules.get(&mod_key)
+                && let Some(target) = self.imported_exports.get(&target_idx).cloned()
+            {
+                if let Some(entry) = target.top_symbols.get(item_name) {
+                    if !entry.is_pub {
+                        self.emit(
+                            "E1004",
+                            Severity::Error,
+                            span,
+                            format!("struct `{item_name}` in module `{mod_key}` is private"),
+                            Some(format!("Mark `{item_name}` with `pub` in `{mod_key}`.")),
+                            None,
+                        );
+                    }
+                    if entry.kind == TopSymbolKind::Struct
+                        && let Some(st) = target.structs.get(item_name)
+                    {
+                        resolved_struct = Some((item_name.clone(), st.clone()));
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        span,
+                        format!("module `{mod_key}` has no struct `{item_name}`"),
+                        None,
+                        None,
+                    );
+                    handled_error = true;
+                }
+            }
+
+            // Else try `Enum::Variant` or `mod::Enum::Variant`
+            if resolved_struct.is_none()
+                && !handled_error
+                && let Some((enum_name, variant_name, en_opt)) =
+                    self.resolve_enum_variant_target(path, span)
+            {
+                if let Some(en) = en_opt {
+                    resolved_variant = Some((enum_name, variant_name, en));
+                } else {
+                    handled_error = true;
+                }
+            }
+        }
+
+        if let Some((struct_name, st)) = resolved_struct {
+            let mut subst = HashMap::new();
+            if let Some(Ty::Applied(exp_name, exp_args)) = expected
+                && exp_name == &struct_name
+            {
+                for (tp, arg_ty) in st.type_params.iter().zip(exp_args.iter()) {
+                    if *arg_ty != Ty::Unknown {
+                        subst.insert(tp.clone(), arg_ty.clone());
+                    }
+                }
+            }
+
+            let mut evaluated_fields = Vec::with_capacity(fields.len());
+            for f in fields {
+                let exp_f = st.fields.get(&f.name).map(|raw_ty| {
+                    let sub = substitute_ty(raw_ty, &subst);
+                    replace_type_vars_with_unknown(&sub, &st.type_params)
+                });
+                let f_ty = self.check_expr(&f.value, ctx, in_contract, exp_f.as_ref());
+                if let Some(formal) = st.fields.get(&f.name) {
+                    unify_ty(formal, &f_ty, &st.type_params, &mut subst);
+                }
+                evaluated_fields.push((f.name.clone(), f_ty, f.span));
+            }
+
+            let mut seen = HashSet::new();
+            for (f_name, f_ty, f_span) in &evaluated_fields {
+                if !seen.insert(f_name.clone()) {
+                    self.emit(
+                        "E1002",
+                        Severity::Error,
+                        *f_span,
+                        format!("duplicate field `{f_name}` in `{struct_name}` literal"),
+                        None,
+                        None,
+                    );
+                    continue;
+                }
+                if let Some(raw_expected) = st.fields.get(f_name) {
+                    let concrete = replace_type_vars_with_unknown(
+                        &substitute_ty(raw_expected, &subst),
+                        &st.type_params,
+                    );
+                    if !f_ty.is_compatible(&concrete) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            *f_span,
+                            format!(
+                                "field `{f_name}` of `{struct_name}` expects `{}`, found `{}`",
+                                concrete.display(),
+                                f_ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        *f_span,
+                        format!("struct `{struct_name}` has no field `{f_name}`"),
+                        None,
+                        None,
+                    );
+                }
+            }
+            for req in &st.field_order {
+                if !seen.contains(req) {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        span,
+                        format!("missing field `{req}` in `{struct_name}` literal"),
+                        None,
+                        None,
+                    );
+                }
+            }
+            return instantiate_nominal_from_subst(&struct_name, &st.type_params, &subst);
+        }
+
+        if let Some((enum_name, variant_name, en)) = resolved_variant {
+            if let Some(VariantInfo::Struct(expected_fields)) = en.variants.get(&variant_name) {
+                let mut subst = HashMap::new();
+                if let Some(Ty::Applied(exp_name, exp_args)) = expected
+                    && exp_name == &enum_name
+                {
+                    for (tp, arg_ty) in en.type_params.iter().zip(exp_args.iter()) {
+                        if *arg_ty != Ty::Unknown {
+                            subst.insert(tp.clone(), arg_ty.clone());
+                        }
+                    }
+                }
+
+                let mut evaluated_fields = Vec::with_capacity(fields.len());
+                for f in fields {
+                    let exp_f = expected_fields.get(&f.name).map(|raw_ty| {
+                        let sub = substitute_ty(raw_ty, &subst);
+                        replace_type_vars_with_unknown(&sub, &en.type_params)
+                    });
+                    let f_ty = self.check_expr(&f.value, ctx, in_contract, exp_f.as_ref());
+                    if let Some(formal) = expected_fields.get(&f.name) {
+                        unify_ty(formal, &f_ty, &en.type_params, &mut subst);
+                    }
+                    evaluated_fields.push((f.name.clone(), f_ty, f.span));
+                }
+
                 let mut seen = HashSet::new();
                 for (f_name, f_ty, f_span) in &evaluated_fields {
                     if !seen.insert(f_name.clone()) {
@@ -1855,21 +3437,27 @@ impl<'a> Checker<'a> {
                             "E1002",
                             Severity::Error,
                             *f_span,
-                            format!("duplicate field `{f_name}` in `{struct_name}` literal"),
+                            format!(
+                                "duplicate field `{f_name}` in `{enum_name}::{variant_name}`"
+                            ),
                             None,
                             None,
                         );
                         continue;
                     }
-                    if let Some(expected_ty) = st.fields.get(f_name) {
-                        if !f_ty.is_compatible(expected_ty) {
+                    if let Some(raw_expected) = expected_fields.get(f_name) {
+                        let concrete = replace_type_vars_with_unknown(
+                            &substitute_ty(raw_expected, &subst),
+                            &en.type_params,
+                        );
+                        if !f_ty.is_compatible(&concrete) {
                             self.emit(
                                 "E2003",
                                 Severity::Error,
                                 *f_span,
                                 format!(
-                                    "field `{f_name}` of `{struct_name}` expects `{}`, found `{}`",
-                                    expected_ty.display(),
+                                    "field `{f_name}` of `{enum_name}::{variant_name}` expects `{}`, found `{}`",
+                                    concrete.display(),
                                     f_ty.display()
                                 ),
                                 None,
@@ -1881,104 +3469,53 @@ impl<'a> Checker<'a> {
                             "E1001",
                             Severity::Error,
                             *f_span,
-                            format!("struct `{struct_name}` has no field `{f_name}`"),
+                            format!("variant `{enum_name}::{variant_name}` has no field `{f_name}`"),
                             None,
                             None,
                         );
                     }
                 }
-                for req in &st.field_order {
+                for req in expected_fields.keys() {
                     if !seen.contains(req) {
                         self.emit(
                             "E2003",
                             Severity::Error,
                             span,
-                            format!("missing field `{req}` in `{struct_name}` literal"),
+                            format!("missing field `{req}` in `{enum_name}::{variant_name}`"),
                             None,
                             None,
                         );
                     }
                 }
-                return Ty::Named(struct_name.clone());
+                return instantiate_nominal_from_subst(&enum_name, &en.type_params, &subst);
             }
-        } else if path.len() == 2 {
-            let enum_name = &path[0];
-            let variant_name = &path[1];
-            if let Some(en) = self.enums.get(enum_name).cloned() {
-                if let Some(VariantInfo::Struct(expected_fields)) = en.variants.get(variant_name) {
-                    let mut seen = HashSet::new();
-                    for (f_name, f_ty, f_span) in &evaluated_fields {
-                        if !seen.insert(f_name.clone()) {
-                            self.emit(
-                                "E1002",
-                                Severity::Error,
-                                *f_span,
-                                format!("duplicate field `{f_name}` in `{enum_name}::{variant_name}`"),
-                                None,
-                                None,
-                            );
-                            continue;
-                        }
-                        if let Some(expected_ty) = expected_fields.get(f_name) {
-                            if !f_ty.is_compatible(expected_ty) {
-                                self.emit(
-                                    "E2003",
-                                    Severity::Error,
-                                    *f_span,
-                                    format!(
-                                        "field `{f_name}` of `{enum_name}::{variant_name}` expects `{}`, found `{}`",
-                                        expected_ty.display(),
-                                        f_ty.display()
-                                    ),
-                                    None,
-                                    None,
-                                );
-                            }
-                        } else {
-                            self.emit(
-                                "E1001",
-                                Severity::Error,
-                                *f_span,
-                                format!("variant `{enum_name}::{variant_name}` has no field `{f_name}`"),
-                                None,
-                                None,
-                            );
-                        }
-                    }
-                    for req in expected_fields.keys() {
-                        if !seen.contains(req) {
-                            self.emit(
-                                "E2003",
-                                Severity::Error,
-                                span,
-                                format!("missing field `{req}` in `{enum_name}::{variant_name}`"),
-                                None,
-                                None,
-                            );
-                        }
-                    }
-                    return Ty::Named(enum_name.clone());
-                }
-                self.emit(
-                    "E1001",
-                    Severity::Error,
-                    span,
-                    format!("`{enum_name}::{variant_name}` is not a struct variant"),
-                    None,
-                    None,
-                );
-                return Ty::Unknown;
+            for f in fields {
+                self.check_expr(&f.value, ctx, in_contract, None);
             }
+            self.emit(
+                "E1001",
+                Severity::Error,
+                span,
+                format!("`{enum_name}::{variant_name}` is not a struct variant"),
+                None,
+                None,
+            );
+            return Ty::Unknown;
         }
 
-        self.emit(
-            "E1001",
-            Severity::Error,
-            span,
-            format!("undefined struct or variant `{}`", path.join("::")),
-            None,
-            None,
-        );
+        for f in fields {
+            self.check_expr(&f.value, ctx, in_contract, None);
+        }
+        if !handled_error {
+            self.emit(
+                "E1001",
+                Severity::Error,
+                span,
+                format!("undefined struct or variant `{}`", path.join("::")),
+                None,
+                None,
+            );
+        }
         Ty::Unknown
     }
 
@@ -1989,19 +3526,26 @@ impl<'a> Checker<'a> {
         span: Span,
         ctx: &mut FnCtx,
         in_contract: bool,
+        expected: Option<&Ty>,
     ) -> Ty {
-        let scrut_ty = self.check_expr(scrutinee, ctx, in_contract);
+        let scrut_ty = self.check_expr(scrutinee, ctx, in_contract, None);
         let mut arm_ty = Ty::Unknown;
         let mut covered_wildcard = false;
         let mut covered_variants: HashSet<String> = HashSet::new();
 
         for arm in arms {
             ctx.push_scope();
-            self.bind_pattern(&arm.pattern, &scrut_ty, ctx, &mut covered_wildcard, &mut covered_variants);
-            let body_ty = self.check_expr(&arm.body, ctx, in_contract);
+            self.bind_pattern(
+                &arm.pattern,
+                &scrut_ty,
+                ctx,
+                &mut covered_wildcard,
+                &mut covered_variants,
+            );
+            let body_ty = self.check_expr(&arm.body, ctx, in_contract, expected);
             ctx.pop_scope();
 
-            let arm_diverges = matches!(&arm.body.kind, ExprKind::Block(b) if block_diverges(b));
+            let arm_diverges = expr_diverges(&arm.body);
             if !arm_diverges {
                 if arm_ty == Ty::Unknown {
                     arm_ty = body_ty;
@@ -2037,7 +3581,10 @@ impl<'a> Checker<'a> {
                             "E2002",
                             Severity::Error,
                             span,
-                            format!("non-exhaustive `match` on `Result`: missing {}", missing.join(", ")),
+                            format!(
+                                "non-exhaustive `match` on `Result`: missing {}",
+                                missing.join(", ")
+                            ),
                             Some(format!("Add match arm(s) for {} or `_`.", missing.join(", "))),
                             None,
                         );
@@ -2056,14 +3603,21 @@ impl<'a> Checker<'a> {
                             "E2002",
                             Severity::Error,
                             span,
-                            format!("non-exhaustive `match` on `Option`: missing {}", missing.join(", ")),
+                            format!(
+                                "non-exhaustive `match` on `Option`: missing {}",
+                                missing.join(", ")
+                            ),
                             Some(format!("Add match arm(s) for {} or `_`.", missing.join(", "))),
                             None,
                         );
                     }
                 }
-                Ty::Named(enum_name) => {
-                    if let Some(en) = self.enums.get(enum_name) {
+                Ty::Named(enum_name) | Ty::Applied(enum_name, _) => {
+                    if let Some(en) = self
+                        .enums
+                        .get(enum_name)
+                        .or_else(|| self.known_enums.get(enum_name))
+                    {
                         let missing: Vec<String> = en
                             .variant_order
                             .iter()
@@ -2089,7 +3643,11 @@ impl<'a> Checker<'a> {
             }
         }
 
-        arm_ty
+        if arms.is_empty() {
+            Ty::Unit
+        } else {
+            arm_ty
+        }
     }
 
     fn bind_pattern(
@@ -2150,7 +3708,9 @@ impl<'a> Checker<'a> {
             }
             PatternKind::Variant { path, args } => {
                 let short = path.last().map(String::as_str).unwrap_or("");
-                if path.len() == 1 || (path.len() == 2 && matches!(path[0].as_str(), "Result" | "Option")) {
+                if path.len() == 1
+                    || (path.len() == 2 && matches!(path[0].as_str(), "Result" | "Option"))
+                {
                     match short {
                         "Ok" => {
                             covered_variants.insert("Ok".to_string());
@@ -2236,24 +3796,32 @@ impl<'a> Checker<'a> {
                     }
                 }
 
-                if path.len() == 2 {
-                    let enum_name = &path[0];
-                    let variant_name = &path[1];
-                    if let Ty::Named(exp_enum) = expected_ty
-                        && exp_enum != enum_name
+                if let Some((enum_name, variant_name, en_opt)) =
+                    self.resolve_enum_variant_target(path, pattern.span)
+                {
+                    if let (Ty::Named(exp_enum) | Ty::Applied(exp_enum, _), _) =
+                        (expected_ty, &enum_name)
+                        && exp_enum != &enum_name
                     {
                         self.emit(
                             "E2003",
                             Severity::Error,
                             pattern.span,
-                            format!("pattern `{enum_name}::{variant_name}` cannot match `{exp_enum}`"),
+                            format!(
+                                "pattern `{enum_name}::{variant_name}` cannot match `{exp_enum}`"
+                            ),
                             None,
                             None,
                         );
                     }
-                    if let Some(en) = self.enums.get(enum_name).cloned() {
-                        if let Some(v_info) = en.variants.get(variant_name) {
+                    let type_args = match expected_ty {
+                        Ty::Applied(exp_enum, targs) if exp_enum == &enum_name => targs.as_slice(),
+                        _ => &[],
+                    };
+                    if let Some(en) = en_opt {
+                        if let Some(v_info) = en.variants.get(&variant_name) {
                             covered_variants.insert(variant_name.clone());
+                            let subst = build_subst(&en.type_params, type_args);
                             match v_info {
                                 VariantInfo::Unit => {
                                     if !args.is_empty() {
@@ -2274,10 +3842,20 @@ impl<'a> Checker<'a> {
                                         args.len(),
                                         pattern.span,
                                     );
-                                    for (arg_pat, ty) in args.iter().zip(tys.iter()) {
+                                    for (arg_pat, raw_ty) in args.iter().zip(tys.iter()) {
+                                        let concrete = replace_type_vars_with_unknown(
+                                            &substitute_ty(raw_ty, &subst),
+                                            &en.type_params,
+                                        );
                                         let mut dummy_w = false;
                                         let mut dummy_v = HashSet::new();
-                                        self.bind_pattern(arg_pat, ty, ctx, &mut dummy_w, &mut dummy_v);
+                                        self.bind_pattern(
+                                            arg_pat,
+                                            &concrete,
+                                            ctx,
+                                            &mut dummy_w,
+                                            &mut dummy_v,
+                                        );
                                     }
                                 }
                                 VariantInfo::Struct(_) => {
@@ -2303,6 +3881,7 @@ impl<'a> Checker<'a> {
                         );
                         return;
                     }
+                    return;
                 }
 
                 self.emit(
@@ -2319,32 +3898,50 @@ impl<'a> Checker<'a> {
                 fields,
                 has_rest: _,
             } => {
-                if path.len() == 2 {
-                    let enum_name = &path[0];
-                    let variant_name = &path[1];
-                    if let Ty::Named(exp_enum) = expected_ty
-                        && exp_enum != enum_name
+                if let Some((enum_name, variant_name, en_opt)) =
+                    self.resolve_enum_variant_target(path, pattern.span)
+                {
+                    if let Ty::Named(exp_enum) | Ty::Applied(exp_enum, _) = expected_ty
+                        && exp_enum != &enum_name
                     {
                         self.emit(
                             "E2003",
                             Severity::Error,
                             pattern.span,
-                            format!("pattern `{enum_name}::{variant_name}` cannot match `{exp_enum}`"),
+                            format!(
+                                "pattern `{enum_name}::{variant_name}` cannot match `{exp_enum}`"
+                            ),
                             None,
                             None,
                         );
                     }
-                    if let Some(en) = self.enums.get(enum_name).cloned() {
-                        if let Some(VariantInfo::Struct(v_fields)) = en.variants.get(variant_name) {
+                    let type_args = match expected_ty {
+                        Ty::Applied(exp_enum, targs) if exp_enum == &enum_name => targs.as_slice(),
+                        _ => &[],
+                    };
+                    if let Some(en) = en_opt {
+                        if let Some(VariantInfo::Struct(v_fields)) = en.variants.get(&variant_name)
+                        {
                             covered_variants.insert(variant_name.clone());
+                            let subst = build_subst(&en.type_params, type_args);
                             for f in fields {
-                                if let Some(f_ty) = v_fields.get(&f.name) {
+                                if let Some(raw_f_ty) = v_fields.get(&f.name) {
+                                    let f_ty = replace_type_vars_with_unknown(
+                                        &substitute_ty(raw_f_ty, &subst),
+                                        &en.type_params,
+                                    );
                                     if let Some(sub) = &f.pattern {
                                         let mut dummy_w = false;
                                         let mut dummy_v = HashSet::new();
-                                        self.bind_pattern(sub, f_ty, ctx, &mut dummy_w, &mut dummy_v);
+                                        self.bind_pattern(
+                                            sub,
+                                            &f_ty,
+                                            ctx,
+                                            &mut dummy_w,
+                                            &mut dummy_v,
+                                        );
                                     } else {
-                                        ctx.insert_binding(&f.name, f_ty.clone(), false);
+                                        ctx.insert_binding(&f.name, f_ty, false);
                                     }
                                 } else {
                                     self.emit(
@@ -2372,6 +3969,7 @@ impl<'a> Checker<'a> {
                         );
                         return;
                     }
+                    return;
                 }
                 self.emit(
                     "E1001",
@@ -2388,17 +3986,21 @@ impl<'a> Checker<'a> {
     fn check_builtin_call(
         &mut self,
         name: &str,
-        arg_tys: &[Ty],
         args: &[Expr],
         call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
     ) -> Option<Ty> {
         match name {
             "assert" => {
                 let params = [("cond".to_string(), Ty::Bool), ("msg".to_string(), Ty::String)];
-                self.check_call_args("assert", &params, arg_tys, args, call_span);
+                let exp: Vec<Option<&Ty>> = params.iter().map(|(_, t)| Some(t)).collect();
+                let arg_tys = self.check_args_with_expected(args, &exp, ctx, in_contract);
+                self.check_call_args("assert", &params, &arg_tys, args, call_span);
                 Some(Ty::Unit)
             }
             "to_string" => {
+                let arg_tys = self.check_args_with_expected(args, &[None], ctx, in_contract);
                 self.check_arity("to_string", 1, args.len(), call_span);
                 if let Some(ty) = arg_tys.first()
                     && !matches!(
@@ -2422,68 +4024,115 @@ impl<'a> Checker<'a> {
             }
             "min" | "max" => {
                 let params = [("a".to_string(), Ty::Int), ("b".to_string(), Ty::Int)];
-                self.check_call_args(name, &params, arg_tys, args, call_span);
+                let exp: Vec<Option<&Ty>> = params.iter().map(|(_, t)| Some(t)).collect();
+                let arg_tys = self.check_args_with_expected(args, &exp, ctx, in_contract);
+                self.check_call_args(name, &params, &arg_tys, args, call_span);
                 Some(Ty::Int)
+            }
+            "parse_int" => {
+                let params = [("s".to_string(), Ty::String)];
+                let exp: Vec<Option<&Ty>> = params.iter().map(|(_, t)| Some(t)).collect();
+                let arg_tys = self.check_args_with_expected(args, &exp, ctx, in_contract);
+                self.check_call_args("parse_int", &params, &arg_tys, args, call_span);
+                Some(Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)))
             }
             _ => None,
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_builtin_method(
         &mut self,
         recv_ty: &Ty,
         method: &str,
-        arg_tys: &[Ty],
         args: &[Expr],
         call_span: Span,
+        ctx: &mut FnCtx,
+        in_contract: bool,
+        expected: Option<&Ty>,
     ) -> Option<Ty> {
         match recv_ty {
             Ty::String => match method {
                 "len" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("String.len", 0, args.len(), call_span);
                     Some(Ty::Int)
                 }
                 "contains" => {
                     let params = [("s".to_string(), Ty::String)];
-                    self.check_call_args("String.contains", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::String)], ctx, in_contract);
+                    self.check_call_args("String.contains", &params, &arg_tys, args, call_span);
                     Some(Ty::Bool)
                 }
                 "starts_with" => {
                     let params = [("s".to_string(), Ty::String)];
-                    self.check_call_args("String.starts_with", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::String)], ctx, in_contract);
+                    self.check_call_args("String.starts_with", &params, &arg_tys, args, call_span);
                     Some(Ty::Bool)
                 }
                 "trim" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("String.trim", 0, args.len(), call_span);
                     Some(Ty::String)
                 }
                 "to_upper" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("String.to_upper", 0, args.len(), call_span);
                     Some(Ty::String)
                 }
                 "to_lower" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("String.to_lower", 0, args.len(), call_span);
+                    Some(Ty::String)
+                }
+                "split" => {
+                    let params = [("sep".to_string(), Ty::String)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::String)], ctx, in_contract);
+                    self.check_call_args("String.split", &params, &arg_tys, args, call_span);
+                    Some(Ty::List(Box::new(Ty::String)))
+                }
+                "replace" => {
+                    let params = [
+                        ("from".to_string(), Ty::String),
+                        ("to".to_string(), Ty::String),
+                    ];
+                    let arg_tys = self.check_args_with_expected(
+                        args,
+                        &[Some(&Ty::String), Some(&Ty::String)],
+                        ctx,
+                        in_contract,
+                    );
+                    self.check_call_args("String.replace", &params, &arg_tys, args, call_span);
                     Some(Ty::String)
                 }
                 _ => None,
             },
             Ty::List(elem_ty) => match method {
                 "len" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("List.len", 0, args.len(), call_span);
                     Some(Ty::Int)
                 }
                 "is_empty" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("List.is_empty", 0, args.len(), call_span);
                     Some(Ty::Bool)
                 }
                 "get" => {
                     let params = [("i".to_string(), Ty::Int)];
-                    self.check_call_args("List.get", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("List.get", &params, &arg_tys, args, call_span);
                     Some(Ty::Option(elem_ty.clone()))
                 }
                 "push" => {
                     let params = [("v".to_string(), (**elem_ty).clone())];
-                    self.check_call_args("List.push", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(elem_ty)], ctx, in_contract);
+                    self.check_call_args("List.push", &params, &arg_tys, args, call_span);
                     let refined = if **elem_ty == Ty::Unknown {
                         arg_tys.first().cloned().unwrap_or(Ty::Unknown)
                     } else {
@@ -2491,12 +4140,189 @@ impl<'a> Checker<'a> {
                     };
                     Some(Ty::List(Box::new(refined)))
                 }
+                "map" => {
+                    self.check_arity("List.map", 1, args.len(), call_span);
+                    let exp_ret = match expected {
+                        Some(Ty::List(u)) => (**u).clone(),
+                        _ => Ty::Unknown,
+                    };
+                    let exp_fn = Ty::Fn(vec![(**elem_ty).clone()], Box::new(exp_ret));
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&exp_fn)], ctx, in_contract);
+                    let out_elem = match arg_tys.first() {
+                        Some(Ty::Fn(p_tys, r_ty)) => {
+                            if p_tys.len() != 1 || !p_tys[0].is_compatible(elem_ty) {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    args[0].span,
+                                    format!(
+                                        "`List.map` callback expects `Fn({}) -> _`, found `{}`",
+                                        elem_ty.display(),
+                                        arg_tys[0].display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                            (**r_ty).clone()
+                        }
+                        Some(Ty::Unknown) | None => Ty::Unknown,
+                        Some(other) => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                args[0].span,
+                                format!(
+                                    "`List.map` expects a function `Fn({}) -> _`, found `{}`",
+                                    elem_ty.display(),
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    };
+                    Some(Ty::List(Box::new(out_elem)))
+                }
+                "filter" => {
+                    self.check_arity("List.filter", 1, args.len(), call_span);
+                    let exp_fn = Ty::Fn(vec![(**elem_ty).clone()], Box::new(Ty::Bool));
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&exp_fn)], ctx, in_contract);
+                    if let Some(arg_ty) = arg_tys.first() {
+                        match arg_ty {
+                            Ty::Fn(p_tys, r_ty) => {
+                                if p_tys.len() != 1
+                                    || !p_tys[0].is_compatible(elem_ty)
+                                    || !r_ty.is_compatible(&Ty::Bool)
+                                {
+                                    self.emit(
+                                        "E2003",
+                                        Severity::Error,
+                                        args[0].span,
+                                        format!(
+                                            "`List.filter` callback expects `Fn({}) -> Bool`, found `{}`",
+                                            elem_ty.display(),
+                                            arg_ty.display()
+                                        ),
+                                        None,
+                                        None,
+                                    );
+                                }
+                            }
+                            Ty::Unknown => {}
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    args[0].span,
+                                    format!(
+                                        "`List.filter` expects a function `Fn({}) -> Bool`, found `{}`",
+                                        elem_ty.display(),
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Some(Ty::List(elem_ty.clone()))
+                }
+                "fold" => {
+                    self.check_arity("List.fold", 2, args.len(), call_span);
+                    let init_ty = if let Some(init_expr) = args.first() {
+                        self.check_expr(init_expr, ctx, in_contract, expected)
+                    } else {
+                        Ty::Unknown
+                    };
+                    let mut final_acc = init_ty.clone();
+                    if let Some(fn_expr) = args.get(1) {
+                        let exp_fn = Ty::Fn(
+                            vec![init_ty.clone(), (**elem_ty).clone()],
+                            Box::new(init_ty.clone()),
+                        );
+                        let fn_ty = self.check_expr(fn_expr, ctx, in_contract, Some(&exp_fn));
+                        match &fn_ty {
+                            Ty::Fn(p_tys, r_ty) => {
+                                if p_tys.len() != 2
+                                    || !p_tys[0].is_compatible(&init_ty)
+                                    || !p_tys[1].is_compatible(elem_ty)
+                                    || !r_ty.is_compatible(&init_ty)
+                                {
+                                    self.emit(
+                                        "E2003",
+                                        Severity::Error,
+                                        fn_expr.span,
+                                        format!(
+                                            "`List.fold` callback expects `Fn({}, {}) -> {}`, found `{}`",
+                                            init_ty.display(),
+                                            elem_ty.display(),
+                                            init_ty.display(),
+                                            fn_ty.display()
+                                        ),
+                                        None,
+                                        None,
+                                    );
+                                }
+                                if final_acc == Ty::Unknown {
+                                    final_acc = (**r_ty).clone();
+                                }
+                            }
+                            Ty::Unknown => {}
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    fn_expr.span,
+                                    format!(
+                                        "`List.fold` expects a function `Fn({}, {}) -> {}`, found `{}`",
+                                        init_ty.display(),
+                                        elem_ty.display(),
+                                        init_ty.display(),
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    for extra in args.iter().skip(2) {
+                        self.check_expr(extra, ctx, in_contract, None);
+                    }
+                    Some(final_acc)
+                }
+                "join" => {
+                    if !elem_ty.is_compatible(&Ty::String) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            call_span,
+                            format!(
+                                "`List.join` requires `List<String>`, found `List<{}>`",
+                                elem_ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    let params = [("sep".to_string(), Ty::String)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::String)], ctx, in_contract);
+                    self.check_call_args("List.join", &params, &arg_tys, args, call_span);
+                    Some(Ty::String)
+                }
                 _ => None,
             },
             Ty::Map(k_ty, v_ty) => match method {
                 "get" => {
                     let params = [("k".to_string(), (**k_ty).clone())];
-                    self.check_call_args("Map.get", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(k_ty)], ctx, in_contract);
+                    self.check_call_args("Map.get", &params, &arg_tys, args, call_span);
                     Some(Ty::Option(v_ty.clone()))
                 }
                 "set" => {
@@ -2504,7 +4330,13 @@ impl<'a> Checker<'a> {
                         ("k".to_string(), (**k_ty).clone()),
                         ("v".to_string(), (**v_ty).clone()),
                     ];
-                    self.check_call_args("Map.set", &params, arg_tys, args, call_span);
+                    let arg_tys = self.check_args_with_expected(
+                        args,
+                        &[Some(k_ty), Some(v_ty)],
+                        ctx,
+                        in_contract,
+                    );
+                    self.check_call_args("Map.set", &params, &arg_tys, args, call_span);
                     let refined_k = if **k_ty == Ty::Unknown {
                         arg_tys.first().cloned().unwrap_or(Ty::Unknown)
                     } else {
@@ -2519,7 +4351,9 @@ impl<'a> Checker<'a> {
                 }
                 "remove" => {
                     let params = [("k".to_string(), (**k_ty).clone())];
-                    self.check_call_args("Map.remove", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(k_ty)], ctx, in_contract);
+                    self.check_call_args("Map.remove", &params, &arg_tys, args, call_span);
                     let refined_k = if **k_ty == Ty::Unknown {
                         arg_tys.first().cloned().unwrap_or(Ty::Unknown)
                     } else {
@@ -2529,10 +4363,13 @@ impl<'a> Checker<'a> {
                 }
                 "contains_key" => {
                     let params = [("k".to_string(), (**k_ty).clone())];
-                    self.check_call_args("Map.contains_key", &params, arg_tys, args, call_span);
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(k_ty)], ctx, in_contract);
+                    self.check_call_args("Map.contains_key", &params, &arg_tys, args, call_span);
                     Some(Ty::Bool)
                 }
                 "len" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("Map.len", 0, args.len(), call_span);
                     Some(Ty::Int)
                 }
@@ -2626,6 +4463,7 @@ impl<'a> Checker<'a> {
 struct FnCtx {
     fn_name: String,
     ret_ty: Ty,
+    type_params: Vec<String>,
     declared_effects: HashSet<String>,
     used_effects: HashSet<String>,
     allow_all_effects: bool,
@@ -2658,6 +4496,177 @@ impl FnCtx {
     }
 }
 
+fn build_subst(type_params: &[String], type_args: &[Ty]) -> HashMap<String, Ty> {
+    let mut subst = HashMap::new();
+    for (i, tp) in type_params.iter().enumerate() {
+        subst.insert(tp.clone(), type_args.get(i).cloned().unwrap_or(Ty::Unknown));
+    }
+    subst
+}
+
+fn substitute_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
+    match ty {
+        Ty::TypeVar(name) => subst.get(name).cloned().unwrap_or_else(|| Ty::TypeVar(name.clone())),
+        Ty::Applied(name, args) => Ty::Applied(
+            name.clone(),
+            args.iter().map(|a| substitute_ty(a, subst)).collect(),
+        ),
+        Ty::Option(inner) => Ty::Option(Box::new(substitute_ty(inner, subst))),
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(substitute_ty(ok, subst)),
+            Box::new(substitute_ty(err, subst)),
+        ),
+        Ty::List(item) => Ty::List(Box::new(substitute_ty(item, subst))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(substitute_ty(k, subst)),
+            Box::new(substitute_ty(v, subst)),
+        ),
+        Ty::Fn(params, ret) => Ty::Fn(
+            params.iter().map(|p| substitute_ty(p, subst)).collect(),
+            Box::new(substitute_ty(ret, subst)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn replace_type_vars_with_unknown(ty: &Ty, type_params: &[String]) -> Ty {
+    if type_params.is_empty() {
+        return ty.clone();
+    }
+    match ty {
+        Ty::TypeVar(name) if type_params.iter().any(|tp| tp == name) => Ty::Unknown,
+        Ty::Applied(name, args) => Ty::Applied(
+            name.clone(),
+            args.iter()
+                .map(|a| replace_type_vars_with_unknown(a, type_params))
+                .collect(),
+        ),
+        Ty::Option(inner) => {
+            Ty::Option(Box::new(replace_type_vars_with_unknown(inner, type_params)))
+        }
+        Ty::Result(ok, err) => Ty::Result(
+            Box::new(replace_type_vars_with_unknown(ok, type_params)),
+            Box::new(replace_type_vars_with_unknown(err, type_params)),
+        ),
+        Ty::List(item) => Ty::List(Box::new(replace_type_vars_with_unknown(item, type_params))),
+        Ty::Map(k, v) => Ty::Map(
+            Box::new(replace_type_vars_with_unknown(k, type_params)),
+            Box::new(replace_type_vars_with_unknown(v, type_params)),
+        ),
+        Ty::Fn(params, ret) => Ty::Fn(
+            params
+                .iter()
+                .map(|p| replace_type_vars_with_unknown(p, type_params))
+                .collect(),
+            Box::new(replace_type_vars_with_unknown(ret, type_params)),
+        ),
+        other => other.clone(),
+    }
+}
+
+fn unify_ty(
+    formal: &Ty,
+    actual: &Ty,
+    quantified: &[String],
+    subst: &mut HashMap<String, Ty>,
+) {
+    if *actual == Ty::Unknown {
+        return;
+    }
+    match (formal, actual) {
+        (Ty::TypeVar(name), act) if quantified.iter().any(|q| q == name) => {
+            match subst.get(name) {
+                None | Some(Ty::Unknown) => {
+                    subst.insert(name.clone(), act.clone());
+                }
+                Some(prev) if prev.is_compatible(act) => {
+                    let merged = merge_more_specific(prev, act);
+                    subst.insert(name.clone(), merged);
+                }
+                _ => {}
+            }
+        }
+        (Ty::Option(f), Ty::Option(a)) => unify_ty(f, a, quantified, subst),
+        (Ty::Result(fo, fe), Ty::Result(ao, ae)) => {
+            unify_ty(fo, ao, quantified, subst);
+            unify_ty(fe, ae, quantified, subst);
+        }
+        (Ty::List(f), Ty::List(a)) => unify_ty(f, a, quantified, subst),
+        (Ty::Map(fk, fv), Ty::Map(ak, av)) => {
+            unify_ty(fk, ak, quantified, subst);
+            unify_ty(fv, av, quantified, subst);
+        }
+        (Ty::Applied(fn1, fa), Ty::Applied(an1, aa)) if fn1 == an1 && fa.len() == aa.len() => {
+            for (f, a) in fa.iter().zip(aa.iter()) {
+                unify_ty(f, a, quantified, subst);
+            }
+        }
+        (Ty::Fn(fp, fr), Ty::Fn(ap, ar)) if fp.len() == ap.len() => {
+            for (f, a) in fp.iter().zip(ap.iter()) {
+                unify_ty(f, a, quantified, subst);
+            }
+            unify_ty(fr, ar, quantified, subst);
+        }
+        _ => {}
+    }
+}
+
+fn merge_more_specific(a: &Ty, b: &Ty) -> Ty {
+    match (a, b) {
+        (Ty::Unknown, other) | (other, Ty::Unknown) => other.clone(),
+        (Ty::Option(x), Ty::Option(y)) => Ty::Option(Box::new(merge_more_specific(x, y))),
+        (Ty::Result(ox, ex), Ty::Result(oy, ey)) => Ty::Result(
+            Box::new(merge_more_specific(ox, oy)),
+            Box::new(merge_more_specific(ex, ey)),
+        ),
+        (Ty::List(x), Ty::List(y)) => Ty::List(Box::new(merge_more_specific(x, y))),
+        (Ty::Map(kx, vx), Ty::Map(ky, vy)) => Ty::Map(
+            Box::new(merge_more_specific(kx, ky)),
+            Box::new(merge_more_specific(vx, vy)),
+        ),
+        (Ty::Applied(na, xa), Ty::Applied(nb, ya)) if na == nb && xa.len() == ya.len() => {
+            Ty::Applied(
+                na.clone(),
+                xa.iter()
+                    .zip(ya.iter())
+                    .map(|(x, y)| merge_more_specific(x, y))
+                    .collect(),
+            )
+        }
+        (Ty::Fn(pa, ra), Ty::Fn(pb, rb)) if pa.len() == pb.len() => Ty::Fn(
+            pa.iter()
+                .zip(pb.iter())
+                .map(|(x, y)| merge_more_specific(x, y))
+                .collect(),
+            Box::new(merge_more_specific(ra, rb)),
+        ),
+        _ => a.clone(),
+    }
+}
+
+fn instantiate_nominal_from_subst(
+    name: &str,
+    type_params: &[String],
+    subst: &HashMap<String, Ty>,
+) -> Ty {
+    if type_params.is_empty() {
+        Ty::Named(name.to_string())
+    } else {
+        let args = type_params
+            .iter()
+            .map(|tp| subst.get(tp).cloned().unwrap_or(Ty::Unknown))
+            .collect();
+        Ty::Applied(name.to_string(), args)
+    }
+}
+
+fn else_diverges(eb: &ElseBranch) -> bool {
+    match eb {
+        ElseBranch::Block(b) => block_diverges(b),
+        ElseBranch::If(elif) => expr_diverges(elif),
+    }
+}
+
 fn expr_diverges(expr: &Expr) -> bool {
     match &expr.kind {
         ExprKind::Break | ExprKind::Continue => true,
@@ -2666,13 +4675,7 @@ fn expr_diverges(expr: &Expr) -> bool {
             then_branch,
             else_branch: Some(eb),
             ..
-        } => {
-            let else_div = match eb {
-                ElseBranch::Block(b) => block_diverges(b),
-                ElseBranch::If(elif) => expr_diverges(elif),
-            };
-            block_diverges(then_branch) && else_div
-        }
+        } => block_diverges(then_branch) && else_diverges(eb),
         ExprKind::Match { arms, .. } => {
             !arms.is_empty() && arms.iter().all(|arm| expr_diverges(&arm.body))
         }
@@ -2680,13 +4683,15 @@ fn expr_diverges(expr: &Expr) -> bool {
     }
 }
 
-fn block_diverges(block: &Block) -> bool {
-    if let Some(tail) = &block.tail {
-        return expr_diverges(tail);
-    }
-    match block.stmts.last() {
-        Some(Stmt::Return { .. }) => true,
-        Some(Stmt::Expr { expr, .. }) => expr_diverges(expr),
+fn stmt_diverges(stmt: &Stmt) -> bool {
+    match stmt {
+        Stmt::Return { .. } => true,
+        Stmt::Expr { expr, .. } => expr_diverges(expr),
         _ => false,
     }
+}
+
+fn block_diverges(block: &Block) -> bool {
+    block.stmts.iter().any(stmt_diverges)
+        || block.tail.as_deref().is_some_and(expr_diverges)
 }

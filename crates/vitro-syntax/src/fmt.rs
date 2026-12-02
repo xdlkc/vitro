@@ -4,18 +4,24 @@ use crate::ast::*;
 
 /// Formats a parsed Vitro [`Module`] into canonical, idempotent `.vt` source code.
 pub fn format_module(module: &Module) -> String {
-    let mut f = Formatter::new();
+    let mut f = Formatter::new(&module.comments);
     f.format_module(module);
     f.out
 }
 
-struct Formatter {
+struct Formatter<'a> {
     out: String,
+    comments: &'a [Comment],
+    next_comment: usize,
 }
 
-impl Formatter {
-    fn new() -> Self {
-        Self { out: String::new() }
+impl<'a> Formatter<'a> {
+    fn new(comments: &'a [Comment]) -> Self {
+        Self {
+            out: String::new(),
+            comments,
+            next_comment: 0,
+        }
     }
 
     fn push_indent(&mut self, indent: usize) {
@@ -24,17 +30,83 @@ impl Formatter {
         }
     }
 
+    fn has_comments_before(&self, byte_offset: usize) -> bool {
+        self.comments
+            .get(self.next_comment)
+            .is_some_and(|c| c.span.start < byte_offset)
+    }
+
+    fn has_comments_in_range(&self, start: usize, end: usize) -> bool {
+        self.comments
+            .get(self.next_comment)
+            .is_some_and(|c| c.span.start >= start && c.span.start < end)
+    }
+
+    fn emit_comments_before(&mut self, byte_offset: usize, indent: usize) -> bool {
+        let mut emitted = false;
+        while let Some(c) = self.comments.get(self.next_comment) {
+            if c.span.start >= byte_offset {
+                break;
+            }
+            self.push_indent(indent);
+            self.out.push_str(&c.text);
+            self.out.push('\n');
+            self.next_comment += 1;
+            emitted = true;
+        }
+        emitted
+    }
+
+    fn emit_trailing_comment(&mut self, line: usize, min_start: usize) {
+        if let Some(c) = self.comments.get(self.next_comment)
+            && c.span.line == line
+            && c.span.start >= min_start
+        {
+            self.out.push(' ');
+            self.out.push_str(&c.text);
+            self.next_comment += 1;
+        }
+    }
+
+    fn emit_remaining_comments(&mut self, indent: usize) {
+        while let Some(c) = self.comments.get(self.next_comment) {
+            self.push_indent(indent);
+            self.out.push_str(&c.text);
+            self.out.push('\n');
+            self.next_comment += 1;
+        }
+    }
+
     fn format_module(&mut self, module: &Module) {
-        let _ = writeln!(self.out, "module {}", module.path.join("::"));
+        self.emit_comments_before(module.span.start, 0);
+        let _ = write!(self.out, "module {}", module.path.join("::"));
+        self.emit_trailing_comment(module.span.line, module.span.start);
+        self.out.push('\n');
+
+        let mut prev_was_import = false;
         for item in &module.items {
-            self.out.push('\n');
+            let item_span = item.span();
+            let is_import = matches!(item, Item::Import(_));
+            let has_comment_before = self.has_comments_before(item_span.start);
+            if !prev_was_import || !is_import || has_comment_before {
+                self.out.push('\n');
+            }
+            self.emit_comments_before(item_span.start, 0);
             self.format_item(item, 0);
+            self.emit_trailing_comment(item_span.end_line, item_span.end);
             self.out.push('\n');
+            prev_was_import = is_import;
+        }
+
+        if self.next_comment < self.comments.len() {
+            self.out.push('\n');
+            self.emit_remaining_comments(0);
         }
     }
 
     fn format_item(&mut self, item: &Item, indent: usize) {
         match item {
+            Item::Import(imp) => self.format_import(imp, indent),
             Item::Capability(cap) => self.format_capability(cap, indent),
             Item::TypeAlias(ta) => self.format_type_alias(ta, indent),
             Item::Struct(st) => self.format_struct(st, indent),
@@ -45,17 +117,36 @@ impl Formatter {
         }
     }
 
+    fn format_import(&mut self, imp: &ImportDecl, indent: usize) {
+        self.push_indent(indent);
+        let _ = write!(self.out, "import {}", imp.path.join("::"));
+        match &imp.items {
+            ImportItems::Module => {}
+            ImportItems::All => self.out.push_str("::*"),
+            ImportItems::Named(names) => {
+                let _ = write!(self.out, "::{{{}}}", names.join(", "));
+            }
+        }
+    }
+
     fn format_capability(&mut self, cap: &CapabilityDecl, indent: usize) {
         self.push_indent(indent);
-        if cap.methods.is_empty() {
-            let _ = write!(self.out, "capability {} {{}}", cap.name);
+        let vis = if cap.is_pub { "pub " } else { "" };
+        let has_inside = self.has_comments_in_range(cap.span.start, cap.span.end);
+        if cap.methods.is_empty() && !has_inside {
+            let _ = write!(self.out, "{vis}capability {} {{}}", cap.name);
             return;
         }
-        let _ = writeln!(self.out, "capability {} {{", cap.name);
+        let _ = write!(self.out, "{vis}capability {} {{", cap.name);
+        self.emit_trailing_comment(cap.span.line, cap.span.start);
+        self.out.push('\n');
         for m in &cap.methods {
+            self.emit_comments_before(m.span.start, indent + 1);
             self.format_cap_method(m, indent + 1);
+            self.emit_trailing_comment(m.span.end_line, m.span.end);
             self.out.push('\n');
         }
+        self.emit_comments_before(cap.span.end, indent + 1);
         self.push_indent(indent);
         self.out.push('}');
     }
@@ -81,7 +172,15 @@ impl Formatter {
 
     fn format_type_alias(&mut self, ta: &TypeAliasDecl, indent: usize) {
         self.push_indent(indent);
-        let _ = write!(self.out, "type {} = {}", ta.name, format_type_expr(&ta.base));
+        let vis = if ta.is_pub { "pub " } else { "" };
+        let tp = format_type_params(&ta.type_params);
+        let _ = write!(
+            self.out,
+            "{vis}type {}{} = {}",
+            ta.name,
+            tp,
+            format_type_expr(&ta.base)
+        );
         if let Some(constraint) = &ta.constraint {
             self.out.push('(');
             self.format_expr(constraint, indent, true);
@@ -91,62 +190,82 @@ impl Formatter {
 
     fn format_struct(&mut self, st: &StructDecl, indent: usize) {
         self.push_indent(indent);
-        if st.fields.is_empty() {
-            let _ = write!(self.out, "struct {} {{}}", st.name);
+        let vis = if st.is_pub { "pub " } else { "" };
+        let tp = format_type_params(&st.type_params);
+        let has_inside = self.has_comments_in_range(st.span.start, st.span.end);
+        if st.fields.is_empty() && !has_inside {
+            let _ = write!(self.out, "{vis}struct {}{} {{}}", st.name, tp);
             return;
         }
-        let _ = writeln!(self.out, "struct {} {{", st.name);
+        let _ = write!(self.out, "{vis}struct {}{} {{", st.name, tp);
+        self.emit_trailing_comment(st.span.line, st.span.start);
+        self.out.push('\n');
         for field in &st.fields {
+            self.emit_comments_before(field.span.start, indent + 1);
             self.push_indent(indent + 1);
-            let _ = writeln!(self.out, "{}: {},", field.name, format_type_expr(&field.ty));
+            let _ = write!(self.out, "{}: {},", field.name, format_type_expr(&field.ty));
+            self.emit_trailing_comment(field.span.end_line, field.span.end);
+            self.out.push('\n');
         }
+        self.emit_comments_before(st.span.end, indent + 1);
         self.push_indent(indent);
         self.out.push('}');
     }
 
     fn format_enum(&mut self, en: &EnumDecl, indent: usize) {
         self.push_indent(indent);
-        if en.variants.is_empty() {
-            let _ = write!(self.out, "enum {} {{}}", en.name);
+        let vis = if en.is_pub { "pub " } else { "" };
+        let tp = format_type_params(&en.type_params);
+        let has_inside = self.has_comments_in_range(en.span.start, en.span.end);
+        if en.variants.is_empty() && !has_inside {
+            let _ = write!(self.out, "{vis}enum {}{} {{}}", en.name, tp);
             return;
         }
-        let _ = writeln!(self.out, "enum {} {{", en.name);
+        let _ = write!(self.out, "{vis}enum {}{} {{", en.name, tp);
+        self.emit_trailing_comment(en.span.line, en.span.start);
+        self.out.push('\n');
         for variant in &en.variants {
+            self.emit_comments_before(variant.span.start, indent + 1);
             self.push_indent(indent + 1);
             match &variant.kind {
                 VariantKind::Unit => {
-                    let _ = writeln!(self.out, "{},", variant.name);
+                    let _ = write!(self.out, "{},", variant.name);
                 }
                 VariantKind::Tuple(tys) => {
                     let inner: Vec<String> = tys.iter().map(format_type_expr).collect();
-                    let _ = writeln!(self.out, "{}({}),", variant.name, inner.join(", "));
+                    let _ = write!(self.out, "{}({}),", variant.name, inner.join(", "));
                 }
                 VariantKind::Struct(fields) => {
                     let inner: Vec<String> = fields
                         .iter()
                         .map(|f| format!("{}: {}", f.name, format_type_expr(&f.ty)))
                         .collect();
-                    let _ = writeln!(self.out, "{} {{ {} }},", variant.name, inner.join(", "));
+                    let _ = write!(self.out, "{} {{ {} }},", variant.name, inner.join(", "));
                 }
             }
+            self.emit_trailing_comment(variant.span.end_line, variant.span.end);
+            self.out.push('\n');
         }
+        self.emit_comments_before(en.span.end, indent + 1);
         self.push_indent(indent);
         self.out.push('}');
     }
 
     fn format_fn(&mut self, func: &FnDecl, indent: usize) {
         self.push_indent(indent);
+        let vis = if func.is_pub { "pub " } else { "" };
+        let tp = format_type_params(&func.type_params);
         let params_inline = format_params_inline(&func.params);
         let ret = format_ret_opt(func.return_type.as_ref());
         let eff = format_effects_opt(&func.effects);
         let has_contracts = !func.requires.is_empty() || !func.ensures.is_empty();
 
-        let header_single = format!("fn {}({}){}", func.name, params_inline, ret);
+        let header_single = format!("{vis}fn {}{}({}){}", func.name, tp, params_inline, ret);
         let multiline_params = !func.params.is_empty()
             && (indent * 2 + header_single.len() + eff.len() > 80);
 
         if multiline_params {
-            let _ = writeln!(self.out, "fn {}(", func.name);
+            let _ = writeln!(self.out, "{vis}fn {}{}(", func.name, tp);
             for p in &func.params {
                 self.push_indent(indent + 1);
                 let _ = writeln!(self.out, "{}: {},", p.name, format_type_expr(&p.ty));
@@ -172,19 +291,27 @@ impl Formatter {
 
         for req in &func.requires {
             self.out.push('\n');
+            self.emit_comments_before(req.span.start, indent + 1);
             self.push_indent(indent + 1);
             self.out.push_str("requires ");
             self.format_expr(req, indent + 1, false);
+            self.emit_trailing_comment(req.span.end_line, req.span.end);
         }
 
         for ens in &func.ensures {
             self.out.push('\n');
+            self.emit_comments_before(ens.span.start, indent + 1);
             self.push_indent(indent + 1);
             self.out.push_str("ensures ");
             self.format_expr(ens, indent + 1, false);
+            self.emit_trailing_comment(ens.span.end_line, ens.span.end);
         }
 
-        if has_contracts || (multiline_params && !func.effects.is_empty()) {
+        if self.has_comments_before(func.body.span.start) {
+            self.out.push('\n');
+            self.emit_comments_before(func.body.span.start, indent);
+            self.push_indent(indent);
+        } else if has_contracts || (multiline_params && !func.effects.is_empty()) {
             self.out.push('\n');
             self.push_indent(indent);
         } else {
@@ -201,34 +328,49 @@ impl Formatter {
 
     fn format_mock(&mut self, mock: &MockDecl, indent: usize) {
         self.push_indent(indent);
-        if mock.methods.is_empty() {
+        let has_inside = self.has_comments_in_range(mock.span.start, mock.span.end);
+        if mock.methods.is_empty() && !has_inside {
             let _ = write!(self.out, "mock {} {{}}", mock.capability);
             return;
         }
-        let _ = writeln!(self.out, "mock {} {{", mock.capability);
+        let _ = write!(self.out, "mock {} {{", mock.capability);
+        self.emit_trailing_comment(mock.span.line, mock.span.start);
+        self.out.push('\n');
         for m in &mock.methods {
+            self.emit_comments_before(m.span.start, indent + 1);
             self.format_fn(m, indent + 1);
+            self.emit_trailing_comment(m.span.end_line, m.span.end);
             self.out.push('\n');
         }
+        self.emit_comments_before(mock.span.end, indent + 1);
         self.push_indent(indent);
         self.out.push('}');
     }
 
     fn format_block(&mut self, block: &Block, indent: usize) {
-        if block.stmts.is_empty() && block.tail.is_none() {
+        let has_inside = self.has_comments_in_range(block.span.start, block.span.end);
+        if block.stmts.is_empty() && block.tail.is_none() && !has_inside {
             self.out.push_str("{}");
             return;
         }
-        self.out.push_str("{\n");
+        self.out.push('{');
+        self.emit_trailing_comment(block.span.line, block.span.start);
+        self.out.push('\n');
         for stmt in &block.stmts {
+            let s_span = stmt.span();
+            self.emit_comments_before(s_span.start, indent + 1);
             self.format_stmt(stmt, indent + 1);
+            self.emit_trailing_comment(s_span.end_line, s_span.end);
             self.out.push('\n');
         }
         if let Some(tail) = &block.tail {
+            self.emit_comments_before(tail.span.start, indent + 1);
             self.push_indent(indent + 1);
             self.format_expr(tail, indent + 1, true);
+            self.emit_trailing_comment(tail.span.end_line, tail.span.end);
             self.out.push('\n');
         }
+        self.emit_comments_before(block.span.end, indent + 1);
         self.push_indent(indent);
         self.out.push('}');
     }
@@ -425,7 +567,18 @@ impl Formatter {
                 self.out.push('?');
             }
             ExprKind::Closure { params, body } => {
-                let _ = write!(self.out, "|{}| ", params.join(", "));
+                if params.is_empty() {
+                    self.out.push_str("|| ");
+                } else {
+                    let rendered: Vec<String> = params
+                        .iter()
+                        .map(|p| match &p.ty {
+                            Some(ty) => format!("{}: {}", p.name, format_type_expr(ty)),
+                            None => p.name.clone(),
+                        })
+                        .collect();
+                    let _ = write!(self.out, "|{}| ", rendered.join(", "));
+                }
                 self.format_expr(body, indent, allow_struct_lit);
             }
             ExprKind::If {
@@ -448,18 +601,23 @@ impl Formatter {
             ExprKind::Match { scrutinee, arms } => {
                 self.out.push_str("match ");
                 self.format_expr(scrutinee, indent, false);
-                if arms.is_empty() {
+                let has_inside = self.has_comments_in_range(scrutinee.span.end, expr.span.end);
+                if arms.is_empty() && !has_inside {
                     self.out.push_str(" {}");
                     return;
                 }
                 self.out.push_str(" {\n");
                 for arm in arms {
+                    self.emit_comments_before(arm.span.start, indent + 1);
                     self.push_indent(indent + 1);
                     self.format_pattern(&arm.pattern);
                     self.out.push_str(" => ");
                     self.format_expr(&arm.body, indent + 1, true);
-                    self.out.push_str(",\n");
+                    self.out.push(',');
+                    self.emit_trailing_comment(arm.span.end_line, arm.span.end);
+                    self.out.push('\n');
                 }
+                self.emit_comments_before(expr.span.end, indent + 1);
                 self.push_indent(indent);
                 self.out.push('}');
             }
@@ -545,7 +703,7 @@ impl Formatter {
         if has_complex {
             return false;
         }
-        let mut probe = Formatter::new();
+        let mut probe = Formatter::new(&[]);
         probe.out.push_str(&path.join("::"));
         probe.out.push_str(" { ");
         for (idx, f) in fields.iter().enumerate() {
@@ -613,12 +771,32 @@ impl Formatter {
     }
 }
 
-fn format_type_expr(ty: &TypeExpr) -> String {
-    if ty.args.is_empty() {
-        ty.name.clone()
+fn format_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
     } else {
-        let args: Vec<String> = ty.args.iter().map(format_type_expr).collect();
-        format!("{}<{}>", ty.name, args.join(", "))
+        format!("<{}>", params.join(", "))
+    }
+}
+
+fn format_type_expr(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            if args.is_empty() {
+                name.clone()
+            } else {
+                let args: Vec<String> = args.iter().map(format_type_expr).collect();
+                format!("{name}<{}>", args.join(", "))
+            }
+        }
+        TypeExpr::Fn {
+            params,
+            return_type,
+            ..
+        } => {
+            let params: Vec<String> = params.iter().map(format_type_expr).collect();
+            format!("Fn({}) -> {}", params.join(", "), format_type_expr(return_type))
+        }
     }
 }
 

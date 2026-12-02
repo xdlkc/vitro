@@ -10,6 +10,8 @@ pub struct Token {
 pub enum TokenKind {
     // Keywords
     KwModule,
+    KwImport,
+    KwPub,
     KwCapability,
     KwType,
     KwStruct,
@@ -83,6 +85,8 @@ impl TokenKind {
     pub fn describe(&self) -> &'static str {
         match self {
             TokenKind::KwModule => "`module`",
+            TokenKind::KwImport => "`import`",
+            TokenKind::KwPub => "`pub`",
             TokenKind::KwCapability => "`capability`",
             TokenKind::KwType => "`type`",
             TokenKind::KwStruct => "`struct`",

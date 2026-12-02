@@ -46,6 +46,7 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
 
     for item in &module.items {
         match item {
+            Item::Import(_) => {}
             Item::Capability(c) => {
                 if matches_filter(&c.name, filter) {
                     let members = c
@@ -109,10 +110,11 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
                         .iter()
                         .map(|f| format!("{}: {}", f.name, format_type(&f.ty)))
                         .collect();
+                    let tp = format_type_params(&s.type_params);
                     symbols.push(SymbolEntry {
                         kind: "struct",
                         name: s.name.clone(),
-                        signature: format!("struct {}", s.name),
+                        signature: format!("struct {}{}", s.name, tp),
                         effects: Vec::new(),
                         contracts: 0,
                         members,
@@ -141,10 +143,11 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
                             }
                         })
                         .collect();
+                    let tp = format_type_params(&e.type_params);
                     symbols.push(SymbolEntry {
                         kind: "enum",
                         name: e.name.clone(),
-                        signature: format!("enum {}", e.name),
+                        signature: format!("enum {}{}", e.name, tp),
                         effects: Vec::new(),
                         contracts: 0,
                         members,
@@ -161,12 +164,14 @@ pub fn query_module(file: &str, module: &Module, filter: Option<&str>) -> QueryR
                     } else {
                         format!(" effects [{}]", effects.join(", "))
                     };
+                    let tp = format_type_params(&f.type_params);
                     symbols.push(SymbolEntry {
                         kind: "fn",
                         name: f.name.clone(),
                         signature: format!(
-                            "fn {}({}){}{}",
+                            "fn {}{}({}){}{}",
                             f.name,
+                            tp,
                             format_params(&f.params),
                             format_ret(f.return_type.as_ref()),
                             eff_str
@@ -437,7 +442,19 @@ fn mock_references(mock: &MockDecl, symbol: &str) -> bool {
 }
 
 fn type_expr_references(ty: &TypeExpr, symbol: &str) -> bool {
-    ty.name == symbol || ty.args.iter().any(|a| type_expr_references(a, symbol))
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            name == symbol || args.iter().any(|a| type_expr_references(a, symbol))
+        }
+        TypeExpr::Fn {
+            params,
+            return_type,
+            ..
+        } => {
+            params.iter().any(|p| type_expr_references(p, symbol))
+                || type_expr_references(return_type, symbol)
+        }
+    }
 }
 
 fn block_references(block: &Block, symbol: &str) -> bool {
@@ -507,7 +524,12 @@ fn expr_references(expr: &Expr, symbol: &str) -> bool {
                 || fields.iter().any(|f| expr_references(&f.value, symbol))
         }
         ExprKind::ListLit(items) => items.iter().any(|i| expr_references(i, symbol)),
-        ExprKind::Closure { body, .. } => expr_references(body, symbol),
+        ExprKind::Closure { params, body } => {
+            params
+                .iter()
+                .any(|p| p.ty.as_ref().is_some_and(|t| type_expr_references(t, symbol)))
+                || expr_references(body, symbol)
+        }
         ExprKind::If {
             cond,
             then_branch,
@@ -571,12 +593,32 @@ fn matches_filter(name: &str, filter: Option<&str>) -> bool {
     }
 }
 
-fn format_type(ty: &TypeExpr) -> String {
-    if ty.args.is_empty() {
-        ty.name.clone()
+fn format_type_params(params: &[String]) -> String {
+    if params.is_empty() {
+        String::new()
     } else {
-        let args: Vec<String> = ty.args.iter().map(format_type).collect();
-        format!("{}<{}>", ty.name, args.join(", "))
+        format!("<{}>", params.join(", "))
+    }
+}
+
+fn format_type(ty: &TypeExpr) -> String {
+    match ty {
+        TypeExpr::Named { name, args, .. } => {
+            if args.is_empty() {
+                name.clone()
+            } else {
+                let args: Vec<String> = args.iter().map(format_type).collect();
+                format!("{name}<{}>", args.join(", "))
+            }
+        }
+        TypeExpr::Fn {
+            params,
+            return_type,
+            ..
+        } => {
+            let params: Vec<String> = params.iter().map(format_type).collect();
+            format!("Fn({}) -> {}", params.join(", "), format_type(return_type))
+        }
     }
 }
 

@@ -1,0 +1,73 @@
+module service
+
+import models::{Page, Task, make_page, status_label}
+import store::{audit_sink, parse_task, record_audit}
+
+pub fn filter_priority(tasks: List<Task>, min_priority: Int) -> List<Task>
+  requires min_priority >= 1 && min_priority <= 5
+{
+  tasks.filter(|t| t.priority >= min_priority)
+}
+
+pub fn format_summaries(tasks: List<Task>) -> List<String> {
+  tasks.map(|t| "#" + to_string(t.id) + " " + t.title + " [" + status_label(t.status) + "]")
+}
+
+pub fn paginate_priority(
+  tasks: List<Task>,
+  min_priority: Int,
+  page_num: Int,
+) -> Page<Task>
+  requires min_priority >= 1 && min_priority <= 5 && page_num >= 1
+  ensures |p| p.page == page_num && p.total >= 0
+{
+  let matched = filter_priority(tasks, min_priority)
+  make_page(matched, matched.len(), page_num)
+}
+
+pub fn publish_priority_audit(
+  tasks: List<Task>,
+  min_priority: Int,
+) -> Int
+  effects [audit.write]
+  requires min_priority >= 1 && min_priority <= 5
+{
+  let high = filter_priority(tasks, min_priority)
+  for task in high {
+    record_audit(task, "priority_sync")
+  }
+  high.len()
+}
+
+test "service filters, maps, paginates, and audits with mock" {
+  let r1 = parse_task(1, "{\"title\":\"Write RFC\",\"priority\":4,\"status\":\"done\"}")
+  let r2 = parse_task(2, "{\"title\":\"Fix typo\",\"priority\":1,\"status\":\"open\"}")
+  let r3 = parse_task(3, "{\"title\":\"Release CLI\",\"priority\":5,\"status\":\"in_progress\"}")
+  match r1 {
+    Ok(t1) => match r2 {
+      Ok(t2) => match r3 {
+        Ok(t3) => {
+          let all = [t1, t2, t3]
+          let page = paginate_priority(all, 4, 1)
+          assert(page.total == 2, "two high priority tasks")
+          assert(page.page == 1, "page number preserved")
+          let lines = format_summaries(page.items)
+          assert(lines.len() == 2, "two formatted lines")
+          assert(lines[0] == "#1 Write RFC [done]", "first summary")
+          assert(lines[1] == "#3 Release CLI [in_progress]", "second summary")
+          mock audit_sink {
+            fn record(event: String, digest: String) -> Unit {
+              assert(event == "priority_sync", "audit event")
+              assert(digest.len() == 64, "digest present")
+            }
+          }
+          let audited = publish_priority_audit(all, 4)
+          assert(audited == 2, "audited two tasks")
+        },
+        Err(e) => assert(false, e),
+      },
+      Err(e) => assert(false, e),
+    },
+    Err(e) => assert(false, e),
+  }
+}

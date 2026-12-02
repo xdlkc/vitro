@@ -6,7 +6,7 @@ pub use vitro_check::{Diagnostic, Fix, Severity};
 pub use vitro_syntax;
 pub use vitro_syntax::SyntaxError;
 
-use vitro_syntax::{Block, EffectRef, EnumDecl, FnDecl, Item, Module, VariantDecl};
+use vitro_syntax::{EffectRef, EnumDecl, FnDecl, Item, Module};
 
 /// Parses `source` and returns its canonically formatted Vitro representation.
 pub fn format_source(source: &str) -> Result<String, Vec<SyntaxError>> {
@@ -49,7 +49,8 @@ pub fn apply_add_effect(file: &str, source: &str, fn_name: &str, effect: &str) -
 }
 
 /// Parses `new_body_src` (either `{ ... }` or statements/tail expression wrapped in a block),
-/// replaces the body of `fn_name`, formats canonically, and re-runs `vitro_check::check_source`.
+/// replaces the body of `fn_name` while preserving surrounding comments, formats canonically,
+/// and re-runs `vitro_check::check_source`.
 pub fn replace_fn_body(
     file: &str,
     source: &str,
@@ -62,7 +63,7 @@ pub fn replace_fn_body(
         Err(res) => return *res,
     };
 
-    let new_body = match parse_fn_body_block(new_body_src) {
+    let new_body_block = match parse_fn_body_block_src(new_body_src) {
         Ok(block) => block,
         Err(msg) => return failed_edit(file, OP, msg, Vec::new()),
     };
@@ -76,13 +77,24 @@ pub fn replace_fn_body(
         );
     };
 
-    func.body = new_body;
-    finalize_edit(file, OP, &module)
+    let body_span = func.body.span;
+    let mut updated = String::with_capacity(
+        source.len().saturating_sub(body_span.end - body_span.start) + new_body_block.len(),
+    );
+    updated.push_str(&source[..body_span.start]);
+    updated.push_str(&new_body_block);
+    updated.push_str(&source[body_span.end..]);
+
+    let updated_module = match parse_source_or_err(file, &updated, OP) {
+        Ok(m) => m,
+        Err(res) => return *res,
+    };
+    finalize_edit(file, OP, &updated_module)
 }
 
 /// Parses `variant_src` (unit, tuple, or struct variant), appends it to `enum_name`
-/// (erroring if the enum is missing or the variant name already exists),
-/// formats canonically, and re-runs `vitro_check::check_source`.
+/// (erroring if the enum is missing or the variant name already exists) while preserving
+/// comments, formats canonically, and re-runs `vitro_check::check_source`.
 pub fn add_enum_variant(
     file: &str,
     source: &str,
@@ -95,8 +107,8 @@ pub fn add_enum_variant(
         Err(res) => return *res,
     };
 
-    let new_variant = match parse_single_enum_variant(variant_src) {
-        Ok(variant) => variant,
+    let (variant_name, variant_snippet) = match parse_single_enum_variant_snippet(variant_src) {
+        Ok(parsed) => parsed,
         Err(msg) => return failed_edit(file, OP, msg, Vec::new()),
     };
 
@@ -112,21 +124,76 @@ pub fn add_enum_variant(
     if enum_decl
         .variants
         .iter()
-        .any(|existing| existing.name == new_variant.name)
+        .any(|existing| existing.name == variant_name)
     {
         return failed_edit(
             file,
             OP,
-            format!(
-                "variant `{}` already exists in enum `{enum_name}`",
-                new_variant.name
-            ),
+            format!("variant `{variant_name}` already exists in enum `{enum_name}`"),
             Vec::new(),
         );
     }
 
-    enum_decl.variants.push(new_variant);
-    finalize_edit(file, OP, &module)
+    let rbrace_pos = enum_decl.span.end.saturating_sub(1);
+    if source.as_bytes().get(rbrace_pos) != Some(&b'}') {
+        return failed_edit(
+            file,
+            OP,
+            format!("internal error locating closing brace of enum `{enum_name}`"),
+            Vec::new(),
+        );
+    }
+
+    let comma_insert_pos = enum_decl.variants.last().and_then(|last| {
+        if has_comma_between(source, last.span.end, rbrace_pos) {
+            None
+        } else {
+            Some(last.span.end)
+        }
+    });
+
+    let mut updated = String::with_capacity(source.len() + variant_snippet.len() + 4);
+    if let Some(comma_pos) = comma_insert_pos {
+        updated.push_str(&source[..comma_pos]);
+        updated.push(',');
+        updated.push_str(&source[comma_pos..rbrace_pos]);
+    } else {
+        updated.push_str(&source[..rbrace_pos]);
+    }
+    if !updated.ends_with('\n') {
+        updated.push('\n');
+    }
+    updated.push_str(&variant_snippet);
+    updated.push('\n');
+    updated.push_str(&source[rbrace_pos..]);
+
+    let updated_module = match parse_source_or_err(file, &updated, OP) {
+        Ok(m) => m,
+        Err(res) => return *res,
+    };
+    finalize_edit(file, OP, &updated_module)
+}
+
+fn has_comma_between(source: &str, start: usize, end: usize) -> bool {
+    let bytes = source.as_bytes();
+    let limit = end.min(bytes.len());
+    let mut i = start;
+    while i < limit {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if bytes[i..limit].starts_with(b"//") {
+            i += 2;
+            while i < limit && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        return b == b',';
+    }
+    false
 }
 
 fn parse_source_or_err(
@@ -206,7 +273,7 @@ fn parse_effect_ref(effect: &str) -> Result<EffectRef, String> {
     }
 }
 
-fn parse_fn_body_block(new_body_src: &str) -> Result<Block, String> {
+fn parse_fn_body_block_src(new_body_src: &str) -> Result<String, String> {
     let trimmed = new_body_src.trim();
     let wrapper = if trimmed.starts_with('{') && trimmed.ends_with('}') {
         format!("module __tmp\nfn __tmp() {trimmed}")
@@ -223,18 +290,18 @@ fn parse_fn_body_block(new_body_src: &str) -> Result<Block, String> {
         return Err("function body must contain a single block".to_string());
     }
     match module.items.pop() {
-        Some(Item::Function(f)) => Ok(f.body),
+        Some(Item::Function(f)) => Ok(wrapper[f.body.span.start..f.body.span.end].to_string()),
         _ => Err("failed to parse function body".to_string()),
     }
 }
 
-fn parse_single_enum_variant(variant_src: &str) -> Result<VariantDecl, String> {
+fn parse_single_enum_variant_snippet(variant_src: &str) -> Result<(String, String), String> {
     let trimmed = variant_src.trim();
     if trimmed.is_empty() {
         return Err("enum variant source cannot be empty".to_string());
     }
     let wrapper = format!("module __tmp\nenum __Tmp {{\n  {trimmed}\n}}");
-    let mut module = vitro_syntax::parse_module(&wrapper).map_err(|errs| {
+    let module = vitro_syntax::parse_module(&wrapper).map_err(|errs| {
         format!(
             "failed to parse enum variant `{trimmed}`: {}",
             format_syntax_errors(&errs)
@@ -243,18 +310,24 @@ fn parse_single_enum_variant(variant_src: &str) -> Result<VariantDecl, String> {
     if module.items.len() != 1 {
         return Err(format!("invalid enum variant `{trimmed}`"));
     }
-    match module.items.pop() {
-        Some(Item::Enum(mut en)) => {
+    let variant_name = match module.items.first() {
+        Some(Item::Enum(en)) => {
             if en.variants.len() != 1 {
                 return Err(format!(
                     "expected a single enum variant, found {}",
                     en.variants.len()
                 ));
             }
-            Ok(en.variants.remove(0))
+            en.variants[0].name.clone()
         }
-        _ => Err(format!("invalid enum variant `{trimmed}`")),
-    }
+        _ => return Err(format!("invalid enum variant `{trimmed}`")),
+    };
+    let formatted_wrapper = vitro_syntax::format_module(&module);
+    let snippet = formatted_wrapper
+        .strip_prefix("module __tmp\n\nenum __Tmp {\n")
+        .and_then(|s| s.strip_suffix("\n}\n"))
+        .ok_or_else(|| format!("invalid enum variant `{trimmed}`"))?;
+    Ok((variant_name, snippet.to_string()))
 }
 
 fn format_syntax_errors(errs: &[SyntaxError]) -> String {
@@ -575,6 +648,296 @@ fn say() -> Unit {
         assert!(res_ok.to_human().contains("OK: applied `add_effect`"));
         assert!(res_err.to_human().contains("error[E2001]"));
         assert!(res_fail.to_human().contains("error[edit]"));
+    }
+
+    #[test]
+    fn format_source_preserves_wave_a_syntax_and_comments_idempotently() {
+        let src = r#"// File banner
+module app::wave_a // module trailing
+
+// Imports section
+import app::models // import models
+import app::store::{Repo, save}
+import app::prelude::*
+
+pub capability cache { // cap open
+  // lookup key
+  fn get(key: String) -> Option<String> effects [cache.read] // cap method
+}
+
+pub type Mapper<T, U> = Fn(T) -> U
+
+// Public generic struct
+pub struct Boxed<T> {
+  // stored value
+  inner: T, // inline field
+}
+
+// Public generic enum
+pub enum BoxedErr<T> {
+  Empty, // nothing
+  // holds T
+  Value(T),
+}
+
+// Public generic function with Fn type and closure
+pub fn apply<T, U>(x: T, f: Fn(T) -> U) -> U { // fn open
+  // invoke callback
+  let zero: Fn() -> Int = || 42
+  let _unused = zero()
+  f(x) // return result
+} // fn close
+
+// EOF comment
+"#;
+        let f1 = format_source(src).expect("should format wave A source");
+        let f2 = format_source(&f1).expect("should re-format cleanly");
+        assert_eq!(f1, f2, "format_source must be idempotent:\n{f1}");
+
+        for expected in [
+            "// File banner",
+            "// module trailing",
+            "// Imports section",
+            "// import models",
+            "import app::store::{Repo, save}",
+            "import app::prelude::*",
+            "pub capability cache {",
+            "// cap open",
+            "// lookup key",
+            "// cap method",
+            "pub type Mapper<T, U> = Fn(T) -> U",
+            "// Public generic struct",
+            "pub struct Boxed<T>",
+            "// stored value",
+            "// inline field",
+            "// Public generic enum",
+            "pub enum BoxedErr<T>",
+            "// nothing",
+            "// holds T",
+            "// Public generic function with Fn type and closure",
+            "pub fn apply<T, U>(x: T, f: Fn(T) -> U) -> U",
+            "// fn open",
+            "// invoke callback",
+            "let zero: Fn() -> Int = || 42",
+            "// return result",
+            "// fn close",
+            "// EOF comment",
+        ] {
+            assert!(
+                f1.contains(expected),
+                "formatted output missing `{expected}`:\n{f1}"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_add_effect_preserves_pub_generics_and_comments_idempotently() {
+        let src = r#"// Module doc
+module app::pub_eff
+
+// Generic public printer
+pub fn log_value<T>(label: String, value: T, show: Fn(T) -> String) -> Unit
+  requires label != "" // non-empty label
+{ // body open
+  // print formatted value
+  io.println(label + ": " + show(value))
+} // end log_value
+
+// trailing comment
+"#;
+        let res = apply_add_effect("pub_eff.vt", src, "log_value", "io.write");
+        assert!(res.applied);
+        assert!(res.ok, "expected ok after adding io.write: {:?}", res.diagnostics);
+        let formatted = res.formatted_source.as_ref().expect("formatted source");
+        assert!(formatted.contains("pub fn log_value<T>("));
+        assert!(formatted.contains("show: Fn(T) -> String,"));
+        assert!(formatted.contains("effects [io.write]"));
+        for comment in [
+            "// Module doc",
+            "// Generic public printer",
+            "// non-empty label",
+            "// body open",
+            "// print formatted value",
+            "// end log_value",
+            "// trailing comment",
+        ] {
+            assert!(
+                formatted.contains(comment),
+                "missing comment `{comment}` after apply_add_effect:\n{formatted}"
+            );
+        }
+        assert_eq!(
+            format_source(formatted).expect("reformat"),
+            *formatted,
+            "apply_add_effect output must be format-idempotent"
+        );
+    }
+
+    #[test]
+    fn replace_fn_body_preserves_surrounding_comments_and_pub_generics() {
+        let src = r#"// Header comment
+module app::body_comments
+
+// Doc for target
+pub fn transform<T, U>(x: T, f: Fn(T) -> U) -> U
+  requires true // keep contract comment
+  // comment before body
+{ // old open comment
+  // old inner comment should disappear
+  f(x)
+} // after target
+
+// Doc for sibling
+fn sibling(n: Int) -> Int {
+  // sibling comment must stay in sibling
+  n + 1
+}
+
+// Footer comment
+"#;
+        let res = replace_fn_body(
+            "body_comments.vt",
+            src,
+            "transform",
+            "{\n  // new inner comment\n  let out = f(x)\n  out\n}",
+        );
+        assert!(res.applied);
+        assert!(res.ok, "expected ok: {:?}", res.diagnostics);
+        let formatted = res.formatted_source.as_ref().expect("formatted source");
+
+        assert!(!formatted.contains("old open comment"));
+        assert!(!formatted.contains("old inner comment should disappear"));
+
+        for expected in [
+            "// Header comment",
+            "// Doc for target",
+            "pub fn transform<T, U>(x: T, f: Fn(T) -> U) -> U",
+            "requires true // keep contract comment",
+            "// comment before body",
+            "// new inner comment",
+            "let out = f(x)",
+            "} // after target",
+            "// Doc for sibling",
+            "// sibling comment must stay in sibling",
+            "// Footer comment",
+        ] {
+            assert!(
+                formatted.contains(expected),
+                "missing `{expected}` in formatted output:\n{formatted}"
+            );
+        }
+
+        // Verify sibling comment stayed inside sibling, not shifted elsewhere.
+        let sibling_pos = formatted.find("fn sibling").unwrap();
+        let sibling_comment_pos = formatted.find("// sibling comment must stay in sibling").unwrap();
+        assert!(sibling_comment_pos > sibling_pos);
+
+        assert_eq!(
+            format_source(formatted).expect("reformat"),
+            *formatted,
+            "replace_fn_body output must be format-idempotent"
+        );
+    }
+
+    #[test]
+    fn add_enum_variant_supports_generic_enums_and_preserves_comments_idempotently() {
+        let src = r#"// Errors module
+module app::errors
+
+// Boxed error container
+pub enum BoxedErr<T> { // enum open
+  Empty, // empty case
+  // value case
+  Value(T) // deliberately no trailing comma
+} // enum close
+
+fn code<T>(e: BoxedErr<T>) -> Int {
+  match e {
+    BoxedErr::Empty => 0,
+    BoxedErr::Value(_) => 1,
+  }
+}
+
+// Empty generic enum
+enum Bag<T> {}
+"#;
+        let r1 = add_enum_variant(
+            "errors.vt",
+            src,
+            "BoxedErr",
+            "// newly added variant\nWrapped(T, Fn(T) -> Int) // tuple with fn",
+        );
+        assert!(r1.applied);
+        assert!(!r1.ok, "exhaustive match should surface E2002");
+        assert!(r1.diagnostics.iter().any(|d| d.code == "E2002"));
+        let f1 = r1.formatted_source.as_ref().unwrap();
+        assert!(f1.contains("pub enum BoxedErr<T>"));
+        assert!(f1.contains("Value(T), // deliberately no trailing comma"));
+        assert!(f1.contains("Wrapped(T, Fn(T) -> Int), // tuple with fn"));
+
+        for comment in [
+            "// Errors module",
+            "// Boxed error container",
+            "// enum open",
+            "// empty case",
+            "// value case",
+            "// deliberately no trailing comma",
+            "// newly added variant",
+            "// tuple with fn",
+            "// enum close",
+            "// Empty generic enum",
+        ] {
+            assert!(f1.contains(comment), "missing comment `{comment}`:\n{f1}");
+        }
+        assert_eq!(
+            format_source(f1).expect("reformat f1"),
+            *f1,
+            "add_enum_variant output must be format-idempotent"
+        );
+
+        // Add struct variant using type param T to BoxedErr<T>
+        let r2 = add_enum_variant(
+            "errors.vt",
+            f1,
+            "BoxedErr",
+            "Annotated { item: T, note: String }",
+        );
+        assert!(r2.applied);
+        let f2 = r2.formatted_source.as_ref().unwrap();
+        assert!(f2.contains("Annotated { item: T, note: String },"));
+        assert_eq!(format_source(f2).expect("reformat f2"), *f2);
+
+        // Add variant to initially empty generic enum `enum Bag<T> {}`
+        let r3 = add_enum_variant("errors.vt", f2, "Bag", "Item(T)");
+        assert!(r3.applied);
+        let f3 = r3.formatted_source.as_ref().unwrap();
+        assert!(f3.contains("enum Bag<T> {\n  Item(T),\n}"));
+        assert_eq!(format_source(f3).expect("reformat f3"), *f3);
+    }
+
+    #[test]
+    fn edits_preserve_import_declarations_and_comments() {
+        let src = r#"// Top comment
+module app::consumer
+
+import app::models
+import app::store::{Repo, save}
+
+pub fn run(x: Int) -> Int {
+  // old body
+  x
+}
+"#;
+        let res = replace_fn_body("consumer.vt", src, "run", "// updated\nx + 1");
+        assert!(res.applied);
+        // Single-file check_source reports E1001 for unresolved import, while edit still applies cleanly.
+        assert!(res.diagnostics.iter().any(|d| d.code == "E1001"));
+        let formatted = res.formatted_source.as_ref().unwrap();
+        assert!(formatted.contains("import app::models\nimport app::store::{Repo, save}"));
+        assert!(formatted.contains("// Top comment"));
+        assert!(formatted.contains("// updated"));
+        assert!(!formatted.contains("// old body"));
+        assert_eq!(format_source(formatted).expect("reformat"), *formatted);
     }
 
     /// Minimal strict RFC 8259 JSON validator so tests verify `to_json()` without external deps.

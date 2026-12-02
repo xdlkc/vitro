@@ -6,10 +6,13 @@ pub enum Ty {
     String,
     Unit,
     Named(String),
+    Applied(String, Vec<Ty>),
+    TypeVar(String),
     Option(Box<Ty>),
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Fn(Vec<Ty>, Box<Ty>),
     Range,
     Unknown,
 }
@@ -23,10 +26,19 @@ impl Ty {
             Ty::String => "String".into(),
             Ty::Unit => "Unit".into(),
             Ty::Named(name) => name.clone(),
+            Ty::Applied(name, args) => {
+                let inner: Vec<String> = args.iter().map(Ty::display).collect();
+                format!("{name}<{}>", inner.join(", "))
+            }
+            Ty::TypeVar(name) => name.clone(),
             Ty::Option(inner) => format!("Option<{}>", inner.display()),
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(), err.display()),
             Ty::List(item) => format!("List<{}>", item.display()),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(), v.display()),
+            Ty::Fn(params, ret) => {
+                let inner: Vec<String> = params.iter().map(Ty::display).collect();
+                format!("Fn({}) -> {}", inner.join(", "), ret.display())
+            }
             Ty::Range => "Range".into(),
             Ty::Unknown => "<unknown>".into(),
         }
@@ -41,12 +53,26 @@ impl Ty {
             | (Ty::String, Ty::String)
             | (Ty::Unit, Ty::Unit) => true,
             (Ty::Named(a), Ty::Named(b)) => a == b,
+            (Ty::Applied(a, args1), Ty::Applied(b, args2)) => {
+                a == b
+                    && args1.len() == args2.len()
+                    && args1
+                        .iter()
+                        .zip(args2.iter())
+                        .all(|(x, y)| x.is_compatible(y))
+            }
+            (Ty::TypeVar(a), Ty::TypeVar(b)) => a == b,
             (Ty::Option(a), Ty::Option(b)) => a.is_compatible(b),
             (Ty::Result(ok1, err1), Ty::Result(ok2, err2)) => {
                 ok1.is_compatible(ok2) && err1.is_compatible(err2)
             }
             (Ty::List(a), Ty::List(b)) => a.is_compatible(b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
+            (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
+                p1.len() == p2.len()
+                    && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_compatible(b))
+                    && r1.is_compatible(r2)
+            }
             (Ty::Range, Ty::Range) => true,
             _ => false,
         }

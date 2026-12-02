@@ -1,12 +1,13 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use vitro_syntax::*;
 
 use crate::error::RuntimeError;
 use crate::report::{TestCaseResult, TestKind, TraceDocument, sanitize_name};
+use crate::stdlib::is_builtin_cap_method;
 use crate::value::{EnumVariantKind, Value, ValueKey};
-use crate::vm::{Program, Vm};
+use crate::vm::{MockEntry, MockKey, Program, Vm};
 
 pub const DEFAULT_FUZZ_ITERATIONS: usize = 24;
 const MAX_GEN_ATTEMPTS_PER_ITER: usize = 256;
@@ -64,84 +65,115 @@ pub fn fuzz_contract_functions(
     program: &Program,
     trace_dir: Option<&Path>,
 ) -> Vec<TestCaseResult> {
-    let mut fn_names: Vec<String> = program.functions.keys().cloned().collect();
-    fn_names.sort();
-
     let mut results = Vec::new();
-    for fn_name in fn_names {
-        let Some(func) = program.functions.get(&fn_name) else {
-            continue;
-        };
-        if !should_fuzz_function(func, program) {
-            continue;
+    for (mod_idx, m_env) in program.modules.iter().enumerate() {
+        let mocks = program.mocks_for_module(mod_idx);
+        let mut fn_names: Vec<String> = m_env.functions.keys().cloned().collect();
+        fn_names.sort();
+
+        for fn_name in fn_names {
+            let Some(func) = m_env.functions.get(&fn_name) else {
+                continue;
+            };
+            if !should_fuzz_function(func, program, mod_idx, &mocks) {
+                continue;
+            }
+            results.push(fuzz_single_function(program, mod_idx, func, trace_dir));
         }
-        results.push(fuzz_single_function(program, func, trace_dir));
     }
     results
 }
 
-fn should_fuzz_function(func: &FnDecl, program: &Program) -> bool {
+fn should_fuzz_function(
+    func: &FnDecl,
+    program: &Program,
+    mod_idx: usize,
+    mocks: &HashMap<MockKey, MockEntry>,
+) -> bool {
+    if !func.type_params.is_empty() {
+        return false;
+    }
+
     let has_contract_or_refinement = !func.requires.is_empty()
         || !func.ensures.is_empty()
         || func
             .params
             .iter()
-            .any(|p| type_uses_refinement(&p.ty, program, &mut HashSet::new()));
+            .any(|p| type_uses_refinement(&p.ty, program, mod_idx, &mut HashSet::new()));
     if !has_contract_or_refinement {
         return false;
     }
 
     let mut visited_fns = HashSet::new();
-    visited_fns.insert(func.name.clone());
-    all_calls_pure_or_mocked(&func.body, program, &mut visited_fns)
+    visited_fns.insert((mod_idx, func.name.clone()));
+    all_calls_pure_or_mocked(&func.body, program, mod_idx, mocks, &mut visited_fns)
 }
 
 fn type_uses_refinement(
     ty: &TypeExpr,
     program: &Program,
-    visited: &mut HashSet<String>,
+    mod_idx: usize,
+    visited: &mut HashSet<(usize, String)>,
 ) -> bool {
-    if !visited.insert(ty.name.clone()) {
+    let TypeExpr::Named { name, args, .. } = ty else {
+        return false;
+    };
+    let key = (mod_idx, name.clone());
+    if !visited.insert(key.clone()) {
         return false;
     }
-    let res = if let Some(alias) = program.type_aliases.get(&ty.name) {
-        alias.constraint.is_some() || type_uses_refinement(&alias.base, program, visited)
-    } else if let Some(st) = program.structs.get(&ty.name) {
+    let res = if let Some((alias_mod, alias)) = program.resolve_type_alias(mod_idx, name) {
+        alias.constraint.is_some()
+            || type_uses_refinement(&alias.base, program, alias_mod, visited)
+            || args
+                .iter()
+                .any(|a| type_uses_refinement(a, program, mod_idx, visited))
+    } else if let Some((st_mod, st)) = program.resolve_type_struct(mod_idx, name) {
         st.fields
             .iter()
-            .any(|f| type_uses_refinement(&f.ty, program, visited))
-    } else if let Some(en) = program.enums.get(&ty.name) {
+            .any(|f| type_uses_refinement(&f.ty, program, st_mod, visited))
+            || args
+                .iter()
+                .any(|a| type_uses_refinement(a, program, mod_idx, visited))
+    } else if let Some((en_mod, en)) = program.resolve_type_enum(mod_idx, name) {
         en.variants.iter().any(|v| match &v.kind {
             VariantKind::Unit => false,
-            VariantKind::Tuple(tys) => tys.iter().any(|t| type_uses_refinement(t, program, visited)),
+            VariantKind::Tuple(tys) => tys
+                .iter()
+                .any(|t| type_uses_refinement(t, program, en_mod, visited)),
             VariantKind::Struct(fields) => fields
                 .iter()
-                .any(|f| type_uses_refinement(&f.ty, program, visited)),
-        })
-    } else {
-        ty.args
+                .any(|f| type_uses_refinement(&f.ty, program, en_mod, visited)),
+        }) || args
             .iter()
-            .any(|a| type_uses_refinement(a, program, visited))
+            .any(|a| type_uses_refinement(a, program, mod_idx, visited))
+    } else {
+        args.iter()
+            .any(|a| type_uses_refinement(a, program, mod_idx, visited))
     };
-    visited.remove(&ty.name);
+    visited.remove(&key);
     res
 }
 
 fn all_calls_pure_or_mocked(
     block: &Block,
     program: &Program,
-    visited_fns: &mut HashSet<String>,
+    mod_idx: usize,
+    mocks: &HashMap<MockKey, MockEntry>,
+    visited_fns: &mut HashSet<(usize, String)>,
 ) -> bool {
     for stmt in &block.stmts {
         let ok = match stmt {
             Stmt::Let { value, .. } | Stmt::Assign { value, .. } => {
-                expr_pure_or_mocked(value, program, visited_fns)
+                expr_pure_or_mocked(value, program, mod_idx, mocks, visited_fns)
             }
             Stmt::Return { value, .. } => value
                 .as_ref()
-                .is_none_or(|e| expr_pure_or_mocked(e, program, visited_fns)),
+                .is_none_or(|e| expr_pure_or_mocked(e, program, mod_idx, mocks, visited_fns)),
             Stmt::Mock(_) => false,
-            Stmt::Expr { expr, .. } => expr_pure_or_mocked(expr, program, visited_fns),
+            Stmt::Expr { expr, .. } => {
+                expr_pure_or_mocked(expr, program, mod_idx, mocks, visited_fns)
+            }
         };
         if !ok {
             return false;
@@ -150,13 +182,15 @@ fn all_calls_pure_or_mocked(
     block
         .tail
         .as_ref()
-        .is_none_or(|t| expr_pure_or_mocked(t, program, visited_fns))
+        .is_none_or(|t| expr_pure_or_mocked(t, program, mod_idx, mocks, visited_fns))
 }
 
 fn expr_pure_or_mocked(
     expr: &Expr,
     program: &Program,
-    visited_fns: &mut HashSet<String>,
+    mod_idx: usize,
+    mocks: &HashMap<MockKey, MockEntry>,
+    visited_fns: &mut HashSet<(usize, String)>,
 ) -> bool {
     match &expr.kind {
         ExprKind::Int(_)
@@ -169,72 +203,97 @@ fn expr_pure_or_mocked(
         | ExprKind::Break
         | ExprKind::Continue => true,
         ExprKind::Binary { left, right, .. } => {
-            expr_pure_or_mocked(left, program, visited_fns)
-                && expr_pure_or_mocked(right, program, visited_fns)
+            expr_pure_or_mocked(left, program, mod_idx, mocks, visited_fns)
+                && expr_pure_or_mocked(right, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::Unary { expr, .. } | ExprKind::Try(expr) | ExprKind::Field { object: expr, .. } => {
-            expr_pure_or_mocked(expr, program, visited_fns)
+            expr_pure_or_mocked(expr, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::Index { target, index } => {
-            expr_pure_or_mocked(target, program, visited_fns)
-                && expr_pure_or_mocked(index, program, visited_fns)
+            expr_pure_or_mocked(target, program, mod_idx, mocks, visited_fns)
+                && expr_pure_or_mocked(index, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::ListLit(items) => items
             .iter()
-            .all(|i| expr_pure_or_mocked(i, program, visited_fns)),
+            .all(|i| expr_pure_or_mocked(i, program, mod_idx, mocks, visited_fns)),
         ExprKind::StructLit { fields, .. } => fields
             .iter()
-            .all(|f| expr_pure_or_mocked(&f.value, program, visited_fns)),
-        ExprKind::Closure { body, .. } => expr_pure_or_mocked(body, program, visited_fns),
-        ExprKind::Block(blk) => all_calls_pure_or_mocked(blk, program, visited_fns),
+            .all(|f| expr_pure_or_mocked(&f.value, program, mod_idx, mocks, visited_fns)),
+        ExprKind::Closure { body, .. } => {
+            expr_pure_or_mocked(body, program, mod_idx, mocks, visited_fns)
+        }
+        ExprKind::Block(blk) => all_calls_pure_or_mocked(blk, program, mod_idx, mocks, visited_fns),
         ExprKind::While { cond, body } => {
-            expr_pure_or_mocked(cond, program, visited_fns)
-                && all_calls_pure_or_mocked(body, program, visited_fns)
+            expr_pure_or_mocked(cond, program, mod_idx, mocks, visited_fns)
+                && all_calls_pure_or_mocked(body, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::For { iter, body, .. } => {
-            expr_pure_or_mocked(iter, program, visited_fns)
-                && all_calls_pure_or_mocked(body, program, visited_fns)
+            expr_pure_or_mocked(iter, program, mod_idx, mocks, visited_fns)
+                && all_calls_pure_or_mocked(body, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::If {
             cond,
             then_branch,
             else_branch,
         } => {
-            expr_pure_or_mocked(cond, program, visited_fns)
-                && all_calls_pure_or_mocked(then_branch, program, visited_fns)
+            expr_pure_or_mocked(cond, program, mod_idx, mocks, visited_fns)
+                && all_calls_pure_or_mocked(then_branch, program, mod_idx, mocks, visited_fns)
                 && else_branch.as_ref().is_none_or(|eb| match eb {
-                    ElseBranch::Block(b) => all_calls_pure_or_mocked(b, program, visited_fns),
-                    ElseBranch::If(elif) => expr_pure_or_mocked(elif, program, visited_fns),
+                    ElseBranch::Block(b) => {
+                        all_calls_pure_or_mocked(b, program, mod_idx, mocks, visited_fns)
+                    }
+                    ElseBranch::If(elif) => {
+                        expr_pure_or_mocked(elif, program, mod_idx, mocks, visited_fns)
+                    }
                 })
         }
         ExprKind::Match { scrutinee, arms } => {
-            expr_pure_or_mocked(scrutinee, program, visited_fns)
+            expr_pure_or_mocked(scrutinee, program, mod_idx, mocks, visited_fns)
                 && arms
                     .iter()
-                    .all(|a| expr_pure_or_mocked(&a.body, program, visited_fns))
+                    .all(|a| expr_pure_or_mocked(&a.body, program, mod_idx, mocks, visited_fns))
         }
         ExprKind::Range { start, end, .. } => {
             start
                 .as_ref()
-                .is_none_or(|s| expr_pure_or_mocked(s, program, visited_fns))
+                .is_none_or(|s| expr_pure_or_mocked(s, program, mod_idx, mocks, visited_fns))
                 && end
                     .as_ref()
-                    .is_none_or(|e| expr_pure_or_mocked(e, program, visited_fns))
+                    .is_none_or(|e| expr_pure_or_mocked(e, program, mod_idx, mocks, visited_fns))
         }
         ExprKind::Call { callee, args } => {
             if !args
                 .iter()
-                .all(|a| expr_pure_or_mocked(a, program, visited_fns))
+                .all(|a| expr_pure_or_mocked(a, program, mod_idx, mocks, visited_fns))
             {
                 return false;
             }
             if let ExprKind::Ident(fn_name) = &callee.kind
-                && let Some(called) = program.functions.get(fn_name)
-                && visited_fns.insert(fn_name.clone())
+                && let Some((target_mod, called)) = program.resolve_function(mod_idx, fn_name)
+                && visited_fns.insert((target_mod, called.name.clone()))
             {
-                return all_calls_pure_or_mocked(&called.body, program, visited_fns);
+                return all_calls_pure_or_mocked(
+                    &called.body,
+                    program,
+                    target_mod,
+                    mocks,
+                    visited_fns,
+                );
             }
-            expr_pure_or_mocked(callee, program, visited_fns)
+            if let ExprKind::Path(segments) = &callee.kind
+                && let Some((target_mod, called)) =
+                    program.resolve_qualified_function(mod_idx, segments)
+                && visited_fns.insert((target_mod, called.name.clone()))
+            {
+                return all_calls_pure_or_mocked(
+                    &called.body,
+                    program,
+                    target_mod,
+                    mocks,
+                    visited_fns,
+                );
+            }
+            expr_pure_or_mocked(callee, program, mod_idx, mocks, visited_fns)
         }
         ExprKind::MethodCall {
             receiver,
@@ -243,43 +302,88 @@ fn expr_pure_or_mocked(
         } => {
             if !args
                 .iter()
-                .all(|a| expr_pure_or_mocked(a, program, visited_fns))
+                .all(|a| expr_pure_or_mocked(a, program, mod_idx, mocks, visited_fns))
             {
                 return false;
             }
-            if let ExprKind::Ident(cap_name) = &receiver.kind
-                && (program.capabilities.contains_key(cap_name)
-                    || matches!(
-                        cap_name.as_str(),
-                        "io" | "sys_clock" | "fs" | "log" | "json" | "http"
-                    ))
-            {
-                if matches!(cap_name.as_str(), "json" | "io" | "log") {
-                    return true;
+            if let ExprKind::Ident(cap_name) = &receiver.kind {
+                let m_env = program.modules.get(mod_idx);
+                let is_user_cap = m_env.is_some_and(|m| {
+                    m.capabilities.contains_key(cap_name)
+                        || m.imported_items.get(cap_name).is_some_and(|&(ti, ref on)| {
+                            program
+                                .modules
+                                .get(ti)
+                                .is_some_and(|tm| tm.capabilities.contains_key(on))
+                        })
+                });
+                let is_std_cap = matches!(
+                    cap_name.as_str(),
+                    "io" | "sys_clock" | "fs" | "log" | "json" | "http" | "env" | "hash" | "task"
+                );
+                if is_user_cap || is_std_cap {
+                    if matches!(cap_name.as_str(), "json" | "hash" | "io" | "log") {
+                        return true;
+                    }
+                    let key = program.resolve_capability_key(mod_idx, cap_name, method);
+                    return mocks.contains_key(&key);
                 }
-                return program
-                    .module_mocks
-                    .contains_key(&(cap_name.clone(), method.clone()));
             }
-            expr_pure_or_mocked(receiver, program, visited_fns)
+            if let ExprKind::Path(segments) = &receiver.kind
+                && segments.len() >= 2
+            {
+                let mod_key = segments[..segments.len() - 1].join("::");
+                let cap_name = segments.last().unwrap();
+                if let Some(&target_idx) = program
+                    .modules
+                    .get(mod_idx)
+                    .and_then(|m| m.imported_modules.get(&mod_key))
+                    && program
+                        .modules
+                        .get(target_idx)
+                        .is_some_and(|tm| tm.capabilities.contains_key(cap_name))
+                {
+                    let key = MockKey {
+                        origin_module: if is_builtin_cap_method(cap_name, method) {
+                            None
+                        } else {
+                            Some(target_idx)
+                        },
+                        capability: cap_name.clone(),
+                        method: method.clone(),
+                    };
+                    return mocks.contains_key(&key);
+                }
+            }
+            expr_pure_or_mocked(receiver, program, mod_idx, mocks, visited_fns)
         }
     }
 }
 
 fn fuzz_single_function(
     program: &Program,
+    mod_idx: usize,
     func: &FnDecl,
     trace_dir: Option<&Path>,
 ) -> TestCaseResult {
-    let seed = BASE_SEED ^ fnv1a_64(&func.name);
+    let m_env = &program.modules[mod_idx];
+    let seed = BASE_SEED ^ fnv1a_64(&func.name) ^ (mod_idx as u64);
     let mut rng = SplitMix64::new(seed);
     let hints = collect_int_hints(func, program);
-    let case_name = format!("contract_fuzz::{}", func.name);
+    let case_name = if program.modules.len() > 1
+        && mod_idx != program.entry_module_idx
+        && !m_env.module_name.is_empty()
+    {
+        format!("contract_fuzz::{}::{}", m_env.module_name, func.name)
+    } else {
+        format!("contract_fuzz::{}", func.name)
+    };
 
     let mut valid_runs = 0usize;
     let mut last_trace = Vec::new();
     let mut last_stdout = Vec::new();
     let mut last_logs = Vec::new();
+    let empty_subst = HashMap::new();
 
     for iter in 0..DEFAULT_FUZZ_ITERATIONS {
         let mut candidate: Option<Vec<Value>> = None;
@@ -287,7 +391,8 @@ fn fuzz_single_function(
             let mut args = Vec::with_capacity(func.params.len());
             let mut ok_gen = true;
             for p in &func.params {
-                if let Some(v) = gen_value(&mut rng, &p.ty, program, &hints, 0) {
+                if let Some(v) = gen_value(&mut rng, &p.ty, program, mod_idx, &empty_subst, &hints, 0)
+                {
                     args.push(v);
                 } else {
                     ok_gen = false;
@@ -297,8 +402,11 @@ fn fuzz_single_function(
             if !ok_gen {
                 continue;
             }
-            let mut check_vm = Vm::new_live(program);
-            if matches!(check_vm.check_requires_only(func, &args), Ok(true)) {
+            let mut check_vm = Vm::new_live_in_module(program, mod_idx);
+            if matches!(
+                check_vm.check_requires_only_in_module(mod_idx, func, &args),
+                Ok(true)
+            ) {
                 candidate = Some(args);
                 break;
             }
@@ -327,8 +435,8 @@ fn fuzz_single_function(
         };
 
         valid_runs += 1;
-        let mut vm = Vm::new_live(program);
-        match vm.invoke_fn_decl(func, args.clone(), None) {
+        let mut vm = Vm::new_live_in_module(program, mod_idx);
+        match vm.invoke_fn_decl_in_module(mod_idx, func, args.clone(), None) {
             Ok(_) => {
                 last_trace = vm.trace;
                 last_stdout = vm.stdout;
@@ -337,8 +445,8 @@ fn fuzz_single_function(
             Err(err) => {
                 let ce = format_counterexample(&func.params, &args);
                 let doc = TraceDocument {
-                    file: program.file.clone(),
-                    module_name: program.module_name.clone(),
+                    file: m_env.file.clone(),
+                    module_name: m_env.module_name.clone(),
                     target_kind: "fn".into(),
                     target_name: func.name.clone(),
                     args,
@@ -369,8 +477,8 @@ fn fuzz_single_function(
     }
 
     let doc = TraceDocument {
-        file: program.file.clone(),
-        module_name: program.module_name.clone(),
+        file: m_env.file.clone(),
+        module_name: m_env.module_name.clone(),
         target_kind: "fn".into(),
         target_name: func.name.clone(),
         args: Vec::new(),
@@ -430,9 +538,11 @@ fn collect_int_hints(func: &FnDecl, program: &Program) -> Vec<i64> {
     for req in &func.requires {
         collect_expr_ints(req, &mut hints);
     }
-    for alias in program.type_aliases.values() {
-        if let Some(c) = &alias.constraint {
-            collect_expr_ints(c, &mut hints);
+    for m_env in &program.modules {
+        for alias in m_env.type_aliases.values() {
+            if let Some(c) = &alias.constraint {
+                collect_expr_ints(c, &mut hints);
+            }
         }
     }
     hints.sort_unstable();
@@ -489,14 +599,36 @@ fn gen_value(
     rng: &mut SplitMix64,
     ty: &TypeExpr,
     program: &Program,
+    mod_idx: usize,
+    subst: &HashMap<String, (TypeExpr, usize)>,
     hints: &[i64],
     depth: usize,
 ) -> Option<Value> {
-    if let Some(alias) = program.type_aliases.get(&ty.name) {
-        return gen_refined_value(rng, alias, program, hints, depth);
+    let TypeExpr::Named { name, args, .. } = ty else {
+        return None;
+    };
+
+    if args.is_empty()
+        && let Some((concrete_ty, concrete_mod)) = subst.get(name)
+    {
+        let empty = HashMap::new();
+        return gen_value(
+            rng,
+            concrete_ty,
+            program,
+            *concrete_mod,
+            &empty,
+            hints,
+            depth,
+        );
     }
 
-    match ty.name.as_str() {
+    if let Some((alias_mod, alias)) = program.resolve_type_alias(mod_idx, name) {
+        let alias_subst = build_fuzz_subst(&alias.type_params, args, mod_idx, subst);
+        return gen_refined_value(rng, alias, program, alias_mod, &alias_subst, hints, depth);
+    }
+
+    match name.as_str() {
         "Int" => Some(Value::Int(gen_int(rng, hints))),
         "Float" => {
             let choices = [0.0, 1.0, -1.0, 0.5, -0.5, 2.5, -10.0, 10.0];
@@ -517,59 +649,69 @@ fn gen_value(
             Some(Value::String(gen_string_len(rng, len)))
         }
         "Unit" => Some(Value::Unit),
-        "Option" if ty.args.len() == 1 => {
+        "Option" if args.len() == 1 => {
             if depth >= 3 || rng.gen_usize(4) == 0 {
                 Some(Value::Option(None))
             } else {
-                let inner = gen_value(rng, &ty.args[0], program, hints, depth + 1)?;
+                let inner = gen_value(rng, &args[0], program, mod_idx, subst, hints, depth + 1)?;
                 Some(Value::Option(Some(Box::new(inner))))
             }
         }
-        "Result" if ty.args.len() == 2 => {
+        "Result" if args.len() == 2 => {
             if depth >= 3 || rng.next_bool() {
-                let ok = gen_value(rng, &ty.args[0], program, hints, depth + 1)?;
+                let ok = gen_value(rng, &args[0], program, mod_idx, subst, hints, depth + 1)?;
                 Some(Value::Result(Ok(Box::new(ok))))
             } else {
-                let err = gen_value(rng, &ty.args[1], program, hints, depth + 1)?;
+                let err = gen_value(rng, &args[1], program, mod_idx, subst, hints, depth + 1)?;
                 Some(Value::Result(Err(Box::new(err))))
             }
         }
-        "List" if ty.args.len() == 1 => {
+        "List" if args.len() == 1 => {
             let len = if depth >= 3 { 0 } else { rng.gen_usize(6) };
             let mut items = Vec::with_capacity(len);
             for _ in 0..len {
-                items.push(gen_value(rng, &ty.args[0], program, hints, depth + 1)?);
+                items.push(gen_value(
+                    rng,
+                    &args[0],
+                    program,
+                    mod_idx,
+                    subst,
+                    hints,
+                    depth + 1,
+                )?);
             }
             Some(Value::List(items))
         }
-        "Map" if ty.args.len() == 2 => {
+        "Map" if args.len() == 2 => {
             let len = if depth >= 3 { 0 } else { rng.gen_usize(5) };
             let mut map = BTreeMap::new();
             for _ in 0..len {
-                let k = gen_value(rng, &ty.args[0], program, hints, depth + 1)?;
+                let k = gen_value(rng, &args[0], program, mod_idx, subst, hints, depth + 1)?;
                 let Some(key) = ValueKey::from_value(&k) else {
                     continue;
                 };
-                let v = gen_value(rng, &ty.args[1], program, hints, depth + 1)?;
+                let v = gen_value(rng, &args[1], program, mod_idx, subst, hints, depth + 1)?;
                 map.insert(key, v);
             }
             Some(Value::Map(map))
         }
         other => {
-            if let Some(st) = program.structs.get(other) {
+            if let Some((st_mod, st)) = program.resolve_type_struct(mod_idx, other) {
+                let st_subst = build_fuzz_subst(&st.type_params, args, mod_idx, subst);
                 let mut fields = BTreeMap::new();
                 for f in &st.fields {
-                    let fv = gen_value(rng, &f.ty, program, hints, depth + 1)?;
+                    let fv = gen_value(rng, &f.ty, program, st_mod, &st_subst, hints, depth + 1)?;
                     fields.insert(f.name.clone(), fv);
                 }
                 Some(Value::Struct {
                     name: st.name.clone(),
                     fields,
                 })
-            } else if let Some(en) = program.enums.get(other) {
+            } else if let Some((en_mod, en)) = program.resolve_type_enum(mod_idx, other) {
                 if en.variants.is_empty() {
                     return None;
                 }
+                let en_subst = build_fuzz_subst(&en.type_params, args, mod_idx, subst);
                 let idx = rng.gen_usize(en.variants.len());
                 let v = &en.variants[idx];
                 let kind = match &v.kind {
@@ -577,14 +719,30 @@ fn gen_value(
                     VariantKind::Tuple(tys) => {
                         let mut vals = Vec::with_capacity(tys.len());
                         for t in tys {
-                            vals.push(gen_value(rng, t, program, hints, depth + 1)?);
+                            vals.push(gen_value(
+                                rng,
+                                t,
+                                program,
+                                en_mod,
+                                &en_subst,
+                                hints,
+                                depth + 1,
+                            )?);
                         }
                         EnumVariantKind::Tuple(vals)
                     }
                     VariantKind::Struct(f_decls) => {
                         let mut f_map = BTreeMap::new();
                         for f in f_decls {
-                            let fv = gen_value(rng, &f.ty, program, hints, depth + 1)?;
+                            let fv = gen_value(
+                                rng,
+                                &f.ty,
+                                program,
+                                en_mod,
+                                &en_subst,
+                                hints,
+                                depth + 1,
+                            )?;
                             f_map.insert(f.name.clone(), fv);
                         }
                         EnumVariantKind::Struct(f_map)
@@ -602,14 +760,40 @@ fn gen_value(
     }
 }
 
+fn build_fuzz_subst(
+    type_params: &[String],
+    args: &[TypeExpr],
+    arg_mod_idx: usize,
+    outer_subst: &HashMap<String, (TypeExpr, usize)>,
+) -> HashMap<String, (TypeExpr, usize)> {
+    let mut map = HashMap::new();
+    for (tp, arg) in type_params.iter().zip(args.iter()) {
+        if let TypeExpr::Named {
+            name,
+            args: inner_args,
+            ..
+        } = arg
+            && inner_args.is_empty()
+            && let Some((concrete_ty, concrete_mod)) = outer_subst.get(name)
+        {
+            map.insert(tp.clone(), (concrete_ty.clone(), *concrete_mod));
+        } else {
+            map.insert(tp.clone(), (arg.clone(), arg_mod_idx));
+        }
+    }
+    map
+}
+
 fn gen_refined_value(
     rng: &mut SplitMix64,
     alias: &TypeAliasDecl,
     program: &Program,
+    alias_mod_idx: usize,
+    alias_subst: &HashMap<String, (TypeExpr, usize)>,
     hints: &[i64],
     depth: usize,
 ) -> Option<Value> {
-    let ty_expr = TypeExpr {
+    let ty_expr = TypeExpr::Named {
         name: alias.name.clone(),
         args: Vec::new(),
         span: alias.span,
@@ -638,8 +822,17 @@ fn gen_refined_value(
                         1 => Value::Int(raw_hi),
                         _ => Value::Int(rng.gen_i64_range(lo, raw_hi)),
                     };
-                    let mut vm = Vm::new_live(program);
-                    if vm.check_type_refinement(&ty_expr, &candidate, None).is_ok() {
+                    let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                    if vm
+                        .check_type_refinement_in_module(
+                            &ty_expr,
+                            &candidate,
+                            None,
+                            alias_mod_idx,
+                            alias_subst,
+                        )
+                        .is_ok()
+                    {
                         return Some(candidate);
                     }
                 }
@@ -647,42 +840,75 @@ fn gen_refined_value(
         }
 
         // Handle String(len ...) bounds directly
-        if alias.base.name == "String"
-            && let Some((min_l, max_l)) = extract_len_bounds(constraint)
+        if let TypeExpr::Named {
+            name: base_name,
+            args: base_args,
+            ..
+        } = &alias.base
         {
-            for _ in 0..32 {
-                let len = rng.gen_i64_range(min_l.max(0), max_l.max(min_l.max(0))) as usize;
-                let candidate = Value::String(gen_string_len(rng, len));
-                let mut vm = Vm::new_live(program);
-                if vm.check_type_refinement(&ty_expr, &candidate, None).is_ok() {
-                    return Some(candidate);
-                }
-            }
-        }
-
-        // Handle List(len ...) bounds directly
-        if alias.base.name == "List"
-            && alias.base.args.len() == 1
-            && let Some((min_l, max_l)) = extract_len_bounds(constraint)
-        {
-            for _ in 0..32 {
-                let len = rng.gen_i64_range(min_l.max(0), max_l.max(min_l.max(0)).min(24)) as usize;
-                let mut items = Vec::with_capacity(len);
-                let mut ok = true;
-                for _ in 0..len {
-                    if let Some(v) = gen_value(rng, &alias.base.args[0], program, hints, depth + 1)
+            if base_name == "String"
+                && let Some((min_l, max_l)) = extract_len_bounds(constraint)
+            {
+                for _ in 0..32 {
+                    let len = rng.gen_i64_range(min_l.max(0), max_l.max(min_l.max(0))) as usize;
+                    let candidate = Value::String(gen_string_len(rng, len));
+                    let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                    if vm
+                        .check_type_refinement_in_module(
+                            &ty_expr,
+                            &candidate,
+                            None,
+                            alias_mod_idx,
+                            alias_subst,
+                        )
+                        .is_ok()
                     {
-                        items.push(v);
-                    } else {
-                        ok = false;
-                        break;
+                        return Some(candidate);
                     }
                 }
-                if ok {
-                    let candidate = Value::List(items);
-                    let mut vm = Vm::new_live(program);
-                    if vm.check_type_refinement(&ty_expr, &candidate, None).is_ok() {
-                        return Some(candidate);
+            }
+
+            // Handle List(len ...) bounds directly
+            if base_name == "List"
+                && base_args.len() == 1
+                && let Some((min_l, max_l)) = extract_len_bounds(constraint)
+            {
+                for _ in 0..32 {
+                    let len =
+                        rng.gen_i64_range(min_l.max(0), max_l.max(min_l.max(0)).min(24)) as usize;
+                    let mut items = Vec::with_capacity(len);
+                    let mut ok = true;
+                    for _ in 0..len {
+                        if let Some(v) = gen_value(
+                            rng,
+                            &base_args[0],
+                            program,
+                            alias_mod_idx,
+                            alias_subst,
+                            hints,
+                            depth + 1,
+                        ) {
+                            items.push(v);
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let candidate = Value::List(items);
+                        let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+                        if vm
+                            .check_type_refinement_in_module(
+                                &ty_expr,
+                                &candidate,
+                                None,
+                                alias_mod_idx,
+                                alias_subst,
+                            )
+                            .is_ok()
+                        {
+                            return Some(candidate);
+                        }
                     }
                 }
             }
@@ -690,9 +916,26 @@ fn gen_refined_value(
     }
 
     for _ in 0..64 {
-        let candidate = gen_value(rng, &alias.base, program, hints, depth)?;
-        let mut vm = Vm::new_live(program);
-        if vm.check_type_refinement(&ty_expr, &candidate, None).is_ok() {
+        let candidate = gen_value(
+            rng,
+            &alias.base,
+            program,
+            alias_mod_idx,
+            alias_subst,
+            hints,
+            depth,
+        )?;
+        let mut vm = Vm::new_live_in_module(program, alias_mod_idx);
+        if vm
+            .check_type_refinement_in_module(
+                &ty_expr,
+                &candidate,
+                None,
+                alias_mod_idx,
+                alias_subst,
+            )
+            .is_ok()
+        {
             return Some(candidate);
         }
     }

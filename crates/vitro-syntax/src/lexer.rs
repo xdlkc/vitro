@@ -1,3 +1,4 @@
+use crate::ast::Comment;
 use crate::span::{LineIndex, Span};
 use crate::token::{Token, TokenKind};
 
@@ -9,11 +10,16 @@ pub struct SyntaxError {
 }
 
 pub fn lex(source: &str) -> Result<Vec<Token>, Vec<SyntaxError>> {
+    lex_with_comments(source).map(|(tokens, _)| tokens)
+}
+
+pub fn lex_with_comments(source: &str) -> Result<(Vec<Token>, Vec<Comment>), Vec<SyntaxError>> {
     let index = LineIndex::new(source);
     let bytes = source.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut tokens = Vec::new();
+    let mut comments = Vec::new();
     let mut errors = Vec::new();
 
     while i < len {
@@ -25,10 +31,16 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<SyntaxError>> {
 
         // Line comment
         if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            let start = i;
             i += 2;
             while i < len && bytes[i] != b'\n' {
                 i += 1;
             }
+            let raw = source[start..i].trim_end_matches('\r');
+            comments.push(Comment {
+                text: raw.to_string(),
+                span: index.span(start, start + raw.len()),
+            });
             continue;
         }
 
@@ -136,6 +148,8 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<SyntaxError>> {
             let word = &source[start..i];
             let kind = match word {
                 "module" => TokenKind::KwModule,
+                "import" => TokenKind::KwImport,
+                "pub" => TokenKind::KwPub,
                 "capability" => TokenKind::KwCapability,
                 "type" => TokenKind::KwType,
                 "struct" => TokenKind::KwStruct,
@@ -325,7 +339,7 @@ pub fn lex(source: &str) -> Result<Vec<Token>, Vec<SyntaxError>> {
     });
 
     if errors.is_empty() {
-        Ok(tokens)
+        Ok((tokens, comments))
     } else {
         Err(errors)
     }

@@ -14,7 +14,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 pub use vitro_check;
 pub use vitro_syntax;
 
-pub use emit::emit_rust;
+pub use emit::{emit_program_rust, emit_rust};
+use vitro_check::LoadedProgram;
 use vitro_syntax::Module;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -53,6 +54,18 @@ pub fn build_native_binary(
     output_path: &Path,
 ) -> Result<BuildReport, CodegenError> {
     let rust_src = emit_rust(module)?;
+    compile_rust_to_binary(&rust_src, output_path)
+}
+
+pub fn build_program_binary(
+    program: &LoadedProgram,
+    output_path: &Path,
+) -> Result<BuildReport, CodegenError> {
+    let rust_src = emit_program_rust(program)?;
+    compile_rust_to_binary(&rust_src, output_path)
+}
+
+fn compile_rust_to_binary(rust_src: &str, output_path: &Path) -> Result<BuildReport, CodegenError> {
     let emitted_rust_bytes = rust_src.len();
 
     if let Some(parent) = output_path.parent()
@@ -67,7 +80,7 @@ pub fn build_native_binary(
     }
 
     let tmp_path = unique_temp_rs_path();
-    fs::write(&tmp_path, &rust_src).map_err(|e| CodegenError {
+    fs::write(&tmp_path, rust_src).map_err(|e| CodegenError {
         message: format!(
             "failed to write temporary Rust source `{}`: {e}",
             tmp_path.display()
@@ -600,7 +613,7 @@ fn main() -> Result<Unit, String> effects [net.http, io.write] {{
             .expect("spawn server binary");
 
         let handle = thread::spawn(move || {
-            for _ in 0..50 {
+            for _ in 0..250 {
                 if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
                     stream
                         .write_all(b"GET /ping HTTP/1.1\r\nHost: localhost\r\n\r\n")
@@ -721,5 +734,362 @@ fn add(a: Int, b: Int) -> Int {
         let bin_path = unique_test_path("no_main");
         let err = build_native_binary(&module, &bin_path).expect_err("missing main must fail");
         assert!(err.message.contains("rustc compilation failed"));
+    }
+
+    struct TempDirGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn compiles_and_runs_generics_closures_and_list_string_builtins() {
+        let src = r#"
+module demo::v2_generics_closures
+
+struct Page<T> {
+  items: List<T>,
+  total: Int,
+}
+
+enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+
+type PairList<A, B> = List<Either<A, B>>
+
+fn identity<T>(x: T) -> T {
+  x
+}
+
+fn same<T>(a: T, b: T) -> Bool {
+  a == b
+}
+
+fn first_or<T>(xs: List<T>, fallback: T) -> T {
+  match xs.get(0) {
+    Some(v) => v,
+    None => fallback,
+  }
+}
+
+fn double(n: Int) -> Int {
+  n * 2
+}
+
+fn apply_twice(x: Int, f: Fn(Int) -> Int) -> Int {
+  f(f(x))
+}
+
+fn main() -> Result<Unit, String> effects [io.write] {
+  let a = identity(21)
+  assert(same(a, 21), "same generic eq")
+  let p = Page { items: [a, 5], total: 2 }
+  let empty_p: Page<Int> = Page { items: [], total: 0 }
+  let e1: Either<Int, String> = Either::Left(p.total + empty_p.total)
+  let e2: Either<Int, String> = Either::Right("ok")
+  let _pairs: PairList<Int, String> = [e1, e2]
+  let first = first_or(p.items, 0)
+
+  let prefix = "tag:"
+  let tagger: Fn(String) -> String = |s| prefix + s
+  let f_id = identity(tagger)
+  let tagged = f_id("hi")
+
+  let xs = [1, 2, 3, 4]
+  let mapped = xs.map(|n: Int| n + 1).map(double)
+  let filtered = mapped.filter(|n| n >= 6)
+  let sum = filtered.fold(0, |acc, item| acc + item)
+  let zero: Fn() -> Int = || 1
+  let applied = apply_twice(zero(), |v| v + 3)
+
+  let words = "a;b;c".replace(";", ",").split(",")
+  let joined = words.join("|")
+  let parsed = parse_int("42")?
+
+  io.println(
+    prefix + to_string(first) + ":" + tagged + ":" + to_string(sum) + ":" + to_string(applied)
+      + ":" + joined + ":" + to_string(parsed)
+  )
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "v2_generics_closures");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "tag:21:tag:hi:24:7:a|b|c:42"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_json_hash_env_and_task_builtins() {
+        let src = r#"
+module demo::v2_stdlib
+
+fn main() -> Result<Unit, String> effects [io.write, env.read, clock.sleep] {
+  let digest_abc = hash.sha256("abc")
+  assert(
+    digest_abc == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "sha256 abc vector"
+  )
+  let digest_empty = hash.sha256("")
+  assert(
+    digest_empty == "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "sha256 empty vector"
+  )
+
+  let raw = "{\"name\":\"alice\\n\",\"count\":42,\"ok\":true}"
+  let obj = json.parse_object(raw)?
+  let name_val = match json.get_str(raw, "name") {
+    Some(s) => s.trim(),
+    None => "missing",
+  }
+  let count_val = match json.get_int(raw, "count") {
+    Some(n) => n,
+    None => -1,
+  }
+  let missing_int = json.get_int(raw, "name")
+  assert(
+    match missing_int {
+      Some(_) => false,
+      None => true,
+    },
+    "get_int on string field returns None"
+  )
+  let ok_str = match obj["ok"] {
+    Some(v) => v,
+    None => "no",
+  }
+
+  task.sleep_ms(5)
+  let args = env.args()
+  assert(args.len() >= 1, "argv[0] exists")
+  let env_val = match env.get("VITRO_TEST_ENV_VAR") {
+    Some(v) => v,
+    None => "unset",
+  }
+
+  io.println(name_val + "|" + to_string(count_val) + "|" + ok_str + "|" + env_val)
+  Ok(())
+}
+"#;
+        let diags = check_source("v2_stdlib.vt", src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "vitro-check errors: {errors:?}");
+
+        let module = parse_module(src).expect("parse should succeed");
+        let bin_path = unique_test_path("v2_stdlib");
+        let _bin_guard = TempFileGuard {
+            path: bin_path.clone(),
+        };
+        build_native_binary(&module, &bin_path).expect("build stdlib binary");
+
+        let out = Command::new(&bin_path)
+            .env("VITRO_TEST_ENV_VAR", "hello_env")
+            .arg("--flag")
+            .output()
+            .expect("run stdlib binary");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "alice|42|true|hello_env"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_http_serve_binary() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::thread;
+
+        let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = probe.local_addr().expect("local addr").port();
+        drop(probe);
+
+        let src = format!(
+            r#"
+module demo::http_serve
+
+fn main() -> Result<Unit, String> effects [net.http, io.write] {{
+  let prefix = "served:"
+  let count = http.serve({port}, 2, |method, path| prefix + method + " " + path)?
+  io.println("handled=" + to_string(count))
+  Ok(())
+}}
+"#
+        );
+        let diags = check_source("http_serve.vt", &src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let module = parse_module(&src).expect("parse");
+        let bin_path = unique_test_path("http_serve");
+        let _bin_guard = TempFileGuard {
+            path: bin_path.clone(),
+        };
+        build_native_binary(&module, &bin_path).expect("build http.serve binary");
+
+        let child = Command::new(&bin_path)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn server binary");
+
+        let handle = thread::spawn(move || {
+            let mut responses = Vec::new();
+            for path in ["/alpha", "/beta"] {
+                let mut got = None;
+                for _ in 0..250 {
+                    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                        let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                        stream.write_all(req.as_bytes()).expect("write req");
+                        let mut buf = String::new();
+                        stream.read_to_string(&mut buf).expect("read resp");
+                        got = Some(buf);
+                        break;
+                    }
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                responses.push(got.expect("failed to connect to http.serve binary"));
+            }
+            responses
+        });
+
+        let resps = handle.join().expect("client thread");
+        let out = child.wait_with_output().expect("wait server");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(resps[0].ends_with("served:GET /alpha"), "resp0: {}", resps[0]);
+        assert!(resps[1].ends_with("served:GET /beta"), "resp1: {}", resps[1]);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "handled=2");
+    }
+
+    #[test]
+    fn compiles_and_runs_multi_file_loaded_program() {
+        let proj_dir = unique_test_path("multi_proj");
+        fs::create_dir_all(proj_dir.join("src")).expect("create src dir");
+        let _dir_guard = TempDirGuard {
+            path: proj_dir.clone(),
+        };
+
+        fs::write(
+            proj_dir.join("vitro.toml"),
+            "[package]\nname = \"multi_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+
+        fs::write(
+            proj_dir.join("src/models.vt"),
+            r#"module models
+
+pub type NonEmpty = String(len >= 1)
+
+pub struct Item<T> {
+  name: NonEmpty,
+  value: T,
+}
+
+pub enum Outcome<T> {
+  Ready(T),
+  Pending,
+}
+
+pub fn format_name(s: NonEmpty) -> String {
+  "[" + s + "]"
+}
+"#,
+        )
+        .expect("write models.vt");
+
+        fs::write(
+            proj_dir.join("src/ops.vt"),
+            r#"module ops
+
+import models::{Item, Outcome}
+
+pub fn wrap_ready<T>(name: String, value: T) -> Outcome<Item<T>> {
+  Outcome::Ready(Item { name: name, value: value })
+}
+
+pub fn bonus(n: Int) -> Int {
+  n + 10
+}
+"#,
+        )
+        .expect("write ops.vt");
+
+        fs::write(
+            proj_dir.join("src/main.vt"),
+            r#"module main
+
+import models
+import ops::*
+
+fn main() -> Result<Unit, String> effects [io.write] {
+  let out: models::Outcome<models::Item<Int>> = wrap_ready("widget", 5)
+  let val = match out {
+    models::Outcome::Ready(it) => models::format_name(it.name) + ":" + to_string(it.value),
+    models::Outcome::Pending => "pending",
+  }
+  let nums = [1, 2].map(bonus)
+  let total = nums.fold(0, |a, b| a + b)
+  io.println(val + ":" + to_string(total))
+  Ok(())
+}
+"#,
+        )
+        .expect("write main.vt");
+
+        let program = vitro_check::load_program(&proj_dir).expect("load_program should succeed");
+        let check_report = vitro_check::check_program(&program);
+        assert!(
+            check_report.is_ok() && check_report.diagnostics.is_empty(),
+            "check_program failed:\n{}",
+            check_report.to_human()
+        );
+
+        let rust_src = emit_program_rust(&program).expect("emit_program_rust should succeed");
+        let bin_path = unique_test_path("multi_proj_bin");
+        let _bin_guard = TempFileGuard {
+            path: bin_path.clone(),
+        };
+        let build_report = build_program_binary(&program, &bin_path)
+            .unwrap_or_else(|e| panic!("{e}\n\n{rust_src}"));
+        assert_eq!(build_report.output_path, bin_path);
+        assert_eq!(build_report.emitted_rust_bytes, rust_src.len());
+
+        let out = Command::new(&bin_path).output().expect("run multi binary");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "[widget]:5:23"
+        );
     }
 }

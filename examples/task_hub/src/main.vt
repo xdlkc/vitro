@@ -1,0 +1,39 @@
+module main
+
+import models::{Page, Task}
+import service::{format_summaries, paginate_priority, publish_priority_audit}
+import store::{audit_sink, parse_task}
+
+fn main() -> Result<Unit, String> effects [io.write, log.write] {
+  let t1 = parse_task(1, "{\"title\":\"Design multi-file modules\",\"priority\":5,\"status\":\"done\"}")?
+  let t2 = parse_task(2, "{\"title\":\"Polish docs\",\"priority\":2,\"status\":\"open\"}")?
+  let t3 = parse_task(3, "{\"title\":\"Ship native CLI\",\"priority\":4,\"status\":\"in_progress\"}")?
+  let tasks = [t1, t2, t3]
+  let page: Page<Task> = paginate_priority(tasks, 4, 1)
+  let summaries = format_summaries(page.items)
+  let summary_line = summaries.join(" | ")
+  let payload = json.object([json.pair("project", json.stringify_str("task_hub")), json.pair("total", json.stringify_int(page.total)), json.pair("page", json.stringify_int(page.page)), json.pair("items", json.stringify_str(summary_line))])
+  log.info("task_hub.summary", payload)
+  io.println(payload)
+  Ok(())
+}
+
+test "task_hub main and mocked priority audit succeed" {
+  match main() {
+    Ok(_) => {},
+    Err(e) => assert(false, e),
+  }
+  match parse_task(10, "{\"title\":\"Audit release\",\"priority\":5,\"status\":\"open\"}") {
+    Ok(t1) => {
+      mock audit_sink {
+        fn record(event: String, digest: String) -> Unit {
+          assert(event == "priority_sync", "event name")
+          assert(digest.len() == 64, "digest hex")
+        }
+      }
+      let count = publish_priority_audit([t1], 4)
+      assert(count == 1, "one task audited")
+    },
+    Err(e) => assert(false, e),
+  }
+}

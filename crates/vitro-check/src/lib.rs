@@ -1,9 +1,11 @@
 pub mod checker;
 pub mod diagnostic;
+pub mod project;
 pub mod query;
 pub mod types;
 
 pub use diagnostic::{CheckReport, Diagnostic, Fix, Severity};
+pub use project::{LoadedModule, LoadedProgram, Manifest, check_program, load_program};
 pub use query::{ImpactReport, QueryReport, SymbolEntry, query_impact, query_module};
 
 use vitro_syntax::parse_module;

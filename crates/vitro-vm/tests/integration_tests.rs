@@ -4,10 +4,12 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use vitro_check::{check_program, load_program};
 use vitro_syntax::parse_module;
 use vitro_vm::json::parse_json;
 use vitro_vm::{
-    RuntimeErrorKind, TestKind, Value, replay_trace, run_function, run_main, run_tests,
+    RuntimeErrorKind, TestKind, Value, replay_program_trace, replay_trace, run_function,
+    run_main, run_program_main, run_program_tests, run_tests,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -632,4 +634,361 @@ fn call_unmocked() -> Int effects [unmocked.ping] {
             .kind,
         RuntimeErrorKind::UnmockedCapability
     );
+}
+
+#[test]
+fn v2_closures_generics_list_string_json_sha256_env_task_and_parse_int() {
+    let src = r#"
+module app::v2_features
+
+struct Box<T> {
+  value: T,
+}
+
+enum Either<L, R> {
+  Left(L),
+  Right(R),
+}
+
+fn identity<T>(x: T) -> T {
+  x
+}
+
+fn double(n: Int) -> Int {
+  n * 2
+}
+
+fn apply_twice(x: Int, f: Fn(Int) -> Int) -> Int {
+  f(f(x))
+}
+
+fn make_adder(base: Int) -> Fn(Int) -> Int {
+  |x| base + x
+}
+
+fn main() -> Result<Int, String> effects [env.read, clock.sleep] {
+  let factor = 3
+  let zero: Fn() -> Int = || 10
+  let add_five = make_adder(5)
+  let b = Box { value: identity(4) }
+  let e: Either<Int, String> = Either::Left(b.value)
+  let base_num = match e {
+    Either::Left(n) => n,
+    Either::Right(s) => s.len(),
+  }
+
+  let nums = [1, 2, 3, 4]
+  let mapped = nums.map(|x: Int| x * factor).map(double)
+  let filtered = mapped.filter(|x| x >= 12)
+  let folded = filtered.fold(zero() + add_five(2), |acc, item| acc + item)
+
+  let words = "alpha;beta;gamma".replace(";", ",").split(",")
+  let joined = words.join("|")
+  assert(joined == "alpha|beta|gamma", "split/replace/join work")
+
+  let p_ok = parse_int("42")?
+  let p_err = match parse_int("not_a_number") {
+    Ok(_) => 0,
+    Err(_) => 1,
+  }
+
+  let raw = "{\"name\":\"alice\",\"count\":7,\"flag\":true,\"nested\":{\"k\":9}}"
+  let obj = json.parse_object(raw)?
+  assert(obj["name"] == Some("alice"), "json parse_object string")
+  assert(obj["count"] == Some("7"), "json parse_object int")
+  assert(obj["flag"] == Some("true"), "json parse_object bool")
+  assert(obj["nested"] == Some("{\"k\":9}"), "json parse_object nested")
+  assert(json.get_str(raw, "name") == Some("alice"), "json get_str")
+  assert(json.get_int(raw, "count") == Some(7), "json get_int")
+  assert(json.get_str(raw, "missing") == None, "json get_str missing")
+
+  let digest = hash.sha256("abc")
+  assert(
+    digest == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+    "sha256 FIPS 180-4 vector"
+  )
+
+  let args = env.args()
+  assert(args.len() >= 1, "env.args returns process args")
+  let _maybe_missing = env.get("VITRO_UNLIKELY_MISSING_ENV_VAR_XYZ")
+  task.sleep_ms(1)
+
+  Ok(apply_twice(folded, |n| n + 1) + p_ok + p_err + base_num)
+}
+"#;
+    let module = parse_module(src).expect("v2 features parse");
+    let report = run_main("v2_features.vt", &module).expect("v2 features run");
+    // mapped: [6, 12, 18, 24], filtered: [12, 18, 24] -> sum 54
+    // zero() + add_five(2) = 10 + 7 = 17 => folded = 71
+    // apply_twice(71, |n| n + 1) = 73; + p_ok(42) + p_err(1) + base_num(4) = 120
+    assert_eq!(report.return_value, Value::Result(Ok(Box::new(Value::Int(120)))));
+}
+
+#[test]
+fn http_serve_live_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let server_src = format!(
+        r#"
+module app::http_srv
+
+fn main() -> Result<Int, String> effects [net.http] {{
+  let prefix = "ok:"
+  http.serve({port}, 2, |method, path| prefix + method + " " + path)
+}}
+"#
+    );
+    let client1_src = format!(
+        r#"
+module app::cli1
+fn main() -> Result<String, String> effects [net.http] {{
+  http.get("http://127.0.0.1:{port}/hello")
+}}
+"#
+    );
+    let client2_src = format!(
+        r#"
+module app::cli2
+fn main() -> Result<String, String> effects [net.http] {{
+  http.get("http://127.0.0.1:{port}/status?x=1")
+}}
+"#
+    );
+
+    let srv_mod = parse_module(&server_src).unwrap();
+    let cli1_mod = parse_module(&client1_src).unwrap();
+    let cli2_mod = parse_module(&client2_src).unwrap();
+
+    let handle = thread::spawn(move || run_main("http_srv.vt", &srv_mod));
+    thread::sleep(Duration::from_millis(50));
+
+    let r1 = run_main("cli1.vt", &cli1_mod).expect("first http.get succeeds");
+    let r2 = run_main("cli2.vt", &cli2_mod).expect("second http.get succeeds");
+    let srv_rep = handle.join().unwrap().expect("http.serve finishes");
+
+    assert_eq!(
+        r1.return_value,
+        Value::Result(Ok(Box::new(Value::String("ok:GET /hello".into()))))
+    );
+    assert_eq!(
+        r2.return_value,
+        Value::Result(Ok(Box::new(Value::String("ok:GET /status?x=1".into()))))
+    );
+    assert_eq!(
+        srv_rep.return_value,
+        Value::Result(Ok(Box::new(Value::Int(2))))
+    );
+}
+
+#[test]
+fn multi_module_program_run_tests_mocks_closures_and_replay() {
+    let dir = unique_temp_dir("multi_mod");
+    let src_dir = dir.join("src");
+    let trace_dir = dir.join("traces");
+    fs::create_dir_all(&src_dir).unwrap();
+
+    let data_file = dir.join("payload.json");
+    fs::write(&data_file, "{\"user\":\"ada\",\"score\":10}").unwrap();
+    let data_path = data_file.to_string_lossy().replace('\\', "/");
+
+    fs::write(
+        dir.join("vitro.toml"),
+        "[package]\nname = \"multi_app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("models.vt"),
+        r#"module models
+
+pub type NonEmpty = String(len >= 1)
+
+pub struct Task<T> {
+  id: Int,
+  title: NonEmpty,
+  meta: T,
+}
+
+pub enum State {
+  Todo,
+  Done { points: Int },
+  Failed(String),
+}
+
+pub fn apply_list(xs: List<Int>, f: Fn(Int) -> Int) -> List<Int> {
+  xs.map(f)
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("store.vt"),
+        r#"module store
+
+import models::{Task, State}
+
+pub capability repo {
+  fn save(t: Task<String>) -> State effects [repo.write]
+}
+
+pub fn make_task(id: Int, title: String) -> Task<String> {
+  Task { id: id, title: title, meta: "ready" }
+}
+
+pub fn save_via_cap(t: Task<String>) -> State effects [repo.write] {
+  repo.save(t)
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        src_dir.join("main.vt"),
+        format!(
+            r#"module main
+
+import models
+import models::{{apply_list}}
+import store
+import store::*
+
+fn add_ten(n: Int) -> Int {{
+  n + 10
+}}
+
+mock repo {{
+  fn save(t: models::Task<String>) -> models::State {{
+    models::State::Done {{ points: t.id + t.title.len() }}
+  }}
+}}
+
+fn main() -> Int effects [repo.write, fs.read, env.read, io.write] {{
+  let t: models::Task<String> = models::Task {{ id: 2, title: "ship", meta: "v2" }}
+  let t2 = make_task(3, "ok")
+  let pts = match save_via_cap(t) {{
+    models::State::Todo => 0,
+    models::State::Done {{ points }} => points,
+    models::State::Failed(_) => -1,
+  }}
+  let direct = match store::repo.save(t2) {{
+    models::State::Done {{ points }} => points,
+    _ => 0,
+  }}
+  let bonus = apply_list([1, 2], add_ten).fold(0, |a, b| a + b)
+  let raw = match fs.read_text("{data_path}") {{
+    Ok(s) => s,
+    Err(_) => "{{}}",
+  }}
+  let score = match json.get_int(raw, "score") {{
+    Some(n) => n,
+    None => 0,
+  }}
+  let _missing = env.get("VITRO_TEST_MISSING_KEY")
+  io.println("pts=" + to_string(pts + direct + bonus + score))
+  pts + direct + bonus + score
+}}
+
+test "cross module inline mock and replay" {{
+  let raw = match fs.read_text("{data_path}") {{
+    Ok(s) => s,
+    Err(_) => "{{}}",
+  }}
+  let score = match json.get_int(raw, "score") {{
+    Some(n) => n,
+    None => 0,
+  }}
+  assert(score == 10, "read score from disk")
+  mock repo {{
+    fn save(t: models::Task<String>) -> models::State {{
+      models::State::Done {{ points: 100 }}
+    }}
+  }}
+  let t = make_task(1, "inline")
+  match save_via_cap(t) {{
+    models::State::Done {{ points }} => assert(points == 100, "inline mock overrides across modules"),
+    _ => assert(false, "expected Done"),
+  }}
+  io.println("multi-test-ok")
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    let loaded = load_program(&dir).expect("multi-module program loads");
+    let check_report = check_program(&loaded);
+    assert!(
+        check_report.is_ok() && check_report.diagnostics.is_empty(),
+        "expected 0 diagnostics, got:\n{}",
+        check_report.to_human()
+    );
+
+    // 1. run_program_main
+    let main_rep = run_program_main(&loaded).expect("run_program_main succeeds");
+    // pts: 2 + 4 = 6, direct: 3 + 2 = 5, bonus: (11 + 12) = 23, score: 10 => 44
+    assert_eq!(main_rep.return_value, Value::Int(44));
+    assert_eq!(main_rep.stdout, vec!["pts=44".to_string()]);
+
+    // 2. run_program_tests with trace_dir (runs unit tests + cross-module contract fuzzing on save_via_cap)
+    let test_rep = run_program_tests(&loaded, Some(&trace_dir));
+    assert!(test_rep.all_passed(), "{}", test_rep.to_human());
+    assert_eq!(test_rep.passed_count(), 2);
+    let unit_case = test_rep
+        .results
+        .iter()
+        .find(|r| r.name == "cross module inline mock and replay")
+        .expect("unit test result present");
+    assert!(test_rep
+        .results
+        .iter()
+        .any(|r| r.name == "contract_fuzz::store::save_via_cap" && r.passed));
+    let trace_json = unit_case
+        .trace_json
+        .as_ref()
+        .expect("trace_json stored when trace_dir provided");
+
+    // 3. Delete real file on disk and replay both test trace and main trace via replay_program_trace
+    fs::remove_file(&data_file).unwrap();
+    let replay_ok =
+        replay_program_trace(trace_json, &loaded).expect("replay_program_trace succeeds");
+    assert!(replay_ok.matched, "{}", replay_ok.to_human());
+    assert!(replay_ok.recorded_passed);
+    assert!(replay_ok.replayed_passed);
+    assert!(replay_ok.events_replayed >= 3);
+    assert_eq!(replay_ok.stdout, vec!["multi-test-ok".to_string()]);
+
+    let main_replay =
+        replay_program_trace(&main_rep.to_trace_json(), &loaded).expect("main trace replays");
+    assert!(main_replay.matched, "{}", main_replay.to_human());
+    assert_eq!(main_replay.replayed_outcome, "ok:44");
+
+    // 4. Divergence detection when entry source changes
+    let mut modified = loaded.clone();
+    let main_src_updated = modified.modules[0]
+        .source
+        .replace("multi-test-ok", "multi-test-changed");
+    modified.modules[0].module = parse_module(&main_src_updated).unwrap();
+    modified.modules[0].source = main_src_updated;
+    let replay_diff = replay_program_trace(trace_json, &modified).unwrap();
+    assert!(!replay_diff.matched);
+    assert!(replay_diff.mismatch_reason.is_some());
+
+    // 5. Cross-module refinement enforcement check
+    let mut bad_loaded = loaded.clone();
+    let bad_main = r#"module main
+import models
+import store::*
+fn main() -> Int {
+  let _t = make_task(1, "")
+  0
+}
+"#;
+    bad_loaded.modules[0].module = parse_module(bad_main).unwrap();
+    let err = run_program_main(&bad_loaded).unwrap_err();
+    assert_eq!(err.kind, RuntimeErrorKind::RefinementViolation);
+
+    let _ = fs::remove_dir_all(&dir);
 }

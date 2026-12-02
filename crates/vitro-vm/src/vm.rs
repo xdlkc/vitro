@@ -1,22 +1,39 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use vitro_check::LoadedProgram;
 use vitro_syntax::*;
 
 use crate::error::{RuntimeError, RuntimeErrorKind};
-use crate::json::json_escape;
+use crate::json::{json_escape, json_get_int, json_get_str, json_parse_object_map};
 use crate::report::CapabilityTraceEvent;
+use crate::stdlib::{is_builtin_cap_method, sha256_hex};
 use crate::value::{Binding, ClosureValue, EnumVariantKind, LogEntry, Value, ValueKey};
 
 const DEFAULT_MAX_STEPS: usize = 2_000_000;
 
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct MockKey {
+    pub origin_module: Option<usize>,
+    pub capability: String,
+    pub method: String,
+}
+
 #[derive(Debug, Clone)]
-pub struct Program {
+pub struct MockEntry {
+    pub func: FnDecl,
+    pub module_idx: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct ModuleEnv {
     pub file: String,
     pub module_name: String,
+    pub path: Vec<String>,
     pub type_aliases: HashMap<String, TypeAliasDecl>,
     pub structs: HashMap<String, StructDecl>,
     pub enums: HashMap<String, EnumDecl>,
@@ -24,10 +41,12 @@ pub struct Program {
     pub functions: HashMap<String, FnDecl>,
     pub tests: Vec<TestDecl>,
     pub module_mocks: HashMap<(String, String), FnDecl>,
+    pub imported_modules: HashMap<String, usize>,
+    pub imported_items: HashMap<String, (usize, String)>,
 }
 
-impl Program {
-    pub fn from_module(file: impl Into<String>, module: &Module) -> Self {
+impl ModuleEnv {
+    fn from_ast(file: impl Into<String>, module: &Module) -> Self {
         let mut type_aliases = HashMap::new();
         let mut structs = HashMap::new();
         let mut enums = HashMap::new();
@@ -38,6 +57,7 @@ impl Program {
 
         for item in &module.items {
             match item {
+                Item::Import(_) => {}
                 Item::TypeAlias(t) => {
                     type_aliases.insert(t.name.clone(), t.clone());
                 }
@@ -58,7 +78,8 @@ impl Program {
                 }
                 Item::Mock(m) => {
                     for method in &m.methods {
-                        module_mocks.insert((m.capability.clone(), method.name.clone()), method.clone());
+                        module_mocks
+                            .insert((m.capability.clone(), method.name.clone()), method.clone());
                     }
                 }
             }
@@ -67,6 +88,7 @@ impl Program {
         Self {
             file: file.into(),
             module_name: module.path.join("::"),
+            path: module.path.clone(),
             type_aliases,
             structs,
             enums,
@@ -74,8 +96,522 @@ impl Program {
             functions,
             tests,
             module_mocks,
+            imported_modules: HashMap::new(),
+            imported_items: HashMap::new(),
         }
     }
+
+    fn public_item_names(&self, ast: &Module) -> Vec<String> {
+        let mut names = Vec::new();
+        for item in &ast.items {
+            match item {
+                Item::Capability(c) if c.is_pub => names.push(c.name.clone()),
+                Item::TypeAlias(t) if t.is_pub => names.push(t.name.clone()),
+                Item::Struct(s) if s.is_pub => names.push(s.name.clone()),
+                Item::Enum(e) if e.is_pub => names.push(e.name.clone()),
+                Item::Function(f) if f.is_pub => names.push(f.name.clone()),
+                _ => {}
+            }
+        }
+        names
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Program {
+    pub file: String,
+    pub module_name: String,
+    pub type_aliases: HashMap<String, TypeAliasDecl>,
+    pub structs: HashMap<String, StructDecl>,
+    pub enums: HashMap<String, EnumDecl>,
+    pub capabilities: HashMap<String, CapabilityDecl>,
+    pub functions: HashMap<String, FnDecl>,
+    pub tests: Vec<TestDecl>,
+    pub module_mocks: HashMap<(String, String), FnDecl>,
+    pub modules: Vec<ModuleEnv>,
+    pub entry_module_idx: usize,
+    pub deps: Vec<Vec<usize>>,
+    pub resolved_mocks: HashMap<MockKey, MockEntry>,
+}
+
+impl Program {
+    pub fn from_module(file: impl Into<String>, module: &Module) -> Self {
+        let file_str = file.into();
+        let env = ModuleEnv::from_ast(file_str.clone(), module);
+        let mut resolved_mocks = HashMap::new();
+        for item in &module.items {
+            if let Item::Mock(m) = item {
+                for method in &m.methods {
+                    let key = make_mock_key(
+                        std::slice::from_ref(&env),
+                        0,
+                        &m.capability,
+                        &method.name,
+                    );
+                    resolved_mocks.insert(
+                        key,
+                        MockEntry {
+                            func: method.clone(),
+                            module_idx: 0,
+                        },
+                    );
+                }
+            }
+        }
+
+        Self {
+            file: file_str,
+            module_name: env.module_name.clone(),
+            type_aliases: env.type_aliases.clone(),
+            structs: env.structs.clone(),
+            enums: env.enums.clone(),
+            capabilities: env.capabilities.clone(),
+            functions: env.functions.clone(),
+            tests: env.tests.clone(),
+            module_mocks: env.module_mocks.clone(),
+            modules: vec![env],
+            entry_module_idx: 0,
+            deps: vec![Vec::new()],
+            resolved_mocks,
+        }
+    }
+
+    pub fn from_loaded_program(loaded: &LoadedProgram) -> Self {
+        if loaded.modules.is_empty() {
+            return Self {
+                file: "<empty>".to_string(),
+                module_name: String::new(),
+                type_aliases: HashMap::new(),
+                structs: HashMap::new(),
+                enums: HashMap::new(),
+                capabilities: HashMap::new(),
+                functions: HashMap::new(),
+                tests: Vec::new(),
+                module_mocks: HashMap::new(),
+                modules: Vec::new(),
+                entry_module_idx: 0,
+                deps: Vec::new(),
+                resolved_mocks: HashMap::new(),
+            };
+        }
+
+        let entry_idx = loaded
+            .modules
+            .iter()
+            .position(|m| m.path == loaded.entry_module)
+            .unwrap_or(0);
+
+        let mut modules: Vec<ModuleEnv> = loaded
+            .modules
+            .iter()
+            .map(|lm| ModuleEnv::from_ast(lm.file.clone(), &lm.module))
+            .collect();
+
+        let n = modules.len();
+        let mut deps = vec![Vec::new(); n];
+
+        for (idx, lm) in loaded.modules.iter().enumerate() {
+            for item in &lm.module.items {
+                let Item::Import(imp) = item else {
+                    continue;
+                };
+                let Some(target_idx) = resolve_loaded_import_index(loaded, idx, &imp.path) else {
+                    continue;
+                };
+                deps[idx].push(target_idx);
+                match &imp.items {
+                    ImportItems::Module => {
+                        let full = imp.path.join("::");
+                        modules[idx].imported_modules.insert(full, target_idx);
+                        if let Some(short) = imp.path.last() {
+                            modules[idx]
+                                .imported_modules
+                                .insert(short.clone(), target_idx);
+                        }
+                    }
+                    ImportItems::All => {
+                        let pub_names = modules[target_idx].public_item_names(&loaded.modules[target_idx].module);
+                        for name in pub_names {
+                            modules[idx]
+                                .imported_items
+                                .insert(name.clone(), (target_idx, name));
+                        }
+                    }
+                    ImportItems::Named(names) => {
+                        for name in names {
+                            modules[idx]
+                                .imported_items
+                                .insert(name.clone(), (target_idx, name.clone()));
+                        }
+                    }
+                }
+            }
+        }
+
+        let order = topo_order(n, &deps);
+        let mut resolved_mocks = HashMap::new();
+        for &mod_idx in &order {
+            for item in &loaded.modules[mod_idx].module.items {
+                if let Item::Mock(m) = item {
+                    for method in &m.methods {
+                        let key = make_mock_key(&modules, mod_idx, &m.capability, &method.name);
+                        resolved_mocks.insert(
+                            key,
+                            MockEntry {
+                                func: method.clone(),
+                                module_idx: mod_idx,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let entry = &modules[entry_idx];
+        Self {
+            file: entry.file.clone(),
+            module_name: entry.module_name.clone(),
+            type_aliases: entry.type_aliases.clone(),
+            structs: entry.structs.clone(),
+            enums: entry.enums.clone(),
+            capabilities: entry.capabilities.clone(),
+            functions: entry.functions.clone(),
+            tests: entry.tests.clone(),
+            module_mocks: entry.module_mocks.clone(),
+            modules,
+            entry_module_idx: entry_idx,
+            deps,
+            resolved_mocks,
+        }
+    }
+
+    pub fn mocks_for_module(&self, target_mod_idx: usize) -> HashMap<MockKey, MockEntry> {
+        let n = self.modules.len();
+        if n == 0 || target_mod_idx >= n {
+            return HashMap::new();
+        }
+        let mut order = topo_order(n, &self.deps);
+        order.retain(|&idx| idx != target_mod_idx);
+        order.push(target_mod_idx);
+
+        let mut mocks = HashMap::new();
+        for mod_idx in order {
+            let m_env = &self.modules[mod_idx];
+            for ((cap, method_name), fn_decl) in &m_env.module_mocks {
+                let key = make_mock_key(&self.modules, mod_idx, cap, method_name);
+                mocks.insert(
+                    key,
+                    MockEntry {
+                        func: fn_decl.clone(),
+                        module_idx: mod_idx,
+                    },
+                );
+            }
+        }
+        mocks
+    }
+
+    pub fn resolve_function(&self, mod_idx: usize, name: &str) -> Option<(usize, &FnDecl)> {
+        let m = self.modules.get(mod_idx)?;
+        if let Some(f) = m.functions.get(name) {
+            return Some((mod_idx, f));
+        }
+        if let Some(&(target_idx, ref orig_name)) = m.imported_items.get(name)
+            && let Some(f) = self.modules.get(target_idx)?.functions.get(orig_name)
+        {
+            return Some((target_idx, f));
+        }
+        None
+    }
+
+    pub fn resolve_qualified_function(
+        &self,
+        mod_idx: usize,
+        segments: &[String],
+    ) -> Option<(usize, &FnDecl)> {
+        if segments.len() < 2 {
+            return None;
+        }
+        let m = self.modules.get(mod_idx)?;
+        let mod_key = segments[..segments.len() - 1].join("::");
+        let item_name = segments.last()?;
+        let &target_idx = m.imported_modules.get(&mod_key)?;
+        let f = self.modules.get(target_idx)?.functions.get(item_name)?;
+        Some((target_idx, f))
+    }
+
+    pub fn resolve_struct(&self, mod_idx: usize, path: &[String]) -> Option<(usize, &StructDecl)> {
+        let m = self.modules.get(mod_idx)?;
+        if path.len() == 1 {
+            let name = &path[0];
+            if let Some(st) = m.structs.get(name) {
+                return Some((mod_idx, st));
+            }
+            if let Some(&(target_idx, ref orig_name)) = m.imported_items.get(name)
+                && let Some(st) = self.modules.get(target_idx)?.structs.get(orig_name)
+            {
+                return Some((target_idx, st));
+            }
+            return None;
+        }
+        if path.len() >= 2 {
+            let mod_key = path[..path.len() - 1].join("::");
+            let item_name = path.last()?;
+            let &target_idx = m.imported_modules.get(&mod_key)?;
+            let st = self.modules.get(target_idx)?.structs.get(item_name)?;
+            return Some((target_idx, st));
+        }
+        None
+    }
+
+    pub fn resolve_enum(&self, mod_idx: usize, path: &[String]) -> Option<(usize, &EnumDecl)> {
+        let m = self.modules.get(mod_idx)?;
+        if path.len() == 1 {
+            let name = &path[0];
+            if let Some(en) = m.enums.get(name) {
+                return Some((mod_idx, en));
+            }
+            if let Some(&(target_idx, ref orig_name)) = m.imported_items.get(name)
+                && let Some(en) = self.modules.get(target_idx)?.enums.get(orig_name)
+            {
+                return Some((target_idx, en));
+            }
+            return None;
+        }
+        if path.len() >= 2 {
+            let mod_key = path[..path.len() - 1].join("::");
+            let item_name = path.last()?;
+            let &target_idx = m.imported_modules.get(&mod_key)?;
+            let en = self.modules.get(target_idx)?.enums.get(item_name)?;
+            return Some((target_idx, en));
+        }
+        None
+    }
+
+    pub fn resolve_type_alias(
+        &self,
+        mod_idx: usize,
+        name: &str,
+    ) -> Option<(usize, &TypeAliasDecl)> {
+        let m = self.modules.get(mod_idx)?;
+        if let Some(pos) = name.rfind("::") {
+            let mod_key = &name[..pos];
+            let item_name = &name[pos + 2..];
+            let &target_idx = m.imported_modules.get(mod_key)?;
+            let alias = self.modules.get(target_idx)?.type_aliases.get(item_name)?;
+            return Some((target_idx, alias));
+        }
+        if let Some(alias) = m.type_aliases.get(name) {
+            return Some((mod_idx, alias));
+        }
+        if let Some(&(target_idx, ref orig_name)) = m.imported_items.get(name)
+            && let Some(alias) = self.modules.get(target_idx)?.type_aliases.get(orig_name)
+        {
+            return Some((target_idx, alias));
+        }
+        None
+    }
+
+    pub fn resolve_type_struct(&self, mod_idx: usize, name: &str) -> Option<(usize, &StructDecl)> {
+        let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+        self.resolve_struct(mod_idx, &segs)
+    }
+
+    pub fn resolve_type_enum(&self, mod_idx: usize, name: &str) -> Option<(usize, &EnumDecl)> {
+        let segs: Vec<String> = name.split("::").map(str::to_string).collect();
+        self.resolve_enum(mod_idx, &segs)
+    }
+
+    pub fn resolve_capability_key(&self, mod_idx: usize, cap_name: &str, method: &str) -> MockKey {
+        make_mock_key(&self.modules, mod_idx, cap_name, method)
+    }
+}
+
+fn make_mock_key(modules: &[ModuleEnv], mod_idx: usize, cap_name: &str, method: &str) -> MockKey {
+    if is_builtin_cap_method(cap_name, method) {
+        return MockKey {
+            origin_module: None,
+            capability: cap_name.to_string(),
+            method: method.to_string(),
+        };
+    }
+    if let Some(m) = modules.get(mod_idx) {
+        if m.capabilities.contains_key(cap_name) {
+            return MockKey {
+                origin_module: Some(mod_idx),
+                capability: cap_name.to_string(),
+                method: method.to_string(),
+            };
+        }
+        if let Some(&(target_idx, ref orig_name)) = m.imported_items.get(cap_name)
+            && modules
+                .get(target_idx)
+                .is_some_and(|tm| tm.capabilities.contains_key(orig_name))
+        {
+            return MockKey {
+                origin_module: Some(target_idx),
+                capability: orig_name.clone(),
+                method: method.to_string(),
+            };
+        }
+    }
+    MockKey {
+        origin_module: None,
+        capability: cap_name.to_string(),
+        method: method.to_string(),
+    }
+}
+
+fn topo_order(n: usize, deps: &[Vec<usize>]) -> Vec<usize> {
+    let mut visited = vec![false; n];
+    let mut order = Vec::with_capacity(n);
+    fn dfs(u: usize, deps: &[Vec<usize>], visited: &mut [bool], order: &mut Vec<usize>) {
+        if visited[u] {
+            return;
+        }
+        visited[u] = true;
+        for &v in &deps[u] {
+            dfs(v, deps, visited, order);
+        }
+        order.push(u);
+    }
+    for i in 0..n {
+        dfs(i, deps, &mut visited, &mut order);
+    }
+    order
+}
+
+fn resolve_loaded_import_index(
+    program: &LoadedProgram,
+    importer_idx: usize,
+    import_path: &[String],
+) -> Option<usize> {
+    if import_path.is_empty() {
+        return None;
+    }
+
+    let mut roots = Vec::new();
+    if program.manifest.is_some() {
+        let src_dir = program.root_dir.join("src");
+        if src_dir.is_dir() {
+            roots.push(src_dir);
+        }
+    }
+    if let Some(entry) = program.modules.first() {
+        let entry_path = Path::new(&entry.file);
+        if let Some(parent) = entry_path.parent()
+            && !parent.as_os_str().is_empty()
+            && !roots.iter().any(|r| same_dir(r, parent))
+        {
+            roots.push(parent.to_path_buf());
+        }
+    }
+    if !roots.iter().any(|r| same_dir(r, &program.root_dir)) {
+        roots.push(program.root_dir.clone());
+    }
+
+    let importer_dir = program
+        .modules
+        .get(importer_idx)
+        .and_then(|m| Path::new(&m.file).parent())
+        .filter(|p| !p.as_os_str().is_empty());
+    if let Some(cur) = importer_dir
+        && !roots.iter().any(|r| same_dir(r, cur))
+    {
+        roots.push(cur.to_path_buf());
+    }
+
+    let entry_prefix = program.entry_module.first().map(String::as_str);
+    let mut candidate_slices: Vec<&[String]> = vec![import_path];
+    if let Some(m) = program.manifest.as_ref()
+        && import_path.len() > 1
+        && import_path[0] == m.name
+    {
+        candidate_slices.push(&import_path[1..]);
+    }
+    if let Some(prefix) = entry_prefix
+        && import_path.len() > 1
+        && import_path[0] == prefix
+        && program.manifest.as_ref().is_none_or(|m| m.name != prefix)
+    {
+        candidate_slices.push(&import_path[1..]);
+    }
+
+    for slice in candidate_slices {
+        for root in &roots {
+            if let Some(found) = check_slice_under_root(root, slice) {
+                let target_canon = canonical_or_raw(&found);
+                if let Some(idx) = program
+                    .modules
+                    .iter()
+                    .position(|m| canonical_or_raw(Path::new(&m.file)) == target_canon)
+                {
+                    return Some(idx);
+                }
+            }
+        }
+    }
+
+    if let Some(idx) = program.modules.iter().position(|m| m.path == import_path) {
+        return Some(idx);
+    }
+    if let Some(manifest) = &program.manifest
+        && import_path.len() > 1
+        && import_path[0] == manifest.name
+        && let Some(idx) = program
+            .modules
+            .iter()
+            .position(|m| m.path == import_path[1..])
+    {
+        return Some(idx);
+    }
+    if let Some(prefix) = entry_prefix
+        && import_path.len() > 1
+        && import_path[0] == prefix
+        && let Some(idx) = program
+            .modules
+            .iter()
+            .position(|m| m.path == import_path[1..])
+    {
+        return Some(idx);
+    }
+    None
+}
+
+fn check_slice_under_root(root: &Path, segments: &[String]) -> Option<PathBuf> {
+    if segments.is_empty() {
+        return None;
+    }
+    let mut file_candidate = root.to_path_buf();
+    for (idx, seg) in segments.iter().enumerate() {
+        if idx + 1 == segments.len() {
+            file_candidate.push(format!("{seg}.vt"));
+        } else {
+            file_candidate.push(seg);
+        }
+    }
+    if file_candidate.is_file() {
+        return Some(file_candidate);
+    }
+
+    let mut mod_candidate = root.to_path_buf();
+    for seg in segments {
+        mod_candidate.push(seg);
+    }
+    mod_candidate.push("mod.vt");
+    if mod_candidate.is_file() {
+        return Some(mod_candidate);
+    }
+
+    None
+}
+
+fn canonical_or_raw(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    canonical_or_raw(a) == canonical_or_raw(b)
 }
 
 #[derive(Debug, Clone)]
@@ -96,7 +632,8 @@ enum Flow {
 
 pub struct Vm<'a> {
     pub program: &'a Program,
-    pub mocks: HashMap<(String, String), FnDecl>,
+    pub current_module_idx: usize,
+    pub mocks: HashMap<MockKey, MockEntry>,
     pub mode: HostMode,
     pub stdout: Vec<String>,
     pub logs: Vec<LogEntry>,
@@ -107,9 +644,14 @@ pub struct Vm<'a> {
 
 impl<'a> Vm<'a> {
     pub fn new_live(program: &'a Program) -> Self {
+        Self::new_live_in_module(program, program.entry_module_idx)
+    }
+
+    pub fn new_live_in_module(program: &'a Program, mod_idx: usize) -> Self {
         Self {
             program,
-            mocks: program.module_mocks.clone(),
+            current_module_idx: mod_idx,
+            mocks: program.mocks_for_module(mod_idx),
             mode: HostMode::Live,
             stdout: Vec::new(),
             logs: Vec::new(),
@@ -120,9 +662,18 @@ impl<'a> Vm<'a> {
     }
 
     pub fn new_replay(program: &'a Program, events: Vec<CapabilityTraceEvent>) -> Self {
+        Self::new_replay_in_module(program, program.entry_module_idx, events)
+    }
+
+    pub fn new_replay_in_module(
+        program: &'a Program,
+        mod_idx: usize,
+        events: Vec<CapabilityTraceEvent>,
+    ) -> Self {
         Self {
             program,
-            mocks: program.module_mocks.clone(),
+            current_module_idx: mod_idx,
+            mocks: program.mocks_for_module(mod_idx),
             mode: HostMode::Replay { events, cursor: 0 },
             stdout: Vec::new(),
             logs: Vec::new(),
@@ -164,8 +715,20 @@ impl<'a> Vm<'a> {
     }
 
     pub fn run_test(&mut self, test: &TestDecl) -> Result<Value, RuntimeError> {
+        self.run_test_in_module(self.current_module_idx, test)
+    }
+
+    pub fn run_test_in_module(
+        &mut self,
+        mod_idx: usize,
+        test: &TestDecl,
+    ) -> Result<Value, RuntimeError> {
+        let prev_mod = self.current_module_idx;
+        self.current_module_idx = mod_idx;
         let mut scopes = vec![BTreeMap::new()];
-        let (val, flow) = self.eval_block(&test.body, &mut scopes)?;
+        let res = self.eval_block(&test.body, &mut scopes);
+        self.current_module_idx = prev_mod;
+        let (val, flow) = res?;
         match flow {
             Flow::None => Ok(val),
             Flow::Return(v) => Ok(*v),
@@ -178,17 +741,43 @@ impl<'a> Vm<'a> {
     }
 
     pub fn call_function(&mut self, name: &str, args: Vec<Value>) -> Result<Value, RuntimeError> {
-        let func = self.program.functions.get(name).cloned().ok_or_else(|| {
-            RuntimeError::new(
-                RuntimeErrorKind::UndefinedSymbol,
-                format!("undefined function `{name}`"),
-            )
-        })?;
-        self.invoke_fn_decl(&func, args, None)
+        self.invoke_module_fn(self.current_module_idx, name, args, None)
+    }
+
+    pub fn invoke_module_fn(
+        &mut self,
+        mod_idx: usize,
+        name: &str,
+        args: Vec<Value>,
+        call_span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
+        let func = self
+            .program
+            .modules
+            .get(mod_idx)
+            .and_then(|m| m.functions.get(name))
+            .cloned()
+            .ok_or_else(|| {
+                RuntimeError::new(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("undefined function `{name}`"),
+                )
+            })?;
+        self.invoke_fn_decl_in_module(mod_idx, &func, args, call_span)
     }
 
     pub fn invoke_fn_decl(
         &mut self,
+        func: &FnDecl,
+        args: Vec<Value>,
+        call_span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
+        self.invoke_fn_decl_in_module(self.current_module_idx, func, args, call_span)
+    }
+
+    pub fn invoke_fn_decl_in_module(
+        &mut self,
+        mod_idx: usize,
         func: &FnDecl,
         args: Vec<Value>,
         call_span: Option<Span>,
@@ -206,9 +795,32 @@ impl<'a> Vm<'a> {
             });
         }
 
+        let prev_mod = self.current_module_idx;
+        self.current_module_idx = mod_idx;
+        let res = self.invoke_fn_decl_inner(mod_idx, func, args, call_span);
+        self.current_module_idx = prev_mod;
+        res
+    }
+
+    fn invoke_fn_decl_inner(
+        &mut self,
+        mod_idx: usize,
+        func: &FnDecl,
+        args: Vec<Value>,
+        call_span: Option<Span>,
+    ) -> Result<Value, RuntimeError> {
         let mut param_scope = BTreeMap::new();
+        let empty_subst = HashMap::new();
         for (param, val) in func.params.iter().zip(args) {
-            self.check_type_refinement(&param.ty, &val, call_span.or(Some(param.span)))?;
+            if func.type_params.is_empty() {
+                self.check_type_refinement_in_module(
+                    &param.ty,
+                    &val,
+                    call_span.or(Some(param.span)),
+                    mod_idx,
+                    &empty_subst,
+                )?;
+            }
             param_scope.insert(
                 param.name.clone(),
                 Binding {
@@ -258,8 +870,16 @@ impl<'a> Vm<'a> {
             }
         };
 
-        if let Some(ret_ty) = &func.return_type {
-            self.check_type_refinement(ret_ty, &ret_val, Some(func.span))?;
+        if func.type_params.is_empty()
+            && let Some(ret_ty) = &func.return_type
+        {
+            self.check_type_refinement_in_module(
+                ret_ty,
+                &ret_val,
+                Some(func.span),
+                mod_idx,
+                &empty_subst,
+            )?;
         }
 
         self.check_ensures(&func.name, &func.ensures, &ret_val, &mut scopes)?;
@@ -272,15 +892,35 @@ impl<'a> Vm<'a> {
         func: &FnDecl,
         args: &[Value],
     ) -> Result<bool, RuntimeError> {
+        self.check_requires_only_in_module(self.current_module_idx, func, args)
+    }
+
+    pub fn check_requires_only_in_module(
+        &mut self,
+        mod_idx: usize,
+        func: &FnDecl,
+        args: &[Value],
+    ) -> Result<bool, RuntimeError> {
         if args.len() != func.params.len() {
             return Ok(false);
         }
+        let prev_mod = self.current_module_idx;
+        self.current_module_idx = mod_idx;
+
+        let empty_subst = HashMap::new();
         let mut param_scope = BTreeMap::new();
         for (param, val) in func.params.iter().zip(args.iter()) {
             if self
-                .check_type_refinement(&param.ty, val, Some(param.span))
+                .check_type_refinement_in_module(
+                    &param.ty,
+                    val,
+                    Some(param.span),
+                    mod_idx,
+                    &empty_subst,
+                )
                 .is_err()
             {
+                self.current_module_idx = prev_mod;
                 return Ok(false);
             }
             param_scope.insert(
@@ -293,10 +933,15 @@ impl<'a> Vm<'a> {
         }
         let mut scopes = vec![param_scope];
         for req in &func.requires {
-            match self.eval_expr_value(req, &mut scopes)? {
-                Value::Bool(true) => {}
-                Value::Bool(false) => return Ok(false),
-                other => {
+            let eval_res = self.eval_expr_value(req, &mut scopes);
+            match eval_res {
+                Ok(Value::Bool(true)) => {}
+                Ok(Value::Bool(false)) => {
+                    self.current_module_idx = prev_mod;
+                    return Ok(false);
+                }
+                Ok(other) => {
+                    self.current_module_idx = prev_mod;
                     return Err(RuntimeError::with_span(
                         RuntimeErrorKind::TypeError,
                         format!(
@@ -306,8 +951,13 @@ impl<'a> Vm<'a> {
                         req.span,
                     ));
                 }
+                Err(e) => {
+                    self.current_module_idx = prev_mod;
+                    return Err(e);
+                }
             }
         }
+        self.current_module_idx = prev_mod;
         Ok(true)
     }
 
@@ -333,7 +983,7 @@ impl<'a> Vm<'a> {
                     }
                     let mut ensure_scope = BTreeMap::new();
                     ensure_scope.insert(
-                        params[0].clone(),
+                        params[0].name.clone(),
                         Binding {
                             value: ret_val.clone(),
                             mutable: false,
@@ -379,67 +1029,134 @@ impl<'a> Vm<'a> {
         val: &Value,
         span: Option<Span>,
     ) -> Result<(), RuntimeError> {
-        if let Some(alias) = self.program.type_aliases.get(&ty_expr.name).cloned() {
-            self.check_type_refinement(&alias.base, val, span)?;
+        let subst = HashMap::new();
+        self.check_type_refinement_in_module(ty_expr, val, span, self.current_module_idx, &subst)
+    }
+
+    pub fn check_type_refinement_in_module(
+        &mut self,
+        ty_expr: &TypeExpr,
+        val: &Value,
+        span: Option<Span>,
+        mod_idx: usize,
+        subst: &HashMap<String, (TypeExpr, usize)>,
+    ) -> Result<(), RuntimeError> {
+        let TypeExpr::Named { name, args, .. } = ty_expr else {
+            return Ok(());
+        };
+
+        if args.is_empty()
+            && let Some((concrete_ty, concrete_mod_idx)) = subst.get(name)
+        {
+            let empty = HashMap::new();
+            return self.check_type_refinement_in_module(
+                concrete_ty,
+                val,
+                span,
+                *concrete_mod_idx,
+                &empty,
+            );
+        }
+
+        if let Some((alias_mod_idx, alias)) = self
+            .program
+            .resolve_type_alias(mod_idx, name)
+            .map(|(i, a)| (i, a.clone()))
+        {
+            let alias_subst = build_type_subst(&alias.type_params, args, mod_idx, subst);
+            self.check_type_refinement_in_module(
+                &alias.base,
+                val,
+                span,
+                alias_mod_idx,
+                &alias_subst,
+            )?;
             if let Some(constraint) = &alias.constraint {
-                self.check_constraint(&alias.name, constraint, val, span)?;
+                self.check_constraint(&alias.name, constraint, val, span, alias_mod_idx)?;
             }
             return Ok(());
         }
 
-        match ty_expr.name.as_str() {
-            "Option" if ty_expr.args.len() == 1 => {
+        match name.as_str() {
+            "Option" if args.len() == 1 => {
                 if let Value::Option(Some(inner)) = val {
-                    self.check_type_refinement(&ty_expr.args[0], inner, span)?;
+                    self.check_type_refinement_in_module(&args[0], inner, span, mod_idx, subst)?;
                 }
             }
-            "Result" if ty_expr.args.len() == 2 => match val {
+            "Result" if args.len() == 2 => match val {
                 Value::Result(Ok(inner)) => {
-                    self.check_type_refinement(&ty_expr.args[0], inner, span)?;
+                    self.check_type_refinement_in_module(&args[0], inner, span, mod_idx, subst)?;
                 }
                 Value::Result(Err(inner)) => {
-                    self.check_type_refinement(&ty_expr.args[1], inner, span)?;
+                    self.check_type_refinement_in_module(&args[1], inner, span, mod_idx, subst)?;
                 }
                 _ => {}
             },
-            "List" if ty_expr.args.len() == 1 => {
+            "List" if args.len() == 1 => {
                 if let Value::List(items) = val {
                     for item in items {
-                        self.check_type_refinement(&ty_expr.args[0], item, span)?;
+                        self.check_type_refinement_in_module(
+                            &args[0], item, span, mod_idx, subst,
+                        )?;
                     }
                 }
             }
-            "Map" if ty_expr.args.len() == 2 => {
+            "Map" if args.len() == 2 => {
                 if let Value::Map(entries) = val {
                     for (k, v) in entries {
-                        self.check_type_refinement(&ty_expr.args[0], &k.to_value(), span)?;
-                        self.check_type_refinement(&ty_expr.args[1], v, span)?;
+                        self.check_type_refinement_in_module(
+                            &args[0],
+                            &k.to_value(),
+                            span,
+                            mod_idx,
+                            subst,
+                        )?;
+                        self.check_type_refinement_in_module(&args[1], v, span, mod_idx, subst)?;
                     }
                 }
             }
             other => {
-                if let Some(st) = self.program.structs.get(other).cloned()
-                    && let Value::Struct { fields, .. } = val
+                if let Some((st_mod_idx, st)) = self
+                    .program
+                    .resolve_type_struct(mod_idx, other)
+                    .map(|(i, s)| (i, s.clone()))
                 {
-                    for f in &st.fields {
-                        if let Some(fv) = fields.get(&f.name) {
-                            self.check_type_refinement(&f.ty, fv, span)?;
+                    if let Value::Struct { fields, .. } = val {
+                        let st_subst = build_type_subst(&st.type_params, args, mod_idx, subst);
+                        for f in &st.fields {
+                            if let Some(fv) = fields.get(&f.name) {
+                                self.check_type_refinement_in_module(
+                                    &f.ty,
+                                    fv,
+                                    span,
+                                    st_mod_idx,
+                                    &st_subst,
+                                )?;
+                            }
                         }
                     }
-                } else if let Some(en) = self.program.enums.get(other).cloned()
+                } else if let Some((en_mod_idx, en)) = self
+                    .program
+                    .resolve_type_enum(mod_idx, other)
+                    .map(|(i, e)| (i, e.clone()))
                     && let Value::EnumVariant { variant, kind, .. } = val
                     && let Some(vdecl) = en.variants.iter().find(|v| v.name == *variant)
                 {
+                    let en_subst = build_type_subst(&en.type_params, args, mod_idx, subst);
                     match (&vdecl.kind, kind) {
                         (VariantKind::Tuple(tys), EnumVariantKind::Tuple(vals)) => {
                             for (t, v) in tys.iter().zip(vals.iter()) {
-                                self.check_type_refinement(t, v, span)?;
+                                self.check_type_refinement_in_module(
+                                    t, v, span, en_mod_idx, &en_subst,
+                                )?;
                             }
                         }
                         (VariantKind::Struct(f_decls), EnumVariantKind::Struct(f_vals)) => {
                             for f in f_decls {
                                 if let Some(fv) = f_vals.get(&f.name) {
-                                    self.check_type_refinement(&f.ty, fv, span)?;
+                                    self.check_type_refinement_in_module(
+                                        &f.ty, fv, span, en_mod_idx, &en_subst,
+                                    )?;
                                 }
                             }
                         }
@@ -452,6 +1169,21 @@ impl<'a> Vm<'a> {
     }
 
     fn check_constraint(
+        &mut self,
+        alias_name: &str,
+        constraint: &Expr,
+        val: &Value,
+        span: Option<Span>,
+        alias_mod_idx: usize,
+    ) -> Result<(), RuntimeError> {
+        let prev_mod = self.current_module_idx;
+        self.current_module_idx = alias_mod_idx;
+        let res = self.check_constraint_inner(alias_name, constraint, val, span);
+        self.current_module_idx = prev_mod;
+        res
+    }
+
+    fn check_constraint_inner(
         &mut self,
         alias_name: &str,
         constraint: &Expr,
@@ -681,9 +1413,20 @@ impl<'a> Vm<'a> {
                     }
                 }
                 Stmt::Mock(mock) => {
+                    let mod_idx = self.current_module_idx;
                     for method in &mock.methods {
-                        self.mocks
-                            .insert((mock.capability.clone(), method.name.clone()), method.clone());
+                        let key = self.program.resolve_capability_key(
+                            mod_idx,
+                            &mock.capability,
+                            &method.name,
+                        );
+                        self.mocks.insert(
+                            key,
+                            MockEntry {
+                                func: method.clone(),
+                                module_idx: mod_idx,
+                            },
+                        );
                     }
                 }
                 Stmt::Expr { expr, .. } => {
@@ -735,10 +1478,19 @@ impl<'a> Vm<'a> {
                 if name == "None" {
                     return Ok((Value::Option(None), Flow::None));
                 }
-                for scope in scopes.iter().rev() {
-                    if let Some(b) = scope.get(name) {
-                        return Ok((b.value.clone(), Flow::None));
-                    }
+                if let Some(b) = lookup_binding(scopes, name) {
+                    return Ok((b.value.clone(), Flow::None));
+                }
+                if let Some((mod_idx, fn_decl)) =
+                    self.program.resolve_function(self.current_module_idx, name)
+                {
+                    return Ok((
+                        Value::Function {
+                            module_idx: mod_idx,
+                            name: fn_decl.name.clone(),
+                        },
+                        Flow::None,
+                    ));
                 }
                 Err(RuntimeError::with_span(
                     RuntimeErrorKind::UndefinedSymbol,
@@ -747,19 +1499,32 @@ impl<'a> Vm<'a> {
                 ))
             }
             ExprKind::Path(segments) => {
-                if segments.len() == 2 {
-                    if segments[0] == "Option" && segments[1] == "None" {
-                        return Ok((Value::Option(None), Flow::None));
-                    }
-                    let enum_name = &segments[0];
-                    let variant = &segments[1];
-                    if let Some(en) = self.program.enums.get(enum_name)
+                if segments.len() == 2 && segments[0] == "Option" && segments[1] == "None" {
+                    return Ok((Value::Option(None), Flow::None));
+                }
+                if let Some((mod_idx, fn_decl)) = self
+                    .program
+                    .resolve_qualified_function(self.current_module_idx, segments)
+                {
+                    return Ok((
+                        Value::Function {
+                            module_idx: mod_idx,
+                            name: fn_decl.name.clone(),
+                        },
+                        Flow::None,
+                    ));
+                }
+                if segments.len() >= 2 {
+                    let enum_path = &segments[..segments.len() - 1];
+                    let variant = &segments[segments.len() - 1];
+                    if let Some((_, en)) =
+                        self.program.resolve_enum(self.current_module_idx, enum_path)
                         && let Some(v) = en.variants.iter().find(|v| &v.name == variant)
                         && matches!(v.kind, VariantKind::Unit)
                     {
                         return Ok((
                             Value::EnumVariant {
-                                enum_name: enum_name.clone(),
+                                enum_name: en.name.clone(),
                                 variant: variant.clone(),
                                 kind: EnumVariantKind::Unit,
                             },
@@ -851,8 +1616,7 @@ impl<'a> Vm<'a> {
                     }
                     eval_args.push(v);
                 }
-                let val = self.eval_call(callee, eval_args, expr.span, scopes)?;
-                Ok((val, Flow::None))
+                self.eval_call(callee, eval_args, expr.span, scopes)
             }
             ExprKind::MethodCall {
                 receiver,
@@ -871,15 +1635,51 @@ impl<'a> Vm<'a> {
                 if let ExprKind::Ident(cap_name) = &receiver.kind
                     && lookup_binding(scopes, cap_name).is_none()
                 {
-                    let val = self.call_capability(cap_name, method, eval_args, expr.span)?;
+                    let key = self.program.resolve_capability_key(
+                        self.current_module_idx,
+                        cap_name,
+                        method,
+                    );
+                    let val = self.call_capability(key, eval_args, expr.span)?;
                     return Ok((val, Flow::None));
+                }
+
+                if let ExprKind::Path(segments) = &receiver.kind
+                    && segments.len() >= 2
+                {
+                    let mod_key = segments[..segments.len() - 1].join("::");
+                    let cap_name = segments.last().unwrap();
+                    if let Some(&target_idx) = self
+                        .program
+                        .modules
+                        .get(self.current_module_idx)
+                        .and_then(|m| m.imported_modules.get(&mod_key))
+                        && self
+                            .program
+                            .modules
+                            .get(target_idx)
+                            .is_some_and(|tm| tm.capabilities.contains_key(cap_name))
+                    {
+                        let origin_module = if is_builtin_cap_method(cap_name, method) {
+                            None
+                        } else {
+                            Some(target_idx)
+                        };
+                        let key = MockKey {
+                            origin_module,
+                            capability: cap_name.clone(),
+                            method: method.clone(),
+                        };
+                        let val = self.call_capability(key, eval_args, expr.span)?;
+                        return Ok((val, Flow::None));
+                    }
                 }
 
                 let (recv_val, flow) = self.eval_expr(receiver, scopes)?;
                 if !matches!(flow, Flow::None) {
                     return Ok((Value::Unit, flow));
                 }
-                let val = eval_builtin_method(recv_val, method, eval_args, expr.span)?;
+                let val = self.eval_builtin_method(recv_val, method, eval_args, expr.span)?;
                 Ok((val, Flow::None))
             }
             ExprKind::Field { object, field } => {
@@ -955,20 +1755,43 @@ impl<'a> Vm<'a> {
                     }
                     field_map.insert(f.name.clone(), v);
                 }
+
+                if let Some((_, st)) = self.program.resolve_struct(self.current_module_idx, path) {
+                    return Ok((
+                        Value::Struct {
+                            name: st.name.clone(),
+                            fields: field_map,
+                        },
+                        Flow::None,
+                    ));
+                }
+
+                if path.len() >= 2 {
+                    let enum_path = &path[..path.len() - 1];
+                    let variant = &path[path.len() - 1];
+                    if let Some((_, en)) =
+                        self.program.resolve_enum(self.current_module_idx, enum_path)
+                        && en
+                            .variants
+                            .iter()
+                            .any(|v| &v.name == variant && matches!(v.kind, VariantKind::Struct(_)))
+                    {
+                        return Ok((
+                            Value::EnumVariant {
+                                enum_name: en.name.clone(),
+                                variant: variant.clone(),
+                                kind: EnumVariantKind::Struct(field_map),
+                            },
+                            Flow::None,
+                        ));
+                    }
+                }
+
                 if path.len() == 1 {
                     Ok((
                         Value::Struct {
                             name: path[0].clone(),
                             fields: field_map,
-                        },
-                        Flow::None,
-                    ))
-                } else if path.len() == 2 {
-                    Ok((
-                        Value::EnumVariant {
-                            enum_name: path[0].clone(),
-                            variant: path[1].clone(),
-                            kind: EnumVariantKind::Struct(field_map),
                         },
                         Flow::None,
                     ))
@@ -1014,9 +1837,10 @@ impl<'a> Vm<'a> {
             }
             ExprKind::Closure { params, body } => Ok((
                 Value::Closure(ClosureValue {
-                    params: params.clone(),
+                    params: params.iter().map(|p| p.name.clone()).collect(),
                     body: (**body).clone(),
                     env: scopes.clone(),
+                    module_idx: self.current_module_idx,
                 }),
                 Flow::None,
             )),
@@ -1054,7 +1878,13 @@ impl<'a> Vm<'a> {
                 }
                 for arm in arms {
                     let mut bindings = BTreeMap::new();
-                    if match_pattern(&arm.pattern, &scrut_val, &mut bindings) {
+                    if match_pattern(
+                        &arm.pattern,
+                        &scrut_val,
+                        &mut bindings,
+                        self.program,
+                        self.current_module_idx,
+                    ) {
                         scopes.push(bindings);
                         let res = self.eval_expr(&arm.body, scopes);
                         scopes.pop();
@@ -1231,27 +2061,35 @@ impl<'a> Vm<'a> {
         args: Vec<Value>,
         call_span: Span,
         scopes: &mut Vec<BTreeMap<String, Binding>>,
-    ) -> Result<Value, RuntimeError> {
+    ) -> Result<(Value, Flow), RuntimeError> {
         match &callee.kind {
             ExprKind::Ident(name) => {
-                if let Some(binding) = lookup_binding(scopes, name)
-                    && let Value::Closure(closure) = binding.value.clone()
-                {
-                    return self.invoke_closure(closure, args, call_span);
+                if let Some(binding) = lookup_binding(scopes, name) {
+                    let val = self.invoke_callable(binding.value.clone(), args, call_span)?;
+                    return Ok((val, Flow::None));
                 }
 
                 match name.as_str() {
                     "Ok" => {
                         expect_arity("Ok", 1, args.len(), call_span)?;
-                        return Ok(Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))));
+                        return Ok((
+                            Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))),
+                            Flow::None,
+                        ));
                     }
                     "Err" => {
                         expect_arity("Err", 1, args.len(), call_span)?;
-                        return Ok(Value::Result(Err(Box::new(args.into_iter().next().unwrap()))));
+                        return Ok((
+                            Value::Result(Err(Box::new(args.into_iter().next().unwrap()))),
+                            Flow::None,
+                        ));
                     }
                     "Some" => {
                         expect_arity("Some", 1, args.len(), call_span)?;
-                        return Ok(Value::Option(Some(Box::new(args.into_iter().next().unwrap()))));
+                        return Ok((
+                            Value::Option(Some(Box::new(args.into_iter().next().unwrap()))),
+                            Flow::None,
+                        ));
                     }
                     "assert" => {
                         expect_arity("assert", 2, args.len(), call_span)?;
@@ -1261,14 +2099,20 @@ impl<'a> Vm<'a> {
                         let Value::Bool(b) = cond else {
                             return Err(RuntimeError::with_span(
                                 RuntimeErrorKind::TypeError,
-                                format!("`assert` expects Bool condition, found {}", cond.type_name()),
+                                format!(
+                                    "`assert` expects Bool condition, found {}",
+                                    cond.type_name()
+                                ),
                                 call_span,
                             ));
                         };
                         let Value::String(msg_str) = msg else {
                             return Err(RuntimeError::with_span(
                                 RuntimeErrorKind::TypeError,
-                                format!("`assert` expects String message, found {}", msg.type_name()),
+                                format!(
+                                    "`assert` expects String message, found {}",
+                                    msg.type_name()
+                                ),
                                 call_span,
                             ));
                         };
@@ -1279,28 +2123,43 @@ impl<'a> Vm<'a> {
                                 call_span,
                             ));
                         }
-                        return Ok(Value::Unit);
+                        return Ok((Value::Unit, Flow::None));
                     }
                     "to_string" => {
                         expect_arity("to_string", 1, args.len(), call_span)?;
                         let val = args.into_iter().next().unwrap();
-                        return Ok(Value::String(val.to_vitro_string()));
+                        return Ok((Value::String(val.to_vitro_string()), Flow::None));
                     }
                     "min" => {
                         expect_arity("min", 2, args.len(), call_span)?;
                         let (a, b) = expect_two_ints("min", &args, call_span)?;
-                        return Ok(Value::Int(a.min(b)));
+                        return Ok((Value::Int(a.min(b)), Flow::None));
                     }
                     "max" => {
                         expect_arity("max", 2, args.len(), call_span)?;
                         let (a, b) = expect_two_ints("max", &args, call_span)?;
-                        return Ok(Value::Int(a.max(b)));
+                        return Ok((Value::Int(a.max(b)), Flow::None));
+                    }
+                    "parse_int" => {
+                        expect_arity("parse_int", 1, args.len(), call_span)?;
+                        let s = expect_str(&args[0], "parse_int", call_span)?;
+                        let res = match s.parse::<i64>() {
+                            Ok(n) => Ok(Box::new(Value::Int(n))),
+                            Err(e) => Err(Box::new(Value::String(e.to_string()))),
+                        };
+                        return Ok((Value::Result(res), Flow::None));
                     }
                     _ => {}
                 }
 
-                if let Some(func) = self.program.functions.get(name).cloned() {
-                    return self.invoke_fn_decl(&func, args, Some(call_span));
+                if let Some((fn_mod_idx, func)) = self
+                    .program
+                    .resolve_function(self.current_module_idx, name)
+                    .map(|(i, f)| (i, f.clone()))
+                {
+                    let val =
+                        self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span))?;
+                    return Ok((val, Flow::None));
                 }
 
                 Err(RuntimeError::with_span(
@@ -1314,58 +2173,78 @@ impl<'a> Vm<'a> {
                     match (segments[0].as_str(), segments[1].as_str()) {
                         ("Map", "new") => {
                             expect_arity("Map::new", 0, args.len(), call_span)?;
-                            return Ok(Value::Map(BTreeMap::new()));
+                            return Ok((Value::Map(BTreeMap::new()), Flow::None));
                         }
                         ("Option", "Some") => {
                             expect_arity("Option::Some", 1, args.len(), call_span)?;
-                            return Ok(Value::Option(Some(Box::new(
-                                args.into_iter().next().unwrap(),
-                            ))));
+                            return Ok((
+                                Value::Option(Some(Box::new(args.into_iter().next().unwrap()))),
+                                Flow::None,
+                            ));
                         }
                         ("Result", "Ok") => {
                             expect_arity("Result::Ok", 1, args.len(), call_span)?;
-                            return Ok(Value::Result(Ok(Box::new(
-                                args.into_iter().next().unwrap(),
-                            ))));
+                            return Ok((
+                                Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))),
+                                Flow::None,
+                            ));
                         }
                         ("Result", "Err") => {
                             expect_arity("Result::Err", 1, args.len(), call_span)?;
-                            return Ok(Value::Result(Err(Box::new(
-                                args.into_iter().next().unwrap(),
-                            ))));
+                            return Ok((
+                                Value::Result(Err(Box::new(args.into_iter().next().unwrap()))),
+                                Flow::None,
+                            ));
                         }
-                        (enum_name, variant_name) => {
-                            if let Some(en) = self.program.enums.get(enum_name)
-                                && let Some(v) = en.variants.iter().find(|v| v.name == variant_name)
-                            {
-                                match &v.kind {
-                                    VariantKind::Tuple(tys) => {
-                                        expect_arity(
-                                            &format!("{enum_name}::{variant_name}"),
-                                            tys.len(),
-                                            args.len(),
-                                            call_span,
-                                        )?;
-                                        return Ok(Value::EnumVariant {
-                                            enum_name: enum_name.to_string(),
-                                            variant: variant_name.to_string(),
-                                            kind: EnumVariantKind::Tuple(args),
-                                        });
-                                    }
-                                    VariantKind::Unit | VariantKind::Struct(_) => {
-                                        return Err(RuntimeError::with_span(
-                                            RuntimeErrorKind::TypeError,
-                                            format!(
-                                                "`{enum_name}::{variant_name}` is not a tuple variant"
-                                            ),
-                                            call_span,
-                                        ));
-                                    }
-                                }
+                        _ => {}
+                    }
+                }
+
+                if let Some((fn_mod_idx, func)) = self
+                    .program
+                    .resolve_qualified_function(self.current_module_idx, segments)
+                    .map(|(i, f)| (i, f.clone()))
+                {
+                    let val =
+                        self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span))?;
+                    return Ok((val, Flow::None));
+                }
+
+                if segments.len() >= 2 {
+                    let enum_path = &segments[..segments.len() - 1];
+                    let variant_name = &segments[segments.len() - 1];
+                    if let Some((_, en)) =
+                        self.program.resolve_enum(self.current_module_idx, enum_path)
+                        && let Some(v) = en.variants.iter().find(|v| &v.name == variant_name)
+                    {
+                        match &v.kind {
+                            VariantKind::Tuple(tys) => {
+                                expect_arity(
+                                    &format!("{}::{variant_name}", en.name),
+                                    tys.len(),
+                                    args.len(),
+                                    call_span,
+                                )?;
+                                return Ok((
+                                    Value::EnumVariant {
+                                        enum_name: en.name.clone(),
+                                        variant: variant_name.clone(),
+                                        kind: EnumVariantKind::Tuple(args),
+                                    },
+                                    Flow::None,
+                                ));
+                            }
+                            VariantKind::Unit | VariantKind::Struct(_) => {
+                                return Err(RuntimeError::with_span(
+                                    RuntimeErrorKind::TypeError,
+                                    format!("`{}::{variant_name}` is not a tuple variant", en.name),
+                                    call_span,
+                                ));
                             }
                         }
                     }
                 }
+
                 Err(RuntimeError::with_span(
                     RuntimeErrorKind::UndefinedSymbol,
                     format!("undefined constructor `{}`", segments.join("::")),
@@ -1375,17 +2254,30 @@ impl<'a> Vm<'a> {
             _ => {
                 let (callee_val, flow) = self.eval_expr(callee, scopes)?;
                 if !matches!(flow, Flow::None) {
-                    return Ok(Value::Unit);
+                    return Ok((Value::Unit, flow));
                 }
-                match callee_val {
-                    Value::Closure(closure) => self.invoke_closure(closure, args, call_span),
-                    other => Err(RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("cannot call value of type {}", other.type_name()),
-                        call_span,
-                    )),
-                }
+                let val = self.invoke_callable(callee_val, args, call_span)?;
+                Ok((val, Flow::None))
             }
+        }
+    }
+
+    fn invoke_callable(
+        &mut self,
+        callable: Value,
+        args: Vec<Value>,
+        call_span: Span,
+    ) -> Result<Value, RuntimeError> {
+        match callable {
+            Value::Closure(closure) => self.invoke_closure(closure, args, call_span),
+            Value::Function { module_idx, name } => {
+                self.invoke_module_fn(module_idx, &name, args, Some(call_span))
+            }
+            other => Err(RuntimeError::with_span(
+                RuntimeErrorKind::TypeError,
+                format!("cannot call value of type {}", other.type_name()),
+                call_span,
+            )),
         }
     }
 
@@ -1396,6 +2288,9 @@ impl<'a> Vm<'a> {
         call_span: Span,
     ) -> Result<Value, RuntimeError> {
         expect_arity("<closure>", closure.params.len(), args.len(), call_span)?;
+        let prev_mod = self.current_module_idx;
+        self.current_module_idx = closure.module_idx;
+
         let mut scopes = closure.env;
         let mut arg_scope = BTreeMap::new();
         for (p, v) in closure.params.into_iter().zip(args) {
@@ -1408,7 +2303,10 @@ impl<'a> Vm<'a> {
             );
         }
         scopes.push(arg_scope);
-        let (val, flow) = self.eval_expr(&closure.body, &mut scopes)?;
+        let res = self.eval_expr(&closure.body, &mut scopes);
+        self.current_module_idx = prev_mod;
+
+        let (val, flow) = res?;
         match flow {
             Flow::None => Ok(val),
             Flow::Return(v) => Ok(*v),
@@ -1420,13 +2318,237 @@ impl<'a> Vm<'a> {
         }
     }
 
-    fn call_capability(
+    fn eval_builtin_method(
         &mut self,
-        cap: &str,
+        recv: Value,
         method: &str,
         args: Vec<Value>,
         span: Span,
     ) -> Result<Value, RuntimeError> {
+        match recv {
+            Value::String(s) => match method {
+                "len" => {
+                    expect_arity("String.len", 0, args.len(), span)?;
+                    Ok(Value::Int(s.len() as i64))
+                }
+                "contains" => {
+                    expect_arity("String.contains", 1, args.len(), span)?;
+                    let sub = expect_str(&args[0], "String.contains", span)?;
+                    Ok(Value::Bool(s.contains(sub)))
+                }
+                "starts_with" => {
+                    expect_arity("String.starts_with", 1, args.len(), span)?;
+                    let prefix = expect_str(&args[0], "String.starts_with", span)?;
+                    Ok(Value::Bool(s.starts_with(prefix)))
+                }
+                "trim" => {
+                    expect_arity("String.trim", 0, args.len(), span)?;
+                    Ok(Value::String(s.trim().to_string()))
+                }
+                "to_upper" => {
+                    expect_arity("String.to_upper", 0, args.len(), span)?;
+                    Ok(Value::String(s.to_uppercase()))
+                }
+                "to_lower" => {
+                    expect_arity("String.to_lower", 0, args.len(), span)?;
+                    Ok(Value::String(s.to_lowercase()))
+                }
+                "split" => {
+                    expect_arity("String.split", 1, args.len(), span)?;
+                    let sep = expect_str(&args[0], "String.split", span)?;
+                    let parts = s.split(sep).map(|p| Value::String(p.to_string())).collect();
+                    Ok(Value::List(parts))
+                }
+                "replace" => {
+                    expect_arity("String.replace", 2, args.len(), span)?;
+                    let from = expect_str(&args[0], "String.replace", span)?;
+                    let to = expect_str(&args[1], "String.replace", span)?;
+                    Ok(Value::String(s.replace(from, to)))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("String has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::List(mut items) => match method {
+                "len" => {
+                    expect_arity("List.len", 0, args.len(), span)?;
+                    Ok(Value::Int(items.len() as i64))
+                }
+                "is_empty" => {
+                    expect_arity("List.is_empty", 0, args.len(), span)?;
+                    Ok(Value::Bool(items.is_empty()))
+                }
+                "get" => {
+                    expect_arity("List.get", 1, args.len(), span)?;
+                    let Value::Int(idx) = args[0] else {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("List.get expects Int, found {}", args[0].type_name()),
+                            span,
+                        ));
+                    };
+                    if idx >= 0 && (idx as usize) < items.len() {
+                        Ok(Value::Option(Some(Box::new(items[idx as usize].clone()))))
+                    } else {
+                        Ok(Value::Option(None))
+                    }
+                }
+                "push" => {
+                    expect_arity("List.push", 1, args.len(), span)?;
+                    items.push(args.into_iter().next().unwrap());
+                    Ok(Value::List(items))
+                }
+                "map" => {
+                    expect_arity("List.map", 1, args.len(), span)?;
+                    let f = args.into_iter().next().unwrap();
+                    let mut out = Vec::with_capacity(items.len());
+                    for item in items {
+                        self.tick(span)?;
+                        out.push(self.invoke_callable(f.clone(), vec![item], span)?);
+                    }
+                    Ok(Value::List(out))
+                }
+                "filter" => {
+                    expect_arity("List.filter", 1, args.len(), span)?;
+                    let f = args.into_iter().next().unwrap();
+                    let mut out = Vec::new();
+                    for item in items {
+                        self.tick(span)?;
+                        let keep = self.invoke_callable(f.clone(), vec![item.clone()], span)?;
+                        match keep {
+                            Value::Bool(true) => out.push(item),
+                            Value::Bool(false) => {}
+                            other => {
+                                return Err(RuntimeError::with_span(
+                                    RuntimeErrorKind::TypeError,
+                                    format!(
+                                        "List.filter predicate must return Bool, found {}",
+                                        other.type_name()
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Value::List(out))
+                }
+                "fold" => {
+                    expect_arity("List.fold", 2, args.len(), span)?;
+                    let mut it = args.into_iter();
+                    let mut acc = it.next().unwrap();
+                    let f = it.next().unwrap();
+                    for item in items {
+                        self.tick(span)?;
+                        acc = self.invoke_callable(f.clone(), vec![acc, item], span)?;
+                    }
+                    Ok(acc)
+                }
+                "join" => {
+                    expect_arity("List.join", 1, args.len(), span)?;
+                    let sep = expect_str(&args[0], "List.join", span)?;
+                    let mut strs = Vec::with_capacity(items.len());
+                    for item in items {
+                        match item {
+                            Value::String(s) => strs.push(s),
+                            other => {
+                                return Err(RuntimeError::with_span(
+                                    RuntimeErrorKind::TypeError,
+                                    format!(
+                                        "List.join requires List<String>, found element of type {}",
+                                        other.type_name()
+                                    ),
+                                    span,
+                                ));
+                            }
+                        }
+                    }
+                    Ok(Value::String(strs.join(sep)))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("List has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::Map(mut map) => match method {
+                "get" => {
+                    expect_arity("Map.get", 1, args.len(), span)?;
+                    let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
+                        RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("invalid Map key type {}", args[0].type_name()),
+                            span,
+                        )
+                    })?;
+                    Ok(Value::Option(map.get(&key).cloned().map(Box::new)))
+                }
+                "set" => {
+                    expect_arity("Map.set", 2, args.len(), span)?;
+                    let mut it = args.into_iter();
+                    let k_val = it.next().unwrap();
+                    let v_val = it.next().unwrap();
+                    let key = ValueKey::from_value(&k_val).ok_or_else(|| {
+                        RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("invalid Map key type {}", k_val.type_name()),
+                            span,
+                        )
+                    })?;
+                    map.insert(key, v_val);
+                    Ok(Value::Map(map))
+                }
+                "remove" => {
+                    expect_arity("Map.remove", 1, args.len(), span)?;
+                    let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
+                        RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("invalid Map key type {}", args[0].type_name()),
+                            span,
+                        )
+                    })?;
+                    map.remove(&key);
+                    Ok(Value::Map(map))
+                }
+                "contains_key" => {
+                    expect_arity("Map.contains_key", 1, args.len(), span)?;
+                    let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
+                        RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!("invalid Map key type {}", args[0].type_name()),
+                            span,
+                        )
+                    })?;
+                    Ok(Value::Bool(map.contains_key(&key)))
+                }
+                "len" => {
+                    expect_arity("Map.len", 0, args.len(), span)?;
+                    Ok(Value::Int(map.len() as i64))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("Map has no method `{method}`"),
+                    span,
+                )),
+            },
+            other => Err(RuntimeError::with_span(
+                RuntimeErrorKind::UndefinedSymbol,
+                format!("type {} has no method `{method}`", other.type_name()),
+                span,
+            )),
+        }
+    }
+
+    fn call_capability(
+        &mut self,
+        key: MockKey,
+        args: Vec<Value>,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        let cap = key.capability.clone();
+        let method = key.method.clone();
+
         // In Replay mode, NEVER execute real I/O or mock bodies; use ONLY recorded capability responses.
         if let HostMode::Replay { events, cursor } = &mut self.mode {
             let Some(ev) = events.get(*cursor).cloned() else {
@@ -1483,16 +2605,21 @@ impl<'a> Vm<'a> {
         }
 
         let seq = self.trace.len();
-        let result = if let Some(mock_fn) = self.mocks.get(&(cap.to_string(), method.to_string())).cloned() {
-            self.invoke_fn_decl(&mock_fn, args.clone(), Some(span))?
+        let result = if let Some(mock_entry) = self.mocks.get(&key).cloned() {
+            self.invoke_fn_decl_in_module(
+                mock_entry.module_idx,
+                &mock_entry.func,
+                args.clone(),
+                Some(span),
+            )?
         } else {
-            self.exec_builtin_capability(cap, method, &args, span)?
+            self.exec_builtin_capability(&cap, &method, &args, span)?
         };
 
         self.trace.push(CapabilityTraceEvent {
             seq,
-            capability: cap.to_string(),
-            method: method.to_string(),
+            capability: cap,
+            method,
             args,
             result: result.clone(),
         });
@@ -1566,7 +2693,10 @@ impl<'a> Vm<'a> {
                 let Value::Int(n) = args[0] else {
                     return Err(RuntimeError::with_span(
                         RuntimeErrorKind::TypeError,
-                        format!("json.stringify_int expects Int, found {}", args[0].type_name()),
+                        format!(
+                            "json.stringify_int expects Int, found {}",
+                            args[0].type_name()
+                        ),
                         span,
                     ));
                 };
@@ -1583,7 +2713,10 @@ impl<'a> Vm<'a> {
                 let Value::List(pairs) = &args[0] else {
                     return Err(RuntimeError::with_span(
                         RuntimeErrorKind::TypeError,
-                        format!("json.object expects List<String>, found {}", args[0].type_name()),
+                        format!(
+                            "json.object expects List<String>, found {}",
+                            args[0].type_name()
+                        ),
                         span,
                     ));
                 };
@@ -1592,6 +2725,68 @@ impl<'a> Vm<'a> {
                     parts.push(expect_str(p, "json.object", span)?.to_string());
                 }
                 Ok(Value::String(format!("{{{}}}", parts.join(","))))
+            }
+            ("json", "parse_object") => {
+                expect_arity("json.parse_object", 1, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.parse_object", span)?;
+                let res = match json_parse_object_map(raw) {
+                    Ok(entries) => {
+                        let map = entries
+                            .into_iter()
+                            .map(|(k, v)| (ValueKey::String(k), Value::String(v)))
+                            .collect();
+                        Ok(Box::new(Value::Map(map)))
+                    }
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("json", "get_str") => {
+                expect_arity("json.get_str", 2, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.get_str", span)?;
+                let key = expect_str(&args[1], "json.get_str", span)?;
+                Ok(Value::Option(
+                    json_get_str(raw, key).map(|s| Box::new(Value::String(s))),
+                ))
+            }
+            ("json", "get_int") => {
+                expect_arity("json.get_int", 2, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.get_int", span)?;
+                let key = expect_str(&args[1], "json.get_int", span)?;
+                Ok(Value::Option(
+                    json_get_int(raw, key).map(|n| Box::new(Value::Int(n))),
+                ))
+            }
+            ("hash", "sha256") => {
+                expect_arity("hash.sha256", 1, args.len(), span)?;
+                let input = expect_str(&args[0], "hash.sha256", span)?;
+                Ok(Value::String(sha256_hex(input.as_bytes())))
+            }
+            ("env", "args") => {
+                expect_arity("env.args", 0, args.len(), span)?;
+                let items = std::env::args().map(Value::String).collect();
+                Ok(Value::List(items))
+            }
+            ("env", "get") => {
+                expect_arity("env.get", 1, args.len(), span)?;
+                let key = expect_str(&args[0], "env.get", span)?;
+                Ok(Value::Option(
+                    std::env::var(key).ok().map(|v| Box::new(Value::String(v))),
+                ))
+            }
+            ("task", "sleep_ms") => {
+                expect_arity("task.sleep_ms", 1, args.len(), span)?;
+                let Value::Int(ms) = args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!("task.sleep_ms expects Int, found {}", args[0].type_name()),
+                        span,
+                    ));
+                };
+                if ms > 0 {
+                    std::thread::sleep(Duration::from_millis(ms as u64));
+                }
+                Ok(Value::Unit)
             }
             ("http", "get") => {
                 expect_arity("http.get", 1, args.len(), span)?;
@@ -1607,7 +2802,10 @@ impl<'a> Vm<'a> {
                 let Value::Int(port) = args[0] else {
                     return Err(RuntimeError::with_span(
                         RuntimeErrorKind::TypeError,
-                        format!("http.respond_once expects Int port, found {}", args[0].type_name()),
+                        format!(
+                            "http.respond_once expects Int port, found {}",
+                            args[0].type_name()
+                        ),
                         span,
                     ));
                 };
@@ -1628,6 +2826,38 @@ impl<'a> Vm<'a> {
                 };
                 Ok(Value::Result(res))
             }
+            ("http", "serve") => {
+                expect_arity("http.serve", 3, args.len(), span)?;
+                let Value::Int(port) = args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!("http.serve expects Int port, found {}", args[0].type_name()),
+                        span,
+                    ));
+                };
+                let Value::Int(max_requests) = args[1] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "http.serve expects Int max_requests, found {}",
+                            args[1].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let handler = args[2].clone();
+                if !matches!(handler, Value::Closure(_) | Value::Function { .. }) {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "http.serve expects Fn(String, String) -> String handler, found {}",
+                            handler.type_name()
+                        ),
+                        span,
+                    ));
+                }
+                self.exec_http_serve(port, max_requests, handler, span)
+            }
             _ => Err(RuntimeError::with_span(
                 RuntimeErrorKind::UnmockedCapability,
                 format!("no mock or runtime handler registered for `{cap}.{method}`"),
@@ -1635,6 +2865,125 @@ impl<'a> Vm<'a> {
             )),
         }
     }
+
+    fn exec_http_serve(
+        &mut self,
+        port: i64,
+        max_requests: i64,
+        handler: Value,
+        span: Span,
+    ) -> Result<Value, RuntimeError> {
+        if !(1..=65535).contains(&port) {
+            return Ok(Value::Result(Err(Box::new(Value::String(format!(
+                "invalid port {port} (must be 1..=65535)"
+            ))))));
+        }
+        if max_requests < 0 {
+            return Ok(Value::Result(Err(Box::new(Value::String(format!(
+                "invalid max_requests {max_requests} (must be >= 0)"
+            ))))));
+        }
+
+        let listener = match TcpListener::bind(("127.0.0.1", port as u16)) {
+            Ok(l) => l,
+            Err(e) => {
+                return Ok(Value::Result(Err(Box::new(Value::String(format!(
+                    "failed to bind 127.0.0.1:{port}: {e}"
+                ))))));
+            }
+        };
+
+        let mut served = 0i64;
+        for _ in 0..max_requests {
+            let (mut stream, _) = match listener.accept() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    return Ok(Value::Result(Err(Box::new(Value::String(format!(
+                        "accept failed on port {port}: {e}"
+                    ))))));
+                }
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+            let mut req_buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                match stream.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        if req_buf.windows(4).any(|w| w == b"\r\n\r\n")
+                            || req_buf.windows(2).any(|w| w == b"\n\n")
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+
+            let req_text = String::from_utf8_lossy(&req_buf);
+            let first_line = req_text.lines().next().unwrap_or("").trim();
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("").to_string();
+            let path = parts.next().unwrap_or("/").to_string();
+
+            let resp_val = self.invoke_callable(
+                handler.clone(),
+                vec![Value::String(method), Value::String(path)],
+                span,
+            )?;
+            let Value::String(body) = resp_val else {
+                return Err(RuntimeError::with_span(
+                    RuntimeErrorKind::TypeError,
+                    format!(
+                        "http.serve handler must return String, found {}",
+                        resp_val.type_name()
+                    ),
+                    span,
+                ));
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            if let Err(e) = stream.write_all(resp.as_bytes()) {
+                return Ok(Value::Result(Err(Box::new(Value::String(format!(
+                    "failed writing HTTP response: {e}"
+                ))))));
+            }
+            let _ = stream.flush();
+            served += 1;
+        }
+
+        Ok(Value::Result(Ok(Box::new(Value::Int(served)))))
+    }
+}
+
+fn build_type_subst(
+    type_params: &[String],
+    args: &[TypeExpr],
+    arg_mod_idx: usize,
+    outer_subst: &HashMap<String, (TypeExpr, usize)>,
+) -> HashMap<String, (TypeExpr, usize)> {
+    let mut map = HashMap::new();
+    for (tp, arg) in type_params.iter().zip(args.iter()) {
+        if let TypeExpr::Named {
+            name,
+            args: inner_args,
+            ..
+        } = arg
+            && inner_args.is_empty()
+            && let Some((concrete_ty, concrete_mod)) = outer_subst.get(name)
+        {
+            map.insert(tp.clone(), (concrete_ty.clone(), *concrete_mod));
+        } else {
+            map.insert(tp.clone(), (arg.clone(), arg_mod_idx));
+        }
+    }
+    map
 }
 
 fn lookup_binding<'a>(
@@ -1649,7 +2998,12 @@ fn lookup_binding<'a>(
     None
 }
 
-fn expect_arity(name: &str, expected: usize, actual: usize, span: Span) -> Result<(), RuntimeError> {
+fn expect_arity(
+    name: &str,
+    expected: usize,
+    actual: usize,
+    span: Span,
+) -> Result<(), RuntimeError> {
     if expected != actual {
         return Err(RuntimeError::with_span(
             RuntimeErrorKind::TypeError,
@@ -1771,7 +3125,11 @@ fn eval_binary_op(op: BinOp, lhs: Value, rhs: Value, span: Span) -> Result<Value
             (Value::Float(a), Value::Float(b)) => Ok(Value::Float(a % b)),
             (l, r) => Err(RuntimeError::with_span(
                 RuntimeErrorKind::TypeError,
-                format!("cannot compute remainder of {} and {}", l.type_name(), r.type_name()),
+                format!(
+                    "cannot compute remainder of {} and {}",
+                    l.type_name(),
+                    r.type_name()
+                ),
                 span,
             )),
         },
@@ -1798,153 +3156,12 @@ fn eval_binary_op(op: BinOp, lhs: Value, rhs: Value, span: Span) -> Result<Value
     }
 }
 
-fn eval_builtin_method(
-    recv: Value,
-    method: &str,
-    args: Vec<Value>,
-    span: Span,
-) -> Result<Value, RuntimeError> {
-    match recv {
-        Value::String(s) => match method {
-            "len" => {
-                expect_arity("String.len", 0, args.len(), span)?;
-                Ok(Value::Int(s.len() as i64))
-            }
-            "contains" => {
-                expect_arity("String.contains", 1, args.len(), span)?;
-                let sub = expect_str(&args[0], "String.contains", span)?;
-                Ok(Value::Bool(s.contains(sub)))
-            }
-            "starts_with" => {
-                expect_arity("String.starts_with", 1, args.len(), span)?;
-                let prefix = expect_str(&args[0], "String.starts_with", span)?;
-                Ok(Value::Bool(s.starts_with(prefix)))
-            }
-            "trim" => {
-                expect_arity("String.trim", 0, args.len(), span)?;
-                Ok(Value::String(s.trim().to_string()))
-            }
-            "to_upper" => {
-                expect_arity("String.to_upper", 0, args.len(), span)?;
-                Ok(Value::String(s.to_uppercase()))
-            }
-            "to_lower" => {
-                expect_arity("String.to_lower", 0, args.len(), span)?;
-                Ok(Value::String(s.to_lowercase()))
-            }
-            _ => Err(RuntimeError::with_span(
-                RuntimeErrorKind::UndefinedSymbol,
-                format!("String has no method `{method}`"),
-                span,
-            )),
-        },
-        Value::List(mut items) => match method {
-            "len" => {
-                expect_arity("List.len", 0, args.len(), span)?;
-                Ok(Value::Int(items.len() as i64))
-            }
-            "is_empty" => {
-                expect_arity("List.is_empty", 0, args.len(), span)?;
-                Ok(Value::Bool(items.is_empty()))
-            }
-            "get" => {
-                expect_arity("List.get", 1, args.len(), span)?;
-                let Value::Int(idx) = args[0] else {
-                    return Err(RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("List.get expects Int, found {}", args[0].type_name()),
-                        span,
-                    ));
-                };
-                if idx >= 0 && (idx as usize) < items.len() {
-                    Ok(Value::Option(Some(Box::new(items[idx as usize].clone()))))
-                } else {
-                    Ok(Value::Option(None))
-                }
-            }
-            "push" => {
-                expect_arity("List.push", 1, args.len(), span)?;
-                items.push(args.into_iter().next().unwrap());
-                Ok(Value::List(items))
-            }
-            _ => Err(RuntimeError::with_span(
-                RuntimeErrorKind::UndefinedSymbol,
-                format!("List has no method `{method}`"),
-                span,
-            )),
-        },
-        Value::Map(mut map) => match method {
-            "get" => {
-                expect_arity("Map.get", 1, args.len(), span)?;
-                let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
-                    RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("invalid Map key type {}", args[0].type_name()),
-                        span,
-                    )
-                })?;
-                Ok(Value::Option(map.get(&key).cloned().map(Box::new)))
-            }
-            "set" => {
-                expect_arity("Map.set", 2, args.len(), span)?;
-                let mut it = args.into_iter();
-                let k_val = it.next().unwrap();
-                let v_val = it.next().unwrap();
-                let key = ValueKey::from_value(&k_val).ok_or_else(|| {
-                    RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("invalid Map key type {}", k_val.type_name()),
-                        span,
-                    )
-                })?;
-                map.insert(key, v_val);
-                Ok(Value::Map(map))
-            }
-            "remove" => {
-                expect_arity("Map.remove", 1, args.len(), span)?;
-                let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
-                    RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("invalid Map key type {}", args[0].type_name()),
-                        span,
-                    )
-                })?;
-                map.remove(&key);
-                Ok(Value::Map(map))
-            }
-            "contains_key" => {
-                expect_arity("Map.contains_key", 1, args.len(), span)?;
-                let key = ValueKey::from_value(&args[0]).ok_or_else(|| {
-                    RuntimeError::with_span(
-                        RuntimeErrorKind::TypeError,
-                        format!("invalid Map key type {}", args[0].type_name()),
-                        span,
-                    )
-                })?;
-                Ok(Value::Bool(map.contains_key(&key)))
-            }
-            "len" => {
-                expect_arity("Map.len", 0, args.len(), span)?;
-                Ok(Value::Int(map.len() as i64))
-            }
-            _ => Err(RuntimeError::with_span(
-                RuntimeErrorKind::UndefinedSymbol,
-                format!("Map has no method `{method}`"),
-                span,
-            )),
-        },
-        other => Err(RuntimeError::with_span(
-            RuntimeErrorKind::UndefinedSymbol,
-            format!("type {} has no method `{method}`", other.type_name()),
-            span,
-        )),
-    }
-}
-
 fn match_pattern(
     pattern: &Pattern,
     val: &Value,
     bindings: &mut BTreeMap<String, Binding>,
+    program: &Program,
+    mod_idx: usize,
 ) -> bool {
     match &pattern.kind {
         PatternKind::Wildcard => true,
@@ -1966,17 +3183,18 @@ fn match_pattern(
         PatternKind::String(s) => matches!(val, Value::String(v) if v == s),
         PatternKind::Variant { path, args } => {
             let short = path.last().map(String::as_str).unwrap_or("");
-            if path.len() == 1 || (path.len() == 2 && matches!(path[0].as_str(), "Result" | "Option"))
+            if path.len() == 1
+                || (path.len() == 2 && matches!(path[0].as_str(), "Result" | "Option"))
             {
                 match (short, val) {
                     ("Ok", Value::Result(Ok(inner))) if args.len() == 1 => {
-                        return match_pattern(&args[0], inner, bindings);
+                        return match_pattern(&args[0], inner, bindings, program, mod_idx);
                     }
                     ("Err", Value::Result(Err(inner))) if args.len() == 1 => {
-                        return match_pattern(&args[0], inner, bindings);
+                        return match_pattern(&args[0], inner, bindings, program, mod_idx);
                     }
                     ("Some", Value::Option(Some(inner))) if args.len() == 1 => {
-                        return match_pattern(&args[0], inner, bindings);
+                        return match_pattern(&args[0], inner, bindings, program, mod_idx);
                     }
                     ("None", Value::Option(None)) if args.is_empty() => {
                         return true;
@@ -1985,66 +3203,76 @@ fn match_pattern(
                     _ => {}
                 }
             }
-            if path.len() == 2
+            if path.len() >= 2
                 && let Value::EnumVariant {
                     enum_name,
                     variant,
                     kind,
                 } = val
-                && enum_name == &path[0]
-                && variant == &path[1]
             {
-                match kind {
-                    EnumVariantKind::Unit => args.is_empty(),
-                    EnumVariantKind::Tuple(vals) => {
-                        vals.len() == args.len()
-                            && args
-                                .iter()
-                                .zip(vals.iter())
-                                .all(|(p, v)| match_pattern(p, v, bindings))
-                    }
-                    EnumVariantKind::Struct(_) => false,
+                let enum_path = &path[..path.len() - 1];
+                let pat_variant = &path[path.len() - 1];
+                let resolved_enum_name = program
+                    .resolve_enum(mod_idx, enum_path)
+                    .map(|(_, en)| en.name.as_str())
+                    .unwrap_or_else(|| enum_path.last().map(String::as_str).unwrap_or(""));
+                if enum_name == resolved_enum_name && variant == pat_variant {
+                    return match kind {
+                        EnumVariantKind::Unit => args.is_empty(),
+                        EnumVariantKind::Tuple(vals) => {
+                            vals.len() == args.len()
+                                && args
+                                    .iter()
+                                    .zip(vals.iter())
+                                    .all(|(p, v)| match_pattern(p, v, bindings, program, mod_idx))
+                        }
+                        EnumVariantKind::Struct(_) => false,
+                    };
                 }
-            } else {
-                false
             }
+            false
         }
         PatternKind::StructVariant {
             path,
             fields,
             has_rest: _,
         } => {
-            if path.len() == 2
+            if path.len() >= 2
                 && let Value::EnumVariant {
                     enum_name,
                     variant,
                     kind: EnumVariantKind::Struct(field_vals),
                 } = val
-                && enum_name == &path[0]
-                && variant == &path[1]
             {
-                for fp in fields {
-                    let Some(fv) = field_vals.get(&fp.name) else {
-                        return false;
-                    };
-                    if let Some(sub) = &fp.pattern {
-                        if !match_pattern(sub, fv, bindings) {
+                let enum_path = &path[..path.len() - 1];
+                let pat_variant = &path[path.len() - 1];
+                let resolved_enum_name = program
+                    .resolve_enum(mod_idx, enum_path)
+                    .map(|(_, en)| en.name.as_str())
+                    .unwrap_or_else(|| enum_path.last().map(String::as_str).unwrap_or(""));
+                if enum_name == resolved_enum_name && variant == pat_variant {
+                    for fp in fields {
+                        let Some(fv) = field_vals.get(&fp.name) else {
                             return false;
+                        };
+                        if let Some(sub) = &fp.pattern {
+                            if !match_pattern(sub, fv, bindings, program, mod_idx) {
+                                return false;
+                            }
+                        } else {
+                            bindings.insert(
+                                fp.name.clone(),
+                                Binding {
+                                    value: fv.clone(),
+                                    mutable: false,
+                                },
+                            );
                         }
-                    } else {
-                        bindings.insert(
-                            fp.name.clone(),
-                            Binding {
-                                value: fv.clone(),
-                                mutable: false,
-                            },
-                        );
                     }
+                    return true;
                 }
-                true
-            } else {
-                false
             }
+            false
         }
     }
 }

@@ -1,8 +1,11 @@
 use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -36,6 +39,21 @@ fn unique_temp_dir(label: &str) -> PathBuf {
 }
 
 #[test]
+fn cli_help_lists_all_nine_subcommands() {
+    let out = Command::new(vitro_bin())
+        .arg("--help")
+        .output()
+        .expect("run vitro --help");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    for cmd in [
+        "check", "query", "run", "test", "replay", "build", "fmt", "edit", "new",
+    ] {
+        assert!(stdout.contains(cmd), "help missing subcommand `{cmd}`");
+    }
+}
+
+#[test]
 fn cli_check_examples_succeeds_human_and_json() {
     let examples = repo_root().join("examples");
 
@@ -50,7 +68,10 @@ fn cli_check_examples_succeeds_human_and_json() {
         String::from_utf8_lossy(&human.stderr)
     );
     let human_out = String::from_utf8_lossy(&human.stdout);
-    assert!(human_out.contains("OK: checked 4 file(s), 0 errors, 0 warnings"));
+    assert!(
+        human_out.contains("OK: checked 8 file(s), 0 errors, 0 warnings"),
+        "unexpected human output: {human_out}"
+    );
 
     let json = Command::new(vitro_bin())
         .args(["check", "--json"])
@@ -60,7 +81,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     assert!(json.status.success());
     let json_out = String::from_utf8_lossy(&json.stdout);
     assert!(json_out.contains("\"ok\": true"));
-    assert!(json_out.contains("\"files_checked\": 4"));
+    assert!(json_out.contains("\"files_checked\": 8"));
     assert!(json_out.contains("\"error_count\": 0"));
 }
 
@@ -170,7 +191,7 @@ fn cli_test_and_replay_examples_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"ok\": true"));
-    assert!(stdout.contains("\"files_tested\": 4"));
+    assert!(stdout.contains("\"files_tested\": 5"));
     assert!(stdout.contains("\"failed\": 0"));
 
     // Find a generated trace JSON file and replay it via `vitro replay`
@@ -257,7 +278,7 @@ fn cli_build_emits_rust_and_compiles_executable_binary() {
 }
 
 #[test]
-fn cli_fmt_checks_examples_and_formats_files() {
+fn cli_fmt_checks_examples_and_preserves_comments() {
     let examples = repo_root().join("examples");
     let check_examples = Command::new(vitro_bin())
         .args(["fmt", "--check"])
@@ -272,7 +293,16 @@ fn cli_fmt_checks_examples_and_formats_files() {
 
     let dir = unique_temp_dir("fmt");
     let file = dir.join("messy.vt");
-    fs::write(&file, "module fmt::test\nfn add(a:Int,b:Int)->Int{a+b}\n").unwrap();
+    let messy = r#"// leading comment
+module fmt::test
+
+// function comment
+fn add(a:Int,b:Int)->Int{
+  // inside body
+  a+b
+}
+"#;
+    fs::write(&file, messy).unwrap();
 
     let check_before = Command::new(vitro_bin())
         .args(["fmt", "--check"])
@@ -288,6 +318,11 @@ fn cli_fmt_checks_examples_and_formats_files() {
         .expect("run fmt on messy file");
     assert!(fmt_apply.status.success());
 
+    let formatted = fs::read_to_string(&file).unwrap();
+    assert!(formatted.contains("// leading comment"));
+    assert!(formatted.contains("// function comment"));
+    assert!(formatted.contains("// inside body"));
+
     let check_after = Command::new(vitro_bin())
         .args(["fmt", "--check"])
         .arg(&file)
@@ -299,11 +334,12 @@ fn cli_fmt_checks_examples_and_formats_files() {
 }
 
 #[test]
-fn cli_edit_applies_add_effect_replace_fn_and_add_variant() {
+fn cli_edit_applies_add_effect_replace_fn_and_add_variant_preserving_comments() {
     let dir = unique_temp_dir("edit");
     let file = dir.join("editable.vt");
     let initial = r#"module app::edit
 
+// Execution mode enum
 enum Mode {
   Fast,
   Safe,
@@ -316,6 +352,7 @@ fn describe(m: Mode) -> String {
   }
 }
 
+// Greet user
 fn greet(name: String) -> Unit {
   io.println("hi " + name)
 }
@@ -334,7 +371,7 @@ fn greet(name: String) -> Unit {
     assert!(dry_out.contains("\"ok\": true"));
     assert_eq!(fs::read_to_string(&file).unwrap(), initial);
 
-    // 2. Apply add-effect writes file back and passes check
+    // 2. Apply add-effect writes file back, preserves comments, and passes check
     let apply_eff = Command::new(vitro_bin())
         .args(["edit", "--json", "add-effect"])
         .arg(&file)
@@ -342,11 +379,10 @@ fn greet(name: String) -> Unit {
         .output()
         .expect("run edit add-effect");
     assert!(apply_eff.status.success());
-    assert!(
-        fs::read_to_string(&file)
-            .unwrap()
-            .contains("effects [io.write]")
-    );
+    let after_eff = fs::read_to_string(&file).unwrap();
+    assert!(after_eff.contains("effects [io.write]"));
+    assert!(after_eff.contains("// Execution mode enum"));
+    assert!(after_eff.contains("// Greet user"));
 
     // 3. Apply replace-fn
     let replace = Command::new(vitro_bin())
@@ -356,11 +392,9 @@ fn greet(name: String) -> Unit {
         .output()
         .expect("run edit replace-fn");
     assert!(replace.status.success());
-    assert!(
-        fs::read_to_string(&file)
-            .unwrap()
-            .contains("io.println(\"hello \" + name)")
-    );
+    let after_replace = fs::read_to_string(&file).unwrap();
+    assert!(after_replace.contains("io.println(\"hello \" + name)"));
+    assert!(after_replace.contains("// Greet user"));
 
     // 4. Apply add-variant triggers E2002 on non-exhaustive match and exits 1
     let add_var = Command::new(vitro_bin())
@@ -374,6 +408,393 @@ fn greet(name: String) -> Unit {
     assert!(add_var_out.contains("\"applied\": true"));
     assert!(add_var_out.contains("\"ok\": false"));
     assert!(add_var_out.contains("\"code\": \"E2002\""));
+    assert!(
+        fs::read_to_string(&file)
+            .unwrap()
+            .contains("// Execution mode enum")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_new_scaffolds_formatted_runnable_and_buildable_project() {
+    let base = unique_temp_dir("new_proj");
+    let proj = base.join("my-demo");
+    let bin_path = base.join("my_demo_bin");
+
+    let scaffold = Command::new(vitro_bin())
+        .arg("new")
+        .arg(&proj)
+        .output()
+        .expect("run vitro new");
+    assert!(
+        scaffold.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&scaffold.stderr)
+    );
+    assert!(proj.join("vitro.toml").is_file());
+    assert!(proj.join("src/models.vt").is_file());
+    assert!(proj.join("src/main.vt").is_file());
+    assert!(
+        fs::read_to_string(proj.join("vitro.toml"))
+            .unwrap()
+            .contains("name = \"my_demo\"")
+    );
+
+    // Re-running on existing project fails cleanly
+    let dup = Command::new(vitro_bin())
+        .arg("new")
+        .arg(&proj)
+        .output()
+        .expect("run vitro new on existing project");
+    assert_eq!(dup.status.code(), Some(1));
+
+    // fmt --check passes on scaffolded files
+    let fmt_check = Command::new(vitro_bin())
+        .args(["fmt", "--check"])
+        .arg(&proj)
+        .output()
+        .expect("run fmt --check on scaffolded project");
+    assert!(
+        fmt_check.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&fmt_check.stdout)
+    );
+
+    // check, test, run, and build all succeed
+    let check = Command::new(vitro_bin())
+        .args(["check", "--json"])
+        .arg(&proj)
+        .output()
+        .expect("check scaffolded project");
+    assert!(check.status.success());
+    assert!(String::from_utf8_lossy(&check.stdout).contains("\"files_checked\": 2"));
+
+    let test = Command::new(vitro_bin())
+        .arg("test")
+        .arg(&proj)
+        .output()
+        .expect("test scaffolded project");
+    assert!(test.status.success());
+
+    let run = Command::new(vitro_bin())
+        .arg("run")
+        .arg(&proj)
+        .output()
+        .expect("run scaffolded project");
+    assert!(run.status.success());
+    assert!(String::from_utf8_lossy(&run.stdout).contains("Hello, world (#1)!"));
+
+    let build = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&bin_path)
+        .arg(&proj)
+        .output()
+        .expect("build scaffolded project");
+    assert!(
+        build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin_out = Command::new(&bin_path)
+        .output()
+        .expect("execute scaffolded binary");
+    assert!(bin_out.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&bin_out.stdout).trim(),
+        "Hello, world (#1)!"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_task_hub_multifile_project_check_query_test_replay_run_and_build() {
+    let task_hub = repo_root().join("examples").join("task_hub");
+    let manifest = task_hub.join("vitro.toml");
+    let trace_dir = unique_temp_dir("task_hub_traces");
+    let bin_dir = unique_temp_dir("task_hub_bin");
+    let bin_path = bin_dir.join("task_hub");
+
+    // 1. Check via directory and via vitro.toml
+    let check_dir = Command::new(vitro_bin())
+        .args(["check", "--json"])
+        .arg(&task_hub)
+        .output()
+        .expect("check task_hub dir");
+    assert!(check_dir.status.success());
+    let check_json = String::from_utf8_lossy(&check_dir.stdout);
+    assert!(check_json.contains("\"ok\": true"));
+    assert!(check_json.contains("\"files_checked\": 4"));
+
+    let check_toml = Command::new(vitro_bin())
+        .arg("check")
+        .arg(&manifest)
+        .output()
+        .expect("check task_hub/vitro.toml");
+    assert!(check_toml.status.success());
+    assert!(
+        String::from_utf8_lossy(&check_toml.stdout)
+            .contains("OK: checked 4 file(s), 0 errors, 0 warnings")
+    );
+
+    // 2. Query & impact across multi-file project
+    let query_page = Command::new(vitro_bin())
+        .args(["query", "--json"])
+        .arg(&task_hub)
+        .arg("Page")
+        .output()
+        .expect("query Page in task_hub");
+    assert!(query_page.status.success());
+    let query_out = String::from_utf8_lossy(&query_page.stdout);
+    assert!(query_out.contains("\"name\": \"Page\""));
+    assert!(query_out.contains("struct Page<T>"));
+
+    let query_impact = Command::new(vitro_bin())
+        .args(["query", "--json", "--impact"])
+        .arg(&task_hub)
+        .arg("Task")
+        .output()
+        .expect("query --impact Task in task_hub");
+    assert!(query_impact.status.success());
+    assert!(String::from_utf8_lossy(&query_impact.stdout).contains("\"symbol\": \"Task\""));
+
+    // 3. Run in VM
+    let run = Command::new(vitro_bin())
+        .args(["run", "--json"])
+        .arg(&task_hub)
+        .output()
+        .expect("run task_hub");
+    assert!(
+        run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let run_out = String::from_utf8_lossy(&run.stdout);
+    assert!(run_out.contains("\"ok\": true"));
+    assert!(run_out.contains("\\\"project\\\":\\\"task_hub\\\""));
+
+    // 4. Test + trace generation + multi-file replay
+    let test = Command::new(vitro_bin())
+        .args(["test", "--json", "--trace-dir"])
+        .arg(&trace_dir)
+        .arg(&task_hub)
+        .output()
+        .expect("test task_hub");
+    assert!(
+        test.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&test.stdout),
+        String::from_utf8_lossy(&test.stderr)
+    );
+    let test_out = String::from_utf8_lossy(&test.stdout);
+    assert!(test_out.contains("\"ok\": true"));
+    assert!(test_out.contains("\"passed\": 7"));
+    assert!(test_out.contains("\"failed\": 0"));
+
+    let trace_file = fs::read_dir(&trace_dir)
+        .expect("read task_hub trace dir")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.contains("task_hub") && n.ends_with(".json"))
+        })
+        .expect("task_hub trace file must exist");
+
+    let replay = Command::new(vitro_bin())
+        .args(["replay", "--json", "--source"])
+        .arg(&task_hub)
+        .arg(&trace_file)
+        .output()
+        .expect("replay task_hub trace");
+    assert!(
+        replay.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert!(String::from_utf8_lossy(&replay.stdout).contains("\"matched\": true"));
+
+    // 5. Build native binary + emit Rust + execute binary
+    let emit = Command::new(vitro_bin())
+        .args(["build", "--emit-rust"])
+        .arg(&task_hub)
+        .output()
+        .expect("emit-rust task_hub");
+    assert!(emit.status.success());
+    assert!(String::from_utf8_lossy(&emit.stdout).contains("__vt_mod_"));
+
+    let build = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&bin_path)
+        .arg(&task_hub)
+        .output()
+        .expect("build task_hub binary");
+    assert!(
+        build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    let bin_out = Command::new(&bin_path)
+        .output()
+        .expect("execute task_hub binary");
+    assert!(
+        bin_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bin_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&bin_out.stdout);
+    assert!(stdout.contains("\"project\":\"task_hub\""));
+    assert!(stdout.contains("\"total\":2"));
+    assert!(stdout.contains("#1 Design multi-file modules [done]"));
+    assert!(stdout.contains("#3 Ship native CLI [in_progress]"));
+
+    let _ = fs::remove_dir_all(&trace_dir);
+    let _ = fs::remove_dir_all(&bin_dir);
+}
+
+#[test]
+fn cli_generics_closures_json_sha256_and_http_serve_e2e() {
+    let dir = unique_temp_dir("v2_features");
+    let feature_file = dir.join("pipeline.vt");
+    let server_file = dir.join("server.vt");
+    let feature_bin = dir.join("pipeline_bin");
+    let server_bin = dir.join("server_bin");
+
+    let feature_src = r#"module demo::pipeline
+
+struct Boxed<T> {
+  item: T,
+}
+
+fn transform<T>(b: Boxed<T>, f: Fn(T) -> T) -> T {
+  f(b.item)
+}
+
+fn main() -> Result<Unit, String> effects [io.write] {
+  let b = Boxed { item: 20 }
+  let val = transform(b, |n| n + 1)
+  let nums = [1, 2, 3, 4].map(|x| x * 2).filter(|x| x >= 6)
+  let sum = nums.fold(0, |acc, x| acc + x)
+  let raw = "{\"service\":\"task_hub\",\"count\":3}"
+  let obj = json.parse_object(raw)?
+  let svc = match obj["service"] {
+    Some(s) => s,
+    None => "none",
+  }
+  let digest = hash.sha256("abc")
+  io.println(svc + ":" + to_string(val + sum) + ":" + digest)
+  Ok(())
+}
+"#;
+    fs::write(&feature_file, feature_src).unwrap();
+
+    let check = Command::new(vitro_bin())
+        .arg("check")
+        .arg(&feature_file)
+        .output()
+        .expect("check v2 feature file");
+    assert!(
+        check.status.success(),
+        "stdout: {}",
+        String::from_utf8_lossy(&check.stdout)
+    );
+
+    let run = Command::new(vitro_bin())
+        .arg("run")
+        .arg(&feature_file)
+        .output()
+        .expect("run v2 feature file");
+    assert!(run.status.success());
+    let expected_line = "task_hub:35:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert!(String::from_utf8_lossy(&run.stdout).contains(expected_line));
+
+    let build = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&feature_bin)
+        .arg(&feature_file)
+        .output()
+        .expect("build v2 feature binary");
+    assert!(
+        build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let bin_out = Command::new(&feature_bin)
+        .output()
+        .expect("execute v2 feature binary");
+    assert!(bin_out.status.success());
+    assert_eq!(String::from_utf8_lossy(&bin_out.stdout).trim(), expected_line);
+
+    // Live http.serve native binary test via CLI
+    let probe = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().expect("local addr").port();
+    drop(probe);
+
+    let server_src = format!(
+        r#"module demo::http_cli
+
+fn main() -> Result<Unit, String> effects [net.http, io.write] {{
+  let prefix = "cli:"
+  let handled = http.serve({port}, 2, |method, path| prefix + method + " " + path)?
+  io.println("served=" + to_string(handled))
+  Ok(())
+}}
+"#
+    );
+    fs::write(&server_file, server_src).unwrap();
+
+    let build_srv = Command::new(vitro_bin())
+        .args(["build", "-o"])
+        .arg(&server_bin)
+        .arg(&server_file)
+        .output()
+        .expect("build http.serve binary");
+    assert!(
+        build_srv.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_srv.stderr)
+    );
+
+    let child = Command::new(&server_bin)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn http.serve binary");
+
+    let handle = thread::spawn(move || {
+        let mut responses = Vec::new();
+        for path in ["/ping", "/tasks"] {
+            let mut got = None;
+            for _ in 0..250 {
+                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+                    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+                    stream.write_all(req.as_bytes()).expect("write request");
+                    let mut buf = String::new();
+                    stream.read_to_string(&mut buf).expect("read response");
+                    got = Some(buf);
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            responses.push(got.expect("failed to connect to http.serve binary"));
+        }
+        responses
+    });
+
+    let resps = handle.join().expect("client thread");
+    let srv_out = child.wait_with_output().expect("wait server process");
+    assert!(
+        srv_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&srv_out.stderr)
+    );
+    assert!(resps[0].ends_with("cli:GET /ping"), "resp0: {}", resps[0]);
+    assert!(resps[1].ends_with("cli:GET /tasks"), "resp1: {}", resps[1]);
+    assert_eq!(String::from_utf8_lossy(&srv_out.stdout).trim(), "served=2");
 
     let _ = fs::remove_dir_all(&dir);
 }
