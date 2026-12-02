@@ -1,0 +1,17 @@
+# macOS & Editors
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+
+# Build & Artifacts
+target/
+build/
+dist/
+*.o
+*.out
+
+# Environment
+.env
+.env.*
