@@ -1546,3 +1546,90 @@ fn bad_sync() -> Int {
         "expected E2003 for awaiting Int, got: {bad_diags:?}"
     );
 }
+
+#[test]
+fn p0_json_codec_http_sqlite_and_pg_checking() {
+    let ok_src = r#"
+module test::p0_ok
+
+enum Role {
+  Admin,
+  Member(Int),
+}
+
+struct Account {
+  id: Int,
+  name: String,
+  active: Bool,
+  role: Role,
+}
+
+fn pipeline(raw: String, db: String, pg_url: String) -> Result<Int, String>
+  effects [net.http, db.read, db.write]
+{
+  let acc = json.decode::<Account>(raw)?
+  let encoded = json.encode(acc)
+  let pretty = json.encode_pretty(acc)
+  let _b = json.get_bool(encoded, "active")
+  let _f = json.get_float(pretty, "id")
+  let _p = json.get_path("{\"user\":{\"tags\":[\"ops\"]}}", "user.tags.0")
+  let _ls = json.parse_list("[\"a\",\"b\"]")?
+
+  let headers = Map::new().set("X-Test", "1")
+  let _resp = http.request("POST", "http://127.0.0.1:8080/items", headers, encoded)?
+  let _post = http.post("http://127.0.0.1:8080/items", "{}", "application/json")?
+
+  let n1 = sqlite.exec(db, "CREATE TABLE t(id INTEGER, name TEXT)")?
+  let n2 = sqlite.exec_params(db, "INSERT INTO t VALUES(?, ?)", ["1", "alice"])?
+  let rows = sqlite.query_params(db, "SELECT name FROM t WHERE id = ?", ["1"])?
+
+  let pn = pg.exec_params(pg_url, "INSERT INTO t VALUES(?, ?)", ["2", "bob"])?
+  let prows = pg.query_params(pg_url, "SELECT name FROM t WHERE id = ?", ["2"])?
+  Ok(n1 + n2 + rows.len() + pn + prows.len())
+}
+
+async fn async_fetch(url: String) -> Result<String, String> effects [async.io] {
+  let _resp = async_io.http_request("GET", url, Map::new(), "").await?
+  async_io.http_post(url, "{\"ok\":true}", "application/json").await
+}
+"#;
+    let ok_diags = check_source("p0_ok.vt", ok_src);
+    assert!(
+        ok_diags.is_empty(),
+        "expected 0 diagnostics for P0 capabilities, got: {ok_diags:?}"
+    );
+
+    let bad_src = r#"
+module test::p0_bad
+
+struct Item {
+  id: Int,
+}
+
+fn missing_effects_and_turbo(raw: String, db: String, pg_url: String) -> Int {
+  let _d = json.decode(raw)
+  let _r1 = sqlite.query(db, "SELECT 1")
+  let _r2 = pg.exec(pg_url, "DELETE FROM t")
+  0
+}
+"#;
+    let bad_diags = check_source("p0_bad.vt", bad_src);
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2003" && d.message.contains("requires 1 type argument")),
+        "expected missing turbofish E2003, got: {bad_diags:?}"
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2001" && d.message.contains("db.read")),
+        "expected missing db.read E2001, got: {bad_diags:?}"
+    );
+    assert!(
+        bad_diags
+            .iter()
+            .any(|d| d.code == "E2001" && d.message.contains("db.write")),
+        "expected missing db.write E2001, got: {bad_diags:?}"
+    );
+}

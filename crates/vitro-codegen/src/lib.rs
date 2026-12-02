@@ -1578,4 +1578,144 @@ async fn main() -> Result<Unit, String> effects [async.io, io.write] {{
         );
         let _ = elapsed;
     }
+
+    #[test]
+    fn compiles_and_runs_p0_json_codec_sqlite_and_postgres() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::thread;
+
+        let dir = std::env::temp_dir().join(format!("vitro_p0_native_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+        let db_path = dir.join("native.db");
+        let db_str = db_path.to_string_lossy().replace('\\', "/");
+
+        let pg_listener = TcpListener::bind("127.0.0.1:0").expect("bind pg");
+        let pg_port = pg_listener.local_addr().unwrap().port();
+        let pg_srv = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = pg_listener.accept().unwrap();
+                let mut hdr = [0u8; 4];
+                s.read_exact(&mut hdr).unwrap();
+                let slen = i32::from_be_bytes(hdr) as usize;
+                let mut sbody = vec![0u8; slen - 4];
+                s.read_exact(&mut sbody).unwrap();
+
+                s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
+                    .unwrap();
+
+                loop {
+                    let mut mh = [0u8; 5];
+                    if s.read_exact(&mut mh).is_err() {
+                        break;
+                    }
+                    let tag = mh[0];
+                    let len = i32::from_be_bytes([mh[1], mh[2], mh[3], mh[4]]) as usize - 4;
+                    let mut mbody = vec![0u8; len];
+                    if len > 0 {
+                        s.read_exact(&mut mbody).unwrap();
+                    }
+                    match tag {
+                        b'Q' => {
+                            let sql = String::from_utf8_lossy(
+                                mbody.strip_suffix(&[0]).unwrap_or(&mbody),
+                            )
+                            .into_owned();
+                            if sql.to_uppercase().starts_with("SELECT") {
+                                let mut td = Vec::new();
+                                td.extend_from_slice(&1_i16.to_be_bytes());
+                                td.extend_from_slice(b"msg\0");
+                                td.extend_from_slice(&[0u8; 18]);
+                                let mut tpkt = vec![b'T'];
+                                tpkt.extend_from_slice(&((td.len() + 4) as i32).to_be_bytes());
+                                tpkt.extend_from_slice(&td);
+                                s.write_all(&tpkt).unwrap();
+
+                                let mut dr = Vec::new();
+                                dr.extend_from_slice(&1_i16.to_be_bytes());
+                                dr.extend_from_slice(&5_i32.to_be_bytes());
+                                dr.extend_from_slice(b"pg-ok");
+                                let mut dpkt = vec![b'D'];
+                                dpkt.extend_from_slice(&((dr.len() + 4) as i32).to_be_bytes());
+                                dpkt.extend_from_slice(&dr);
+                                s.write_all(&dpkt).unwrap();
+                            }
+                            let mut cpkt = vec![b'C'];
+                            let cmsg = b"INSERT 0 1\0";
+                            cpkt.extend_from_slice(&((cmsg.len() + 4) as i32).to_be_bytes());
+                            cpkt.extend_from_slice(cmsg);
+                            s.write_all(&cpkt).unwrap();
+                            s.write_all(&[b'Z', 0, 0, 0, 5, b'I']).unwrap();
+                        }
+                        b'X' => break,
+                        _ => {}
+                    }
+                }
+            }
+        });
+
+        let src = format!(
+            r#"
+module demo::p0_native
+
+enum Status {{
+  Ok,
+  Code(Int),
+}}
+
+struct Payload {{
+  id: Int,
+  note: Option<String>,
+  status: Status,
+}}
+
+fn main() -> Result<Unit, String> effects [db.write, db.read, io.write] {{
+  let p = Payload {{ id: 9, note: None, status: Status::Code(201) }}
+  let raw = json.encode(p)
+  let back = json.decode::<Payload>(raw)?
+  assert(back.id == 9, "native json decode id")
+
+  let _ = sqlite.exec("{db_str}", "CREATE TABLE items(id INT, label TEXT)")?
+  let n = sqlite.exec_params("{db_str}", "INSERT INTO items VALUES(?, ?)", ["9", "hi'native"])?
+  let rows = sqlite.query_params("{db_str}", "SELECT label FROM items WHERE id = ?", ["9"])?
+
+  let pg_url = "postgres://postgres@127.0.0.1:{pg_port}/db"
+  let pn = pg.exec(pg_url, "INSERT INTO t VALUES (1)")?
+  let prows = pg.query(pg_url, "SELECT msg FROM t")?
+
+  let lbl = match rows[0]["label"] {{
+    Some(v) => v,
+    None => "",
+  }}
+  let pg_msg = match prows[0]["msg"] {{
+    Some(v) => v,
+    None => "",
+  }}
+  io.println(to_string(n) + "|" + lbl + "|" + to_string(pn) + "|" + pg_msg)
+  Ok(())
+}}
+"#
+        );
+
+        let diags = check_source("p0_native.vt", &src);
+        let errors: Vec<_> = diags
+            .iter()
+            .filter(|d| d.severity == vitro_check::Severity::Error)
+            .collect();
+        assert!(errors.is_empty(), "errors: {errors:?}");
+
+        let out = compile_and_run(&src, "p0_native");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1|hi'native|1|pg-ok"
+        );
+        pg_srv.join().unwrap();
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

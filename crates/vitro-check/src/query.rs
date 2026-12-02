@@ -619,6 +619,7 @@ fn expr_references(expr: &Expr, symbol: &str) -> bool {
             receiver,
             method,
             args,
+            ..
         } => {
             let cap_match = matches!(
                 &receiver.kind,

@@ -1327,6 +1327,20 @@ impl Parser {
                     continue;
                 }
                 let (member, m_span) = self.expect_ident()?;
+                let mut type_args = Vec::new();
+                if matches!(self.peek().kind, TokenKind::ColonColon)
+                    && matches!(self.peek_n(1).kind, TokenKind::Lt)
+                {
+                    self.advance(); // ::
+                    self.advance(); // <
+                    while !self.check(&TokenKind::Gt) && !self.at_eof() {
+                        type_args.push(self.parse_type_expr()?);
+                        if !self.eat(&TokenKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(&TokenKind::Gt)?;
+                }
                 if self.eat(&TokenKind::LParen) {
                     let mut args = Vec::new();
                     while !self.check(&TokenKind::RParen) && !self.at_eof() {
@@ -1341,10 +1355,14 @@ impl Parser {
                         kind: ExprKind::MethodCall {
                             receiver: Box::new(expr),
                             method: member,
+                            type_args,
                             args,
                         },
                         span,
                     };
+                } else if !type_args.is_empty() {
+                    self.error_here("expected `(` after method type arguments `::<...>`", None);
+                    return None;
                 } else {
                     let span = expr.span.merge(m_span);
                     expr = Expr {

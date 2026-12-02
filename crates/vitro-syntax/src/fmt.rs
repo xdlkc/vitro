@@ -583,10 +583,22 @@ impl<'a> Formatter<'a> {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
                 self.format_postfix_target(receiver, indent, allow_struct_lit);
-                let _ = write!(self.out, ".{method}(");
+                let _ = write!(self.out, ".{method}");
+                if !type_args.is_empty() {
+                    self.out.push_str("::<");
+                    for (idx, ty) in type_args.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.out.push_str(&format_type_expr(ty));
+                    }
+                    self.out.push('>');
+                }
+                self.out.push('(');
                 for (idx, arg) in args.iter().enumerate() {
                     if idx > 0 {
                         self.out.push_str(", ");

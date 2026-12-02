@@ -404,4 +404,24 @@ pub async fn run_flow(e: Event) -> Result<String, String> effects [async.io] {
         assert!(f1.contains("async_io.read_text(\"b.txt\").await?"));
         assert!(f1.contains("// Trait comment"));
     }
+
+    #[test]
+    fn parses_and_formats_method_turbofish() {
+        let src = r#"module app::turbo
+
+struct User {
+  name: String,
+  scores: List<Option<Int>>,
+}
+
+pub fn run(raw: String) -> Result<User, String> {
+  json.decode::<User>(raw)
+}
+"#;
+        let m1 = parse_module(src).expect("turbofish method call should parse");
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse turbofish");
+        assert_eq!(f1, format_module(&m2));
+        assert!(f1.contains("json.decode::<User>(raw)"));
+    }
 }

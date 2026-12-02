@@ -400,6 +400,57 @@ impl<'a> Checker<'a> {
                 vec![],
             ),
         );
+        json_methods.insert(
+            "get_bool".to_string(),
+            cap_method(
+                vec![("raw", Ty::String), ("key", Ty::String)],
+                Ty::Option(Box::new(Ty::Bool)),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "get_float".to_string(),
+            cap_method(
+                vec![("raw", Ty::String), ("key", Ty::String)],
+                Ty::Option(Box::new(Ty::Float)),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "get_path".to_string(),
+            cap_method(
+                vec![("raw", Ty::String), ("path", Ty::String)],
+                Ty::Option(Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "parse_list".to_string(),
+            cap_method(
+                vec![("raw", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "encode".to_string(),
+            cap_method(vec![("val", Ty::Unknown)], Ty::String, vec![]),
+        );
+        json_methods.insert(
+            "encode_pretty".to_string(),
+            cap_method(vec![("val", Ty::Unknown)], Ty::String, vec![]),
+        );
+        json_methods.insert(
+            "decode".to_string(),
+            cap_method(
+                vec![("raw", Ty::String)],
+                Ty::Result(Box::new(Ty::Unknown), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
         self.capabilities.insert(
             "json".to_string(),
             CapabilityInfo {
@@ -413,6 +464,37 @@ impl<'a> Checker<'a> {
             cap_method(
                 vec![("url", Ty::String)],
                 Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["net.http"],
+            ),
+        );
+        http_methods.insert(
+            "post".to_string(),
+            cap_method(
+                vec![
+                    ("url", Ty::String),
+                    ("body", Ty::String),
+                    ("content_type", Ty::String),
+                ],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["net.http"],
+            ),
+        );
+        http_methods.insert(
+            "request".to_string(),
+            cap_method(
+                vec![
+                    ("method", Ty::String),
+                    ("url", Ty::String),
+                    (
+                        "headers",
+                        Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                    ),
+                    ("body", Ty::String),
+                ],
+                Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::String), Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
                 vec!["net.http"],
             ),
         );
@@ -560,6 +642,40 @@ impl<'a> Checker<'a> {
             ),
         );
         async_io_methods.insert(
+            "http_post".to_string(),
+            cap_method(
+                vec![
+                    ("url", Ty::String),
+                    ("body", Ty::String),
+                    ("content_type", Ty::String),
+                ],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::String),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "http_request".to_string(),
+            cap_method(
+                vec![
+                    ("method", Ty::String),
+                    ("url", Ty::String),
+                    (
+                        "headers",
+                        Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                    ),
+                    ("body", Ty::String),
+                ],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::String), Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
             "http_serve".to_string(),
             cap_method(
                 vec![
@@ -608,6 +724,126 @@ impl<'a> Checker<'a> {
             "async_io".to_string(),
             CapabilityInfo {
                 methods: async_io_methods,
+            },
+        );
+
+        let mut sqlite_methods = HashMap::new();
+        sqlite_methods.insert(
+            "exec".to_string(),
+            cap_method(
+                vec![("db_path", Ty::String), ("sql", Ty::String)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["db.write"],
+            ),
+        );
+        sqlite_methods.insert(
+            "exec_params".to_string(),
+            cap_method(
+                vec![
+                    ("db_path", Ty::String),
+                    ("sql", Ty::String),
+                    ("params", Ty::List(Box::new(Ty::String))),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["db.write"],
+            ),
+        );
+        sqlite_methods.insert(
+            "query".to_string(),
+            cap_method(
+                vec![("db_path", Ty::String), ("sql", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::String),
+                    )))),
+                    Box::new(Ty::String),
+                ),
+                vec!["db.read"],
+            ),
+        );
+        sqlite_methods.insert(
+            "query_params".to_string(),
+            cap_method(
+                vec![
+                    ("db_path", Ty::String),
+                    ("sql", Ty::String),
+                    ("params", Ty::List(Box::new(Ty::String))),
+                ],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::String),
+                    )))),
+                    Box::new(Ty::String),
+                ),
+                vec!["db.read"],
+            ),
+        );
+        self.capabilities.insert(
+            "sqlite".to_string(),
+            CapabilityInfo {
+                methods: sqlite_methods,
+            },
+        );
+
+        let mut pg_methods = HashMap::new();
+        pg_methods.insert(
+            "exec".to_string(),
+            cap_method(
+                vec![("conn_url", Ty::String), ("sql", Ty::String)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["db.write"],
+            ),
+        );
+        pg_methods.insert(
+            "exec_params".to_string(),
+            cap_method(
+                vec![
+                    ("conn_url", Ty::String),
+                    ("sql", Ty::String),
+                    ("params", Ty::List(Box::new(Ty::String))),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["db.write"],
+            ),
+        );
+        pg_methods.insert(
+            "query".to_string(),
+            cap_method(
+                vec![("conn_url", Ty::String), ("sql", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::String),
+                    )))),
+                    Box::new(Ty::String),
+                ),
+                vec!["db.read"],
+            ),
+        );
+        pg_methods.insert(
+            "query_params".to_string(),
+            cap_method(
+                vec![
+                    ("conn_url", Ty::String),
+                    ("sql", Ty::String),
+                    ("params", Ty::List(Box::new(Ty::String))),
+                ],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::String),
+                    )))),
+                    Box::new(Ty::String),
+                ),
+                vec!["db.read"],
+            ),
+        );
+        self.capabilities.insert(
+            "pg".to_string(),
+            CapabilityInfo {
+                methods: pg_methods,
             },
         );
     }
@@ -2751,10 +2987,12 @@ impl<'a> Checker<'a> {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => self.check_method_call_expr(
                 receiver,
                 method,
+                type_args,
                 args,
                 expr.span,
                 ctx,
@@ -3653,10 +3891,12 @@ impl<'a> Checker<'a> {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn check_method_call_expr(
         &mut self,
         receiver: &Expr,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
         ctx: &mut FnCtx,
@@ -3672,6 +3912,7 @@ impl<'a> Checker<'a> {
                     cap_name,
                     &cap,
                     method,
+                    type_args,
                     args,
                     call_span,
                     ctx,
@@ -3720,6 +3961,7 @@ impl<'a> Checker<'a> {
                             &format!("{mod_key}::{cap_name}"),
                             cap,
                             method,
+                            type_args,
                             args,
                             call_span,
                             ctx,
@@ -3742,6 +3984,17 @@ impl<'a> Checker<'a> {
                     return Ty::Unknown;
                 }
             }
+        }
+
+        if !type_args.is_empty() {
+            self.emit(
+                "E2003",
+                Severity::Error,
+                call_span,
+                format!("method `{method}` does not accept type arguments"),
+                None,
+                None,
+            );
         }
 
         // Value method call
@@ -3918,6 +4171,7 @@ impl<'a> Checker<'a> {
         cap_name: &str,
         cap: &CapabilityInfo,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Expr],
         call_span: Span,
         ctx: &mut FnCtx,
@@ -3925,6 +4179,54 @@ impl<'a> Checker<'a> {
         expected: Option<&Ty>,
     ) -> Ty {
         if let Some(m_info) = cap.methods.get(method) {
+            if cap_name == "json" && method == "decode" {
+                self.check_arity("json.decode", 1, args.len(), call_span);
+                let raw_arg_tys =
+                    self.check_args_with_expected(args, &[Some(&Ty::String)], ctx, in_contract);
+                if let Some(first_ty) = raw_arg_tys.first()
+                    && !Ty::String.is_compatible(first_ty)
+                {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        args[0].span,
+                        format!(
+                            "argument `raw` of `json.decode` expects `String`, found `{}`",
+                            first_ty.display()
+                        ),
+                        None,
+                        None,
+                    );
+                }
+                let target_ty = if type_args.len() == 1 {
+                    self.resolve_type_expr(&type_args[0], &ctx.type_params)
+                } else {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        call_span,
+                        format!(
+                            "method `json.decode` requires 1 type argument (for example `json.decode::<MyStruct>(raw)`), found {}",
+                            type_args.len()
+                        ),
+                        None,
+                        None,
+                    );
+                    Ty::Unknown
+                };
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                return Ty::Result(Box::new(target_ty), Box::new(Ty::String));
+            }
+            if !type_args.is_empty() {
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    call_span,
+                    format!("method `{cap_name}.{method}` does not accept type arguments"),
+                    None,
+                    None,
+                );
+            }
             if cap_name == "task" && method == "spawn" {
                 self.check_arity("task.spawn", 1, args.len(), call_span);
                 let exp_ret = match expected {

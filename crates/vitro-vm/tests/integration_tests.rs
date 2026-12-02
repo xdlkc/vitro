@@ -1501,3 +1501,258 @@ test "mock async_io works cleanly" {{
     assert!(test_rep.all_passed(), "{}", test_rep.to_human());
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn p0_json_codec_sqlite_postgres_v3_and_http_request_work() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+
+    let dir = unique_temp_dir("p0_vm");
+    let db_path = dir.join("app.db");
+    let db_str = db_path.to_string_lossy().replace('\\', "/");
+
+    // In-process pure-std PostgreSQL v3 mock server (MD5 auth + Simple Query + Extended Query).
+    let pg_listener = TcpListener::bind("127.0.0.1:0").expect("bind pg mock");
+    let pg_port = pg_listener.local_addr().unwrap().port();
+    let pg_server = thread::spawn(move || {
+        for _ in 0..4 {
+            let (mut s, _) = pg_listener.accept().unwrap();
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).unwrap();
+            let slen = i32::from_be_bytes(hdr) as usize;
+            let mut sbody = vec![0u8; slen - 4];
+            s.read_exact(&mut sbody).unwrap();
+
+            // Send AuthenticationMD5Password (tag 'R', code 5, salt [1,2,3,4])
+            let mut r = vec![b'R'];
+            r.extend_from_slice(&12_i32.to_be_bytes());
+            r.extend_from_slice(&5_i32.to_be_bytes());
+            r.extend_from_slice(&[1, 2, 3, 4]);
+            s.write_all(&r).unwrap();
+
+            // Read password packet 'p'
+            let mut ph = [0u8; 5];
+            s.read_exact(&mut ph).unwrap();
+            assert_eq!(ph[0], b'p');
+            let plen = i32::from_be_bytes([ph[1], ph[2], ph[3], ph[4]]) as usize - 4;
+            let mut pbody = vec![0u8; plen];
+            s.read_exact(&mut pbody).unwrap();
+            let pstr = String::from_utf8_lossy(&pbody);
+            assert!(pstr.starts_with("md5"), "expected md5 auth hash, got {pstr}");
+
+            // AuthOk + ReadyForQuery('I')
+            s.write_all(&[b'R', 0, 0, 0, 8, 0, 0, 0, 0, b'Z', 0, 0, 0, 5, b'I'])
+                .unwrap();
+
+            let mut bound_params: Vec<String> = Vec::new();
+            let mut last_sql = String::new();
+            loop {
+                let mut mh = [0u8; 5];
+                if s.read_exact(&mut mh).is_err() {
+                    break;
+                }
+                let tag = mh[0];
+                let len = i32::from_be_bytes([mh[1], mh[2], mh[3], mh[4]]) as usize - 4;
+                let mut mbody = vec![0u8; len];
+                if len > 0 {
+                    s.read_exact(&mut mbody).unwrap();
+                }
+                match tag {
+                    b'Q' => {
+                        last_sql = String::from_utf8_lossy(mbody.strip_suffix(&[0]).unwrap_or(&mbody)).into_owned();
+                        if last_sql.to_uppercase().starts_with("SELECT") {
+                            // RowDescription: 1 col "name"
+                            let mut td = Vec::new();
+                            td.extend_from_slice(&1_i16.to_be_bytes());
+                            td.extend_from_slice(b"name\0");
+                            td.extend_from_slice(&[0u8; 18]);
+                            let mut tpkt = vec![b'T'];
+                            tpkt.extend_from_slice(&((td.len() + 4) as i32).to_be_bytes());
+                            tpkt.extend_from_slice(&td);
+                            s.write_all(&tpkt).unwrap();
+
+                            // DataRow: "alice"
+                            let mut dr = Vec::new();
+                            dr.extend_from_slice(&1_i16.to_be_bytes());
+                            dr.extend_from_slice(&5_i32.to_be_bytes());
+                            dr.extend_from_slice(b"alice");
+                            let mut dpkt = vec![b'D'];
+                            dpkt.extend_from_slice(&((dr.len() + 4) as i32).to_be_bytes());
+                            dpkt.extend_from_slice(&dr);
+                            s.write_all(&dpkt).unwrap();
+                        }
+                        let mut cpkt = vec![b'C'];
+                        let cmsg = b"INSERT 0 1\0";
+                        cpkt.extend_from_slice(&((cmsg.len() + 4) as i32).to_be_bytes());
+                        cpkt.extend_from_slice(cmsg);
+                        s.write_all(&cpkt).unwrap();
+                        s.write_all(&[b'Z', 0, 0, 0, 5, b'I']).unwrap();
+                    }
+                    b'P' => {
+                        let sql_end = mbody[1..].iter().position(|&b| b == 0).unwrap() + 1;
+                        last_sql = String::from_utf8_lossy(&mbody[1..sql_end]).into_owned();
+                    }
+                    b'B' => {
+                        bound_params.clear();
+                        // skip portal\0 stmt\0 + fmt_count(2)
+                        let p0 = mbody.iter().position(|&b| b == 0).unwrap() + 1;
+                        let p1 = p0 + mbody[p0..].iter().position(|&b| b == 0).unwrap() + 1;
+                        let fc = i16::from_be_bytes([mbody[p1], mbody[p1 + 1]]) as usize;
+                        let mut off = p1 + 2 + fc * 2;
+                        let pc = i16::from_be_bytes([mbody[off], mbody[off + 1]]) as usize;
+                        off += 2;
+                        for _ in 0..pc {
+                            let plen = i32::from_be_bytes([mbody[off], mbody[off + 1], mbody[off + 2], mbody[off + 3]]) as usize;
+                            off += 4;
+                            bound_params.push(String::from_utf8_lossy(&mbody[off..off + plen]).into_owned());
+                            off += plen;
+                        }
+                    }
+                    b'E' => {
+                        if last_sql.to_uppercase().starts_with("SELECT") {
+                            let mut td = Vec::new();
+                            td.extend_from_slice(&1_i16.to_be_bytes());
+                            td.extend_from_slice(b"val\0");
+                            td.extend_from_slice(&[0u8; 18]);
+                            let mut tpkt = vec![b'T'];
+                            tpkt.extend_from_slice(&((td.len() + 4) as i32).to_be_bytes());
+                            tpkt.extend_from_slice(&td);
+                            s.write_all(&tpkt).unwrap();
+
+                            let val = bound_params.join("+");
+                            let mut dr = Vec::new();
+                            dr.extend_from_slice(&1_i16.to_be_bytes());
+                            dr.extend_from_slice(&(val.len() as i32).to_be_bytes());
+                            dr.extend_from_slice(val.as_bytes());
+                            let mut dpkt = vec![b'D'];
+                            dpkt.extend_from_slice(&((dr.len() + 4) as i32).to_be_bytes());
+                            dpkt.extend_from_slice(&dr);
+                            s.write_all(&dpkt).unwrap();
+                        }
+                        let mut cpkt = vec![b'C'];
+                        let cmsg = b"UPDATE 2\0";
+                        cpkt.extend_from_slice(&((cmsg.len() + 4) as i32).to_be_bytes());
+                        cpkt.extend_from_slice(cmsg);
+                        s.write_all(&cpkt).unwrap();
+                    }
+                    b'S' => {
+                        s.write_all(&[b'Z', 0, 0, 0, 5, b'I']).unwrap();
+                    }
+                    b'X' => break,
+                    _ => {}
+                }
+            }
+        }
+    });
+
+    // Local HTTP test server for http.request / http.post
+    let http_listener = TcpListener::bind("127.0.0.1:0").expect("bind http test");
+    let http_port = http_listener.local_addr().unwrap().port();
+    let http_server = thread::spawn(move || {
+        let (mut s, _) = http_listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = s.read(&mut buf);
+        let resp = "HTTP/1.1 201 Created\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncreated";
+        s.write_all(resp.as_bytes()).unwrap();
+    });
+
+    let src = format!(
+        r#"
+module app::p0_e2e
+
+enum Kind {{
+  Auto,
+  Manual(String),
+}}
+
+struct Record {{
+  id: Int,
+  note: Option<String>,
+  tags: List<String>,
+  kind: Kind,
+}}
+
+fn main() -> Result<String, String> effects [db.write, db.read, net.http] {{
+  // 1. Structured JSON encode + decode::<T>
+  let rec = Record {{
+    id: 7,
+    note: Some("ok"),
+    tags: ["prod", "v1"],
+    kind: Kind::Manual("cli"),
+  }}
+  let raw = json.encode(rec)
+  let dec = json.decode::<Record>(raw)?
+  assert(dec.id == 7 && dec.tags.len() == 2, "decoded record matches")
+  assert(json.get_path("{{\"nested\":[{{\"k\":\"bingo\"}}]}}", "nested.0.k") == Some("bingo"), "get_path")
+  assert(json.parse_list("[\"x\",1]")?.len() == 2, "parse_list")
+
+  // 2. Real SQLite file + param escaping guard against single quotes
+  let _ = sqlite.exec("{db_str}", "CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?
+  let ins = sqlite.exec_params(
+    "{db_str}",
+    "INSERT INTO users (id, name) VALUES (?, ?)",
+    ["1", "O'Reilly; DROP TABLE users;--"],
+  )?
+  assert(ins == 1, "sqlite inserted 1 row")
+  let rows = sqlite.query_params("{db_str}", "SELECT name FROM users WHERE id = ?", ["1"])?
+  assert(rows.len() == 1 && rows[0]["name"] == Some("O'Reilly; DROP TABLE users;--"), "sqlite query_params")
+
+  // 3. Postgres Wire Protocol v3.0 (MD5 auth + Simple + Extended Query)
+  let pg_url = "postgres://alice:pgpass@127.0.0.1:{pg_port}/mydb"
+  let p_ins = pg.exec(pg_url, "INSERT INTO items VALUES (1)")?
+  let p_rows = pg.query(pg_url, "SELECT name FROM items")?
+  let p_ext = pg.exec_params(pg_url, "UPDATE items SET name = ? WHERE id = ?", ["beta", "1"])?
+  let p_qext = pg.query_params(pg_url, "SELECT ? || ?", ["k1", "k2"])?
+  assert(p_ins == 1 && p_ext == 2, "pg affected counts")
+  assert(p_rows[0]["name"] == Some("alice"), "pg simple query")
+  assert(p_qext[0]["val"] == Some("k1+k2"), "pg extended query")
+
+  // 4. http.request against live TCP server
+  let hres = http.request("POST", "http://127.0.0.1:{http_port}/items", Map::new().set("X-App", "vitro"), "{{\"a\":1}}")?
+  assert(hres["status"] == Some("201"), "http status")
+
+  let p_val = match p_qext[0]["val"] {{
+    Some(v) => v,
+    None => "",
+  }}
+  let h_body = match hres["body"] {{
+    Some(v) => v,
+    None => "",
+  }}
+  Ok(dec.tags.join(",") + "|" + to_string(rows.len()) + "|" + p_val + "|" + h_body)
+}}
+
+test "mocked https request works offline" {{
+  mock http {{
+    fn request(method: String, url: String, headers: Map<String, String>, body: String) -> Result<Map<String, String>, String> {{
+      Ok(Map::new().set("status", "200").set("body", method + ":" + url))
+    }}
+  }}
+  let r = match http.request("GET", "https://example.com/api", Map::new(), "") {{
+    Ok(m) => m,
+    Err(_) => Map::new(),
+  }}
+  assert(r["status"] == Some("200") && r["body"] == Some("GET:https://example.com/api"), "mock https")
+}}
+"#
+    );
+
+    let diags = vitro_check::check_source("p0_e2e.vt", &src);
+    assert!(diags.is_empty(), "diagnostics: {diags:?}");
+
+    let module = parse_module(&src).expect("parse p0_e2e");
+    let rep = run_main("p0_e2e.vt", &module).expect("run p0_e2e");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::String(
+            "prod,v1|1|k1+k2|created".to_string()
+        ))))
+    );
+    let trep = run_tests("p0_e2e.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+
+    pg_server.join().unwrap();
+    http_server.join().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+}

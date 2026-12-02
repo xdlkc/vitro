@@ -14,7 +14,8 @@ use crate::CodegenError;
 use crate::prelude::{
     BUILTIN_CAP_ASYNC_IO_BODY, BUILTIN_CAP_ENV_BODY, BUILTIN_CAP_FS_BODY, BUILTIN_CAP_HASH_BODY,
     BUILTIN_CAP_HTTP_BODY, BUILTIN_CAP_IO_BODY, BUILTIN_CAP_JSON_BODY, BUILTIN_CAP_LOG_BODY,
-    BUILTIN_CAP_SYS_CLOCK_BODY, BUILTIN_CAP_TASK_BODY, PRELUDE_HEADER, builtin_capability_methods,
+    BUILTIN_CAP_PG_BODY, BUILTIN_CAP_SQLITE_BODY, BUILTIN_CAP_SYS_CLOCK_BODY,
+    BUILTIN_CAP_TASK_BODY, PRELUDE_HEADER, builtin_capability_methods,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +145,7 @@ fn classify_main_return(func: &FnDecl) -> MainReturnKind {
     }
 }
 
-const BUILTIN_CAPS: [(&str, &str); 10] = [
+const BUILTIN_CAPS: [(&str, &str); 12] = [
     ("io", BUILTIN_CAP_IO_BODY),
     ("sys_clock", BUILTIN_CAP_SYS_CLOCK_BODY),
     ("fs", BUILTIN_CAP_FS_BODY),
@@ -155,6 +156,8 @@ const BUILTIN_CAPS: [(&str, &str); 10] = [
     ("hash", BUILTIN_CAP_HASH_BODY),
     ("task", BUILTIN_CAP_TASK_BODY),
     ("async_io", BUILTIN_CAP_ASYNC_IO_BODY),
+    ("sqlite", BUILTIN_CAP_SQLITE_BODY),
+    ("pg", BUILTIN_CAP_PG_BODY),
 ];
 
 fn emit_program_builtin_capabilities(
@@ -794,6 +797,7 @@ impl Emitter {
                 receiver,
                 method,
                 args,
+                ..
             } => {
                 let r = self.emit_constraint_expr(receiver)?;
                 let mut a_strs = Vec::with_capacity(args.len());
@@ -816,11 +820,8 @@ impl Emitter {
         };
         let _ = writeln!(self.out, "{pad}{derive_attr}");
         let tp_decl = format_type_params_plain(&decl.type_params);
-        let _ = writeln!(
-            self.out,
-            "{pad}pub struct {}{tp_decl} {{",
-            safe_ident(&decl.name)
-        );
+        let sname = safe_ident(&decl.name);
+        let _ = writeln!(self.out, "{pad}pub struct {sname}{tp_decl} {{");
         for f in &decl.fields {
             let _ = writeln!(
                 self.out,
@@ -829,6 +830,83 @@ impl Emitter {
                 self.emit_type_expr(&f.ty)
             );
         }
+        let _ = writeln!(self.out, "{pad}}}\n");
+
+        if decl
+            .fields
+            .iter()
+            .all(|f| type_expr_is_json_compatible(&f.ty))
+        {
+            self.emit_struct_json_impls(decl);
+        }
+    }
+
+    fn emit_struct_json_impls(&mut self, decl: &StructDecl) {
+        let pad = self.pad(0);
+        let sname = safe_ident(&decl.name);
+        let tp_use = format_type_params_plain(&decl.type_params);
+        let tp_enc = format_json_impl_bounds(&decl.type_params, "crate::VitroJsonEncode");
+        let tp_dec = format_json_impl_bounds(&decl.type_params, "crate::VitroJsonDecode");
+
+        let _ = writeln!(
+            self.out,
+            "{pad}impl{tp_enc} crate::VitroJsonEncode for {sname}{tp_use} {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}    fn __vt_to_json_val(&self) -> crate::__VtJsonVal {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}        let mut __vt_j_map = std::collections::BTreeMap::new();"
+        );
+        for f in &decl.fields {
+            let fnm = safe_ident(&f.name);
+            let _ = writeln!(
+                self.out,
+                "{pad}        __vt_j_map.insert({}.to_string(), crate::VitroJsonEncode::__vt_to_json_val(&self.{fnm}));",
+                escape_rust_string(&f.name)
+            );
+        }
+        let _ = writeln!(
+            self.out,
+            "{pad}        crate::__VtJsonVal::Object(__vt_j_map)"
+        );
+        let _ = writeln!(self.out, "{pad}    }}");
+        let _ = writeln!(self.out, "{pad}}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "{pad}impl{tp_dec} crate::VitroJsonDecode for {sname}{tp_use} {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}    fn __vt_from_json_val(__vt_j_v: &crate::__VtJsonVal) -> Result<Self, String> {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}        let crate::__VtJsonVal::Object(__vt_j_obj) = __vt_j_v else {{ return Err(format!(\"expected JSON object for `{}`: {{}}\", __vt_j_v.to_compact_string())); }};",
+            decl.name
+        );
+        let _ = writeln!(self.out, "{pad}        Ok(Self {{");
+        for f in &decl.fields {
+            let fnm = safe_ident(&f.name);
+            let key_lit = escape_rust_string(&f.name);
+            if type_expr_is_option(&f.ty) {
+                let _ = writeln!(
+                    self.out,
+                    "{pad}            {fnm}: match __vt_j_obj.get({key_lit}) {{ Some(__fv) => crate::VitroJsonDecode::__vt_from_json_val(__fv)?, None => None }},"
+                );
+            } else {
+                let _ = writeln!(
+                    self.out,
+                    "{pad}            {fnm}: crate::VitroJsonDecode::__vt_from_json_val(__vt_j_obj.get({key_lit}).ok_or_else(|| format!(\"missing field `{}` for struct `{}`\"))?)?,",
+                    f.name, decl.name
+                );
+            }
+        }
+        let _ = writeln!(self.out, "{pad}        }})");
+        let _ = writeln!(self.out, "{pad}    }}");
         let _ = writeln!(self.out, "{pad}}}\n");
     }
 
@@ -846,11 +924,8 @@ impl Emitter {
         };
         let _ = writeln!(self.out, "{pad}{derive_attr}");
         let tp_decl = format_type_params_plain(&decl.type_params);
-        let _ = writeln!(
-            self.out,
-            "{pad}pub enum {}{tp_decl} {{",
-            safe_ident(&decl.name)
-        );
+        let ename = safe_ident(&decl.name);
+        let _ = writeln!(self.out, "{pad}pub enum {ename}{tp_decl} {{");
         for v in &decl.variants {
             let v_name = safe_ident(&v.name);
             match &v.kind {
@@ -875,6 +950,218 @@ impl Emitter {
                 }
             }
         }
+        let _ = writeln!(self.out, "{pad}}}\n");
+
+        let json_ok = decl.variants.iter().all(|v| match &v.kind {
+            VariantKind::Unit => true,
+            VariantKind::Tuple(tys) => tys.iter().all(type_expr_is_json_compatible),
+            VariantKind::Struct(fs) => fs.iter().all(|f| type_expr_is_json_compatible(&f.ty)),
+        });
+        if json_ok {
+            self.emit_enum_json_impls(decl);
+        }
+    }
+
+    fn emit_enum_json_impls(&mut self, decl: &EnumDecl) {
+        let pad = self.pad(0);
+        let ename = safe_ident(&decl.name);
+        let tp_use = format_type_params_plain(&decl.type_params);
+        let tp_enc = format_json_impl_bounds(&decl.type_params, "crate::VitroJsonEncode");
+        let tp_dec = format_json_impl_bounds(&decl.type_params, "crate::VitroJsonDecode");
+
+        let _ = writeln!(
+            self.out,
+            "{pad}impl{tp_enc} crate::VitroJsonEncode for {ename}{tp_use} {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}    fn __vt_to_json_val(&self) -> crate::__VtJsonVal {{"
+        );
+        let _ = writeln!(self.out, "{pad}        match self {{");
+        for v in &decl.variants {
+            let v_ident = safe_ident(&v.name);
+            let v_lit = escape_rust_string(&v.name);
+            match &v.kind {
+                VariantKind::Unit => {
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}            Self::{v_ident} => crate::__VtJsonVal::String({v_lit}.to_string()),"
+                    );
+                }
+                VariantKind::Tuple(tys) => {
+                    let bnames: Vec<String> =
+                        (0..tys.len()).map(|i| format!("__vt_j_{i}")).collect();
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}            Self::{v_ident}({}) => {{",
+                        bnames.join(", ")
+                    );
+                    let arr_elems: Vec<String> = bnames
+                        .iter()
+                        .map(|b| format!("crate::VitroJsonEncode::__vt_to_json_val({b})"))
+                        .collect();
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                let mut __m = std::collections::BTreeMap::new();"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                __m.insert({v_lit}.to_string(), crate::__VtJsonVal::Array(vec![{}]));",
+                        arr_elems.join(", ")
+                    );
+                    let _ = writeln!(self.out, "{pad}                crate::__VtJsonVal::Object(__m)");
+                    let _ = writeln!(self.out, "{pad}            }}");
+                }
+                VariantKind::Struct(fields) => {
+                    let pat_fields: Vec<String> = fields
+                        .iter()
+                        .map(|f| format!("{}: __vt_j_{}", safe_ident(&f.name), safe_ident(&f.name)))
+                        .collect();
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}            Self::{v_ident} {{ {} }} => {{",
+                        pat_fields.join(", ")
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                let mut __inner = std::collections::BTreeMap::new();"
+                    );
+                    for f in fields {
+                        let b = format!("__vt_j_{}", safe_ident(&f.name));
+                        let _ = writeln!(
+                            self.out,
+                            "{pad}                __inner.insert({}.to_string(), crate::VitroJsonEncode::__vt_to_json_val({b}));",
+                            escape_rust_string(&f.name)
+                        );
+                    }
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                let mut __m = std::collections::BTreeMap::new();"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                __m.insert({v_lit}.to_string(), crate::__VtJsonVal::Object(__inner));"
+                    );
+                    let _ = writeln!(self.out, "{pad}                crate::__VtJsonVal::Object(__m)");
+                    let _ = writeln!(self.out, "{pad}            }}");
+                }
+            }
+        }
+        let _ = writeln!(self.out, "{pad}        }}");
+        let _ = writeln!(self.out, "{pad}    }}");
+        let _ = writeln!(self.out, "{pad}}}\n");
+
+        let _ = writeln!(
+            self.out,
+            "{pad}impl{tp_dec} crate::VitroJsonDecode for {ename}{tp_use} {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}    fn __vt_from_json_val(__vt_j_v: &crate::__VtJsonVal) -> Result<Self, String> {{"
+        );
+        let _ = writeln!(self.out, "{pad}        match __vt_j_v {{");
+        let _ = writeln!(
+            self.out,
+            "{pad}            crate::__VtJsonVal::String(__s) => match __s.as_str() {{"
+        );
+        for v in &decl.variants {
+            if matches!(v.kind, VariantKind::Unit) {
+                let _ = writeln!(
+                    self.out,
+                    "{pad}                {} => Ok(Self::{}),",
+                    escape_rust_string(&v.name),
+                    safe_ident(&v.name)
+                );
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            "{pad}                other => Err(format!(\"unknown unit variant `{{other}}` for enum `{}`\")),",
+            decl.name
+        );
+        let _ = writeln!(self.out, "{pad}            }},");
+        let _ = writeln!(
+            self.out,
+            "{pad}            crate::__VtJsonVal::Object(__obj) if __obj.len() == 1 => {{"
+        );
+        let _ = writeln!(
+            self.out,
+            "{pad}                let (__vname, __payload) = __obj.iter().next().unwrap();"
+        );
+        let _ = writeln!(self.out, "{pad}                match __vname.as_str() {{");
+        for v in &decl.variants {
+            let v_ident = safe_ident(&v.name);
+            let v_lit = escape_rust_string(&v.name);
+            match &v.kind {
+                VariantKind::Unit => {
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                    {v_lit} => Ok(Self::{v_ident}),"
+                    );
+                }
+                VariantKind::Tuple(tys) => {
+                    let _ = writeln!(self.out, "{pad}                    {v_lit} => {{");
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                        let crate::__VtJsonVal::Array(__arr) = __payload else {{ return Err(\"expected array payload\".to_string()); }};"
+                    );
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                        if __arr.len() != {} {{ return Err(\"variant arity mismatch\".to_string()); }}",
+                        tys.len()
+                    );
+                    let args_dec: Vec<String> = (0..tys.len())
+                        .map(|i| format!("crate::VitroJsonDecode::__vt_from_json_val(&__arr[{i}])?"))
+                        .collect();
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                        Ok(Self::{v_ident}({}))",
+                        args_dec.join(", ")
+                    );
+                    let _ = writeln!(self.out, "{pad}                    }}");
+                }
+                VariantKind::Struct(fields) => {
+                    let _ = writeln!(self.out, "{pad}                    {v_lit} => {{");
+                    let _ = writeln!(
+                        self.out,
+                        "{pad}                        let crate::__VtJsonVal::Object(__fobj) = __payload else {{ return Err(\"expected object payload\".to_string()); }};"
+                    );
+                    let _ = writeln!(self.out, "{pad}                        Ok(Self::{v_ident} {{");
+                    for f in fields {
+                        let fnm = safe_ident(&f.name);
+                        let key_lit = escape_rust_string(&f.name);
+                        if type_expr_is_option(&f.ty) {
+                            let _ = writeln!(
+                                self.out,
+                                "{pad}                            {fnm}: match __fobj.get({key_lit}) {{ Some(__fv) => crate::VitroJsonDecode::__vt_from_json_val(__fv)?, None => None }},"
+                            );
+                        } else {
+                            let _ = writeln!(
+                                self.out,
+                                "{pad}                            {fnm}: crate::VitroJsonDecode::__vt_from_json_val(__fobj.get({key_lit}).ok_or_else(|| format!(\"missing field `{}`\"))?)?,",
+                                f.name
+                            );
+                        }
+                    }
+                    let _ = writeln!(self.out, "{pad}                        }})");
+                    let _ = writeln!(self.out, "{pad}                    }}");
+                }
+            }
+        }
+        let _ = writeln!(
+            self.out,
+            "{pad}                    other => Err(format!(\"unknown variant `{{other}}` for enum `{}`\")),",
+            decl.name
+        );
+        let _ = writeln!(self.out, "{pad}                }}");
+        let _ = writeln!(self.out, "{pad}            }}");
+        let _ = writeln!(
+            self.out,
+            "{pad}            _ => Err(format!(\"invalid JSON for enum `{}`\")),",
+            decl.name
+        );
+        let _ = writeln!(self.out, "{pad}        }}");
+        let _ = writeln!(self.out, "{pad}    }}");
         let _ = writeln!(self.out, "{pad}}}\n");
     }
 
@@ -1350,18 +1637,26 @@ impl Emitter {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
                 let mut arg_strs = Vec::with_capacity(args.len());
                 for a in args {
                     arg_strs.push(self.emit_expr_with_indent(a, indent)?);
                 }
+                let turbo = if type_args.is_empty() {
+                    String::new()
+                } else {
+                    let ts: Vec<String> =
+                        type_args.iter().map(|t| self.emit_type_expr(t)).collect();
+                    format!("::<{}>", ts.join(", "))
+                };
                 if let ExprKind::Ident(cap_name) = &receiver.kind
                     && !self.has_local(cap_name)
                     && self.is_capability(cap_name)
                 {
                     return Ok(format!(
-                        "{}::{}({})",
+                        "{}::{}{turbo}({})",
                         safe_ident(cap_name),
                         safe_ident(method),
                         arg_strs.join(", ")
@@ -1375,7 +1670,7 @@ impl Emitter {
                     if let Some(&target_idx) = self.imported_modules.get(&mod_key) {
                         let target_mod = &self.program_mod_names[target_idx];
                         return Ok(format!(
-                            "crate::{target_mod}::{}::{}({})",
+                            "crate::{target_mod}::{}::{}{turbo}({})",
                             safe_ident(cap_name),
                             safe_ident(method),
                             arg_strs.join(", ")
@@ -2189,14 +2484,33 @@ impl Emitter {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
                 if let ExprKind::Ident(cap) = &receiver.kind
                     && !self.has_local(cap)
                 {
                     match (cap.as_str(), method.as_str()) {
-                        ("json", "stringify_str" | "stringify_int" | "pair" | "object") => {
+                        (
+                            "json",
+                            "stringify_str"
+                            | "stringify_int"
+                            | "pair"
+                            | "object"
+                            | "encode"
+                            | "encode_pretty",
+                        ) => {
                             return InferredTy::String;
+                        }
+                        ("json", "decode") => {
+                            let inner = type_args
+                                .first()
+                                .map(|t| self.infer_type_expr(t))
+                                .unwrap_or(InferredTy::Unknown);
+                            return InferredTy::Result(
+                                Box::new(inner),
+                                Box::new(InferredTy::String),
+                            );
                         }
                         ("json", "parse_object") => {
                             return InferredTy::Result(
@@ -2207,11 +2521,23 @@ impl Emitter {
                                 Box::new(InferredTy::String),
                             );
                         }
-                        ("json", "get_str") => {
+                        ("json", "parse_list") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::List(Box::new(InferredTy::String))),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("json", "get_str" | "get_path") => {
                             return InferredTy::Option(Box::new(InferredTy::String));
                         }
                         ("json", "get_int") => {
                             return InferredTy::Option(Box::new(InferredTy::Int));
+                        }
+                        ("json", "get_bool") => {
+                            return InferredTy::Option(Box::new(InferredTy::Bool));
+                        }
+                        ("json", "get_float") => {
+                            return InferredTy::Option(Box::new(InferredTy::Float));
                         }
                         ("hash", "sha256") => return InferredTy::String,
                         ("env", "args") => {
@@ -2235,18 +2561,51 @@ impl Emitter {
                                 .unwrap_or(InferredTy::Unknown);
                             return InferredTy::List(Box::new(inner));
                         }
-                        ("http", "serve") => {
+                        ("http", "get" | "post" | "respond_once") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::String),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("http", "request") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Map(
+                                    Box::new(InferredTy::String),
+                                    Box::new(InferredTy::String),
+                                )),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("http", "serve") | ("sqlite" | "pg", "exec" | "exec_params") => {
                             return InferredTy::Result(
                                 Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("sqlite" | "pg", "query" | "query_params") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::List(Box::new(InferredTy::Map(
+                                    Box::new(InferredTy::String),
+                                    Box::new(InferredTy::String),
+                                )))),
                                 Box::new(InferredTy::String),
                             );
                         }
                         ("async_io", "sleep_ms" | "yield_now") => {
                             return InferredTy::Future(Box::new(InferredTy::Unit));
                         }
-                        ("async_io", "read_text" | "http_get") => {
+                        ("async_io", "read_text" | "http_get" | "http_post") => {
                             return InferredTy::Future(Box::new(InferredTy::Result(
                                 Box::new(InferredTy::String),
+                                Box::new(InferredTy::String),
+                            )));
+                        }
+                        ("async_io", "http_request") => {
+                            return InferredTy::Future(Box::new(InferredTy::Result(
+                                Box::new(InferredTy::Map(
+                                    Box::new(InferredTy::String),
+                                    Box::new(InferredTy::String),
+                                )),
                                 Box::new(InferredTy::String),
                             )));
                         }
@@ -2933,5 +3292,41 @@ fn safe_ident(name: &str) -> String {
         | "trait" | "try" | "typeof" | "unsafe" | "unsized" | "use" | "virtual" | "where"
         | "yield" | "abstract" => format!("r#{name}"),
         _ => name.to_string(),
+    }
+}
+
+fn type_expr_is_option(ty: &TypeExpr) -> bool {
+    matches!(ty, TypeExpr::Named { name, .. } if name == "Option")
+}
+
+fn type_expr_is_json_compatible(ty: &TypeExpr) -> bool {
+    match ty {
+        TypeExpr::Fn { .. } => false,
+        TypeExpr::Named { name, args, .. } => {
+            if matches!(name.as_str(), "Task" | "Channel" | "Future") {
+                return false;
+            }
+            if name == "Map" {
+                let Some(k) = args.first() else {
+                    return false;
+                };
+                if !matches!(k, TypeExpr::Named { name: kn, .. } if kn == "String") {
+                    return false;
+                }
+            }
+            args.iter().all(type_expr_is_json_compatible)
+        }
+    }
+}
+
+fn format_json_impl_bounds(params: &[String], bound: &str) -> String {
+    if params.is_empty() {
+        String::new()
+    } else {
+        let parts: Vec<String> = params
+            .iter()
+            .map(|p| format!("{}: {bound}", safe_ident(p)))
+            .collect();
+        format!("<{}>", parts.join(", "))
     }
 }

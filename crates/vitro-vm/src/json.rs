@@ -1,8 +1,11 @@
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
+use vitro_syntax::TypeExpr;
+
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use crate::value::{EnumVariantKind, Value, ValueKey};
+use crate::vm::Program;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum JsonValue {
@@ -881,6 +884,397 @@ pub fn json_get_int(raw: &str, key: &str) -> Option<i64> {
     match obj.get(key) {
         Some(JsonValue::Int(n)) => Some(*n),
         _ => None,
+    }
+}
+
+pub fn json_get_bool(raw: &str, key: &str) -> Option<bool> {
+    let Ok(JsonValue::Object(obj)) = parse_json(raw) else {
+        return None;
+    };
+    match obj.get(key) {
+        Some(JsonValue::Bool(b)) => Some(*b),
+        _ => None,
+    }
+}
+
+pub fn json_get_float(raw: &str, key: &str) -> Option<f64> {
+    let Ok(JsonValue::Object(obj)) = parse_json(raw) else {
+        return None;
+    };
+    match obj.get(key) {
+        Some(JsonValue::Float(f)) => Some(*f),
+        Some(JsonValue::Int(i)) => Some(*i as f64),
+        _ => None,
+    }
+}
+
+pub fn json_get_path(raw: &str, path: &str) -> Option<String> {
+    let mut cur = parse_json(raw).ok()?;
+    for seg in path.split('.').filter(|s| !s.is_empty()) {
+        cur = match cur {
+            JsonValue::Object(mut obj) => obj.remove(seg)?,
+            JsonValue::Array(mut arr) => {
+                let idx: usize = seg.parse().ok()?;
+                if idx < arr.len() {
+                    arr.swap_remove(idx)
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        };
+    }
+    Some(match cur {
+        JsonValue::String(s) => s,
+        JsonValue::Int(i) => i.to_string(),
+        JsonValue::Float(f) => f.to_string(),
+        JsonValue::Bool(b) => b.to_string(),
+        JsonValue::Null => "null".to_string(),
+        other => other.to_compact_string(),
+    })
+}
+
+pub fn json_parse_list(raw: &str) -> Result<Vec<String>, String> {
+    let val = parse_json(raw).map_err(|e| e.message)?;
+    let JsonValue::Array(arr) = val else {
+        return Err("expected JSON array".to_string());
+    };
+    Ok(arr
+        .into_iter()
+        .map(|v| match v {
+            JsonValue::String(s) => s,
+            JsonValue::Int(i) => i.to_string(),
+            JsonValue::Float(f) => f.to_string(),
+            JsonValue::Bool(b) => b.to_string(),
+            JsonValue::Null => "null".to_string(),
+            other => other.to_compact_string(),
+        })
+        .collect())
+}
+
+pub fn value_to_wire_json(val: &Value) -> Result<JsonValue, String> {
+    match val {
+        Value::Unit => Ok(JsonValue::Null),
+        Value::Bool(b) => Ok(JsonValue::Bool(*b)),
+        Value::Int(i) => Ok(JsonValue::Int(*i)),
+        Value::Float(f) => Ok(JsonValue::Float(*f)),
+        Value::String(s) => Ok(JsonValue::String(s.clone())),
+        Value::Option(Some(inner)) => value_to_wire_json(inner),
+        Value::Option(None) => Ok(JsonValue::Null),
+        Value::List(items) => {
+            let mut arr = Vec::with_capacity(items.len());
+            for item in items {
+                arr.push(value_to_wire_json(item)?);
+            }
+            Ok(JsonValue::Array(arr))
+        }
+        Value::Map(entries) => {
+            let mut obj = BTreeMap::new();
+            for (k, v) in entries {
+                let key_str = match k {
+                    ValueKey::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                obj.insert(key_str, value_to_wire_json(v)?);
+            }
+            Ok(JsonValue::Object(obj))
+        }
+        Value::Struct { fields, .. } => {
+            let mut obj = BTreeMap::new();
+            for (k, v) in fields {
+                obj.insert(k.clone(), value_to_wire_json(v)?);
+            }
+            Ok(JsonValue::Object(obj))
+        }
+        Value::EnumVariant { variant, kind, .. } => match kind {
+            EnumVariantKind::Unit => Ok(JsonValue::String(variant.clone())),
+            EnumVariantKind::Tuple(args) => {
+                let mut arr = Vec::with_capacity(args.len());
+                for a in args {
+                    arr.push(value_to_wire_json(a)?);
+                }
+                let mut obj = BTreeMap::new();
+                obj.insert(variant.clone(), JsonValue::Array(arr));
+                Ok(JsonValue::Object(obj))
+            }
+            EnumVariantKind::Struct(fields) => {
+                let mut inner = BTreeMap::new();
+                for (k, v) in fields {
+                    inner.insert(k.clone(), value_to_wire_json(v)?);
+                }
+                let mut obj = BTreeMap::new();
+                obj.insert(variant.clone(), JsonValue::Object(inner));
+                Ok(JsonValue::Object(obj))
+            }
+        },
+        other => Err(format!(
+            "cannot serialize `{}` value to JSON",
+            other.type_name()
+        )),
+    }
+}
+
+pub fn wire_json_to_value(
+    json: &JsonValue,
+    ty: &TypeExpr,
+    mod_idx: usize,
+    program: &Program,
+) -> Result<Value, String> {
+    let TypeExpr::Named { name, args, .. } = ty else {
+        return Err("cannot decode JSON into function type".to_string());
+    };
+    let short = name.rsplit("::").next().unwrap_or(name.as_str());
+    match short {
+        "Int" => match json {
+            JsonValue::Int(i) => Ok(Value::Int(*i)),
+            _ => Err(format!("expected JSON integer for `Int`, got {}", json.to_compact_string())),
+        },
+        "Float" => match json {
+            JsonValue::Float(f) => Ok(Value::Float(*f)),
+            JsonValue::Int(i) => Ok(Value::Float(*i as f64)),
+            _ => Err(format!("expected JSON number for `Float`, got {}", json.to_compact_string())),
+        },
+        "Bool" => match json {
+            JsonValue::Bool(b) => Ok(Value::Bool(*b)),
+            _ => Err(format!("expected JSON boolean for `Bool`, got {}", json.to_compact_string())),
+        },
+        "String" => match json {
+            JsonValue::String(s) => Ok(Value::String(s.clone())),
+            _ => Err(format!("expected JSON string for `String`, got {}", json.to_compact_string())),
+        },
+        "Unit" => match json {
+            JsonValue::Null => Ok(Value::Unit),
+            _ => Err(format!("expected JSON null for `Unit`, got {}", json.to_compact_string())),
+        },
+        "Option" => {
+            let inner_ty = args
+                .first()
+                .ok_or_else(|| "Option decode expects 1 type argument".to_string())?;
+            if matches!(json, JsonValue::Null) {
+                Ok(Value::Option(None))
+            } else {
+                let inner = wire_json_to_value(json, inner_ty, mod_idx, program)?;
+                Ok(Value::Option(Some(Box::new(inner))))
+            }
+        }
+        "List" => {
+            let elem_ty = args
+                .first()
+                .ok_or_else(|| "List decode expects 1 type argument".to_string())?;
+            let JsonValue::Array(items) = json else {
+                return Err(format!("expected JSON array for `List`, got {}", json.to_compact_string()));
+            };
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(wire_json_to_value(item, elem_ty, mod_idx, program)?);
+            }
+            Ok(Value::List(out))
+        }
+        "Map" => {
+            let key_ty = args
+                .first()
+                .ok_or_else(|| "Map decode expects 2 type arguments".to_string())?;
+            let val_ty = args
+                .get(1)
+                .ok_or_else(|| "Map decode expects 2 type arguments".to_string())?;
+            let JsonValue::Object(obj) = json else {
+                return Err(format!("expected JSON object for `Map`, got {}", json.to_compact_string()));
+            };
+            let mut out = BTreeMap::new();
+            for (k, v) in obj {
+                let kv = match key_ty {
+                    TypeExpr::Named { name: kn, .. } if kn == "Int" => ValueKey::Int(
+                        k.parse::<i64>()
+                            .map_err(|_| format!("invalid Int map key `{k}`"))?,
+                    ),
+                    _ => ValueKey::String(k.clone()),
+                };
+                out.insert(kv, wire_json_to_value(v, val_ty, mod_idx, program)?);
+            }
+            Ok(Value::Map(out))
+        }
+        _ => {
+            let path: Vec<String> = name.split("::").map(ToString::to_string).collect();
+            if let Some((target_mod, st)) = program.resolve_struct(mod_idx, &path) {
+                let JsonValue::Object(obj) = json else {
+                    return Err(format!(
+                        "expected JSON object for struct `{}`, got {}",
+                        st.name,
+                        json.to_compact_string()
+                    ));
+                };
+                let type_subst: BTreeMap<String, TypeExpr> = st
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(tp, arg)| (tp.clone(), arg.clone()))
+                    .collect();
+                let mut fields = BTreeMap::new();
+                for f in &st.fields {
+                    let concrete_ty = substitute_type_expr(&f.ty, &type_subst);
+                    let fv = match obj.get(&f.name) {
+                        Some(raw_fv) => wire_json_to_value(raw_fv, &concrete_ty, target_mod, program)?,
+                        None => match &concrete_ty {
+                            TypeExpr::Named { name: fnm, .. } if fnm == "Option" => {
+                                Value::Option(None)
+                            }
+                            _ => {
+                                return Err(format!(
+                                    "missing JSON field `{}` for struct `{}`",
+                                    f.name, st.name
+                                ));
+                            }
+                        },
+                    };
+                    fields.insert(f.name.clone(), fv);
+                }
+                return Ok(Value::Struct {
+                    name: st.name.clone(),
+                    fields,
+                });
+            }
+            if let Some((target_mod, en)) = program.resolve_enum(mod_idx, &path) {
+                let type_subst: BTreeMap<String, TypeExpr> = en
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(tp, arg)| (tp.clone(), arg.clone()))
+                    .collect();
+                match json {
+                    JsonValue::String(vname) => {
+                        let Some(var) = en.variants.iter().find(|v| v.name == *vname) else {
+                            return Err(format!("unknown variant `{vname}` for enum `{}`", en.name));
+                        };
+                        if !matches!(var.kind, vitro_syntax::VariantKind::Unit) {
+                            return Err(format!(
+                                "variant `{}` of enum `{}` expects payload",
+                                var.name, en.name
+                            ));
+                        }
+                        return Ok(Value::EnumVariant {
+                            enum_name: en.name.clone(),
+                            variant: var.name.clone(),
+                            kind: EnumVariantKind::Unit,
+                        });
+                    }
+                    JsonValue::Object(obj) if obj.len() == 1 => {
+                        let (vname, payload) = obj.iter().next().unwrap();
+                        let Some(var) = en.variants.iter().find(|v| v.name == *vname) else {
+                            return Err(format!("unknown variant `{vname}` for enum `{}`", en.name));
+                        };
+                        let kind = match &var.kind {
+                            vitro_syntax::VariantKind::Unit => EnumVariantKind::Unit,
+                            vitro_syntax::VariantKind::Tuple(tys) => {
+                                let JsonValue::Array(arr) = payload else {
+                                    return Err(format!(
+                                        "expected array payload for enum variant `{}::{}`",
+                                        en.name, var.name
+                                    ));
+                                };
+                                if arr.len() != tys.len() {
+                                    return Err(format!(
+                                        "variant `{}::{}` expects {} argument(s), got {}",
+                                        en.name,
+                                        var.name,
+                                        tys.len(),
+                                        arr.len()
+                                    ));
+                                }
+                                let mut vals = Vec::with_capacity(tys.len());
+                                for (item_json, raw_ty) in arr.iter().zip(tys.iter()) {
+                                    let concrete_ty = substitute_type_expr(raw_ty, &type_subst);
+                                    vals.push(wire_json_to_value(
+                                        item_json,
+                                        &concrete_ty,
+                                        target_mod,
+                                        program,
+                                    )?);
+                                }
+                                EnumVariantKind::Tuple(vals)
+                            }
+                            vitro_syntax::VariantKind::Struct(sfields) => {
+                                let JsonValue::Object(fobj) = payload else {
+                                    return Err(format!(
+                                        "expected object payload for enum variant `{}::{}`",
+                                        en.name, var.name
+                                    ));
+                                };
+                                let mut fvals = BTreeMap::new();
+                                for sf in sfields {
+                                    let concrete_ty = substitute_type_expr(&sf.ty, &type_subst);
+                                    let Some(raw_fv) = fobj.get(&sf.name) else {
+                                        return Err(format!(
+                                            "missing field `{}` for variant `{}::{}`",
+                                            sf.name, en.name, var.name
+                                        ));
+                                    };
+                                    fvals.insert(
+                                        sf.name.clone(),
+                                        wire_json_to_value(raw_fv, &concrete_ty, target_mod, program)?,
+                                    );
+                                }
+                                EnumVariantKind::Struct(fvals)
+                            }
+                        };
+                        return Ok(Value::EnumVariant {
+                            enum_name: en.name.clone(),
+                            variant: var.name.clone(),
+                            kind,
+                        });
+                    }
+                    _ => {
+                        return Err(format!(
+                            "invalid JSON representation for enum `{}`: {}",
+                            en.name,
+                            json.to_compact_string()
+                        ));
+                    }
+                }
+            }
+            if let Some((target_mod, alias)) = program.resolve_type_alias(mod_idx, name) {
+                let type_subst: BTreeMap<String, TypeExpr> = alias
+                    .type_params
+                    .iter()
+                    .zip(args.iter())
+                    .map(|(tp, arg)| (tp.clone(), arg.clone()))
+                    .collect();
+                let target_ty = substitute_type_expr(&alias.base, &type_subst);
+                return wire_json_to_value(json, &target_ty, target_mod, program);
+            }
+            Err(format!("unsupported decode target type `{name}`"))
+        }
+    }
+}
+
+fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> TypeExpr {
+    match ty {
+        TypeExpr::Named { name, args, span } => {
+            if args.is_empty()
+                && let Some(rep) = subst.get(name)
+            {
+                return rep.clone();
+            }
+            TypeExpr::Named {
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| substitute_type_expr(a, subst))
+                    .collect(),
+                span: *span,
+            }
+        }
+        TypeExpr::Fn {
+            params,
+            return_type,
+            span,
+        } => TypeExpr::Fn {
+            params: params
+                .iter()
+                .map(|p| substitute_type_expr(p, subst))
+                .collect(),
+            return_type: Box::new(substitute_type_expr(return_type, subst)),
+            span: *span,
+        },
     }
 }
 

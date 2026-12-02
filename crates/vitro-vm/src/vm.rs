@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::TcpListener;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -9,11 +9,15 @@ use vitro_check::LoadedProgram;
 use vitro_syntax::*;
 
 use crate::error::{RuntimeError, RuntimeErrorKind};
-use crate::json::{json_escape, json_get_int, json_get_str, json_parse_object_map};
+use crate::json::{
+    json_escape, json_get_bool, json_get_float, json_get_int, json_get_path, json_get_str,
+    json_parse_list, json_parse_object_map, parse_json, value_to_wire_json, wire_json_to_value,
+};
 use crate::report::CapabilityTraceEvent;
 use crate::stdlib::{
-    async_http_get_nonblocking, bind_async_http_listener, is_builtin_cap_method,
-    run_async_http_server, schedule_timer_ms, serve_http_concurrent, sha256_hex,
+    async_http_get_nonblocking, bind_async_http_listener, http_request_raw, is_builtin_cap_method,
+    pg_exec_impl, pg_query_impl, run_async_http_server, schedule_timer_ms, serve_http_concurrent,
+    sha256_hex, sqlite_exec_impl, sqlite_query_impl,
 };
 use crate::value::{
     Binding, ChannelHandle, ClosureValue, EnumVariantKind, FutureHandle, LogEntry, TaskHandle,
@@ -1674,6 +1678,7 @@ impl Vm {
             ExprKind::MethodCall {
                 receiver,
                 method,
+                type_args,
                 args,
             } => {
                 let mut eval_args = Vec::with_capacity(args.len());
@@ -1693,7 +1698,12 @@ impl Vm {
                         cap_name,
                         method,
                     );
-                    let val = self.call_capability(key, eval_args, expr.span)?;
+                    let val = self.call_capability_with_types(
+                        key,
+                        type_args,
+                        eval_args,
+                        expr.span,
+                    )?;
                     return Ok((val, Flow::None));
                 }
 
@@ -1723,7 +1733,12 @@ impl Vm {
                             capability: cap_name.clone(),
                             method: method.clone(),
                         };
-                        let val = self.call_capability(key, eval_args, expr.span)?;
+                        let val = self.call_capability_with_types(
+                            key,
+                            type_args,
+                            eval_args,
+                            expr.span,
+                        )?;
                         return Ok((val, Flow::None));
                     }
                 }
@@ -2715,9 +2730,10 @@ impl Vm {
         }
     }
 
-    fn call_capability(
+    fn call_capability_with_types(
         &mut self,
         key: MockKey,
+        type_args: &[TypeExpr],
         args: Vec<Value>,
         span: Span,
     ) -> Result<Value, RuntimeError> {
@@ -2790,7 +2806,7 @@ impl Vm {
                 Some(span),
             )?
         } else {
-            self.exec_builtin_capability(&cap, &method, &args, span)?
+            self.exec_builtin_capability(&cap, &method, type_args, &args, span)?
         };
 
         self.push_trace_event(cap, method, args, result.clone());
@@ -2801,6 +2817,7 @@ impl Vm {
         &mut self,
         cap: &str,
         method: &str,
+        type_args: &[TypeExpr],
         args: &[Value],
         span: Span,
     ) -> Result<Value, RuntimeError> {
@@ -2928,6 +2945,73 @@ impl Vm {
                     json_get_int(raw, key).map(|n| Box::new(Value::Int(n))),
                 ))
             }
+            ("json", "get_bool") => {
+                expect_arity("json.get_bool", 2, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.get_bool", span)?;
+                let key = expect_str(&args[1], "json.get_bool", span)?;
+                Ok(Value::Option(
+                    json_get_bool(raw, key).map(|b| Box::new(Value::Bool(b))),
+                ))
+            }
+            ("json", "get_float") => {
+                expect_arity("json.get_float", 2, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.get_float", span)?;
+                let key = expect_str(&args[1], "json.get_float", span)?;
+                Ok(Value::Option(
+                    json_get_float(raw, key).map(|f| Box::new(Value::Float(f))),
+                ))
+            }
+            ("json", "get_path") => {
+                expect_arity("json.get_path", 2, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.get_path", span)?;
+                let path = expect_str(&args[1], "json.get_path", span)?;
+                Ok(Value::Option(
+                    json_get_path(raw, path).map(|s| Box::new(Value::String(s))),
+                ))
+            }
+            ("json", "parse_list") => {
+                expect_arity("json.parse_list", 1, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.parse_list", span)?;
+                let res = match json_parse_list(raw) {
+                    Ok(items) => Ok(Box::new(Value::List(
+                        items.into_iter().map(Value::String).collect(),
+                    ))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("json", "encode") | ("json", "encode_pretty") => {
+                expect_arity(&format!("json.{method}"), 1, args.len(), span)?;
+                let jval = value_to_wire_json(&args[0]).map_err(|msg| {
+                    RuntimeError::with_span(RuntimeErrorKind::TypeError, msg, span)
+                })?;
+                Ok(Value::String(if method == "encode_pretty" {
+                    jval.to_pretty_string()
+                } else {
+                    jval.to_compact_string()
+                }))
+            }
+            ("json", "decode") => {
+                expect_arity("json.decode", 1, args.len(), span)?;
+                let raw = expect_str(&args[0], "json.decode", span)?;
+                let Some(target_ty) = type_args.first() else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        "json.decode requires a type argument, e.g. `json.decode::<User>(raw)`",
+                        span,
+                    ));
+                };
+                let res = match parse_json(raw) {
+                    Ok(jval) => {
+                        match wire_json_to_value(&jval, target_ty, self.current_module_idx, &self.program) {
+                            Ok(v) => Ok(Box::new(v)),
+                            Err(e) => Err(Box::new(Value::String(e))),
+                        }
+                    }
+                    Err(e) => Err(Box::new(Value::String(e.message))),
+                };
+                Ok(Value::Result(res))
+            }
             ("hash", "sha256") => {
                 expect_arity("hash.sha256", 1, args.len(), span)?;
                 let input = expect_str(&args[0], "hash.sha256", span)?;
@@ -3016,8 +3100,35 @@ impl Vm {
             ("http", "get") => {
                 expect_arity("http.get", 1, args.len(), span)?;
                 let url = expect_str(&args[0], "http.get", span)?;
-                let res = match http_get_sync(url) {
-                    Ok(body) => Ok(Box::new(Value::String(body))),
+                let res = match http_request_raw("GET", url, &BTreeMap::new(), "", false) {
+                    Ok((_, body)) => Ok(Box::new(Value::String(body))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("http", "post") => {
+                expect_arity("http.post", 3, args.len(), span)?;
+                let url = expect_str(&args[0], "http.post", span)?;
+                let body = expect_str(&args[1], "http.post", span)?;
+                let content_type = expect_str(&args[2], "http.post", span)?;
+                let mut headers = BTreeMap::new();
+                if !content_type.is_empty() {
+                    headers.insert("Content-Type".to_string(), content_type.to_string());
+                }
+                let res = match http_request_raw("POST", url, &headers, body, false) {
+                    Ok((_, resp_body)) => Ok(Box::new(Value::String(resp_body))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("http", "request") => {
+                expect_arity("http.request", 4, args.len(), span)?;
+                let http_method = expect_str(&args[0], "http.request", span)?;
+                let url = expect_str(&args[1], "http.request", span)?;
+                let headers = extract_string_map(&args[2], "http.request", span)?;
+                let body = expect_str(&args[3], "http.request", span)?;
+                let res = match http_request_raw(http_method, url, &headers, body, false) {
+                    Ok((status, resp_body)) => Ok(Box::new(http_response_map_val(status, resp_body))),
                     Err(e) => Err(Box::new(Value::String(e))),
                 };
                 Ok(Value::Result(res))
@@ -3144,6 +3255,47 @@ impl Vm {
                 std::thread::spawn(move || {
                     let res = match async_http_get_nonblocking(&url) {
                         Ok(body) => Ok(Box::new(Value::String(body))),
+                        Err(err) => Err(Box::new(Value::String(err))),
+                    };
+                    fut_bg.resolve(Ok(Value::Result(res)));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "http_post") => {
+                expect_arity("async_io.http_post", 3, args.len(), span)?;
+                let url = expect_str(&args[0], "async_io.http_post", span)?.to_string();
+                let body = expect_str(&args[1], "async_io.http_post", span)?.to_string();
+                let content_type =
+                    expect_str(&args[2], "async_io.http_post", span)?.to_string();
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                std::thread::spawn(move || {
+                    let mut headers = BTreeMap::new();
+                    if !content_type.is_empty() {
+                        headers.insert("Content-Type".to_string(), content_type);
+                    }
+                    let res = match http_request_raw("POST", &url, &headers, &body, true) {
+                        Ok((_, resp_body)) => Ok(Box::new(Value::String(resp_body))),
+                        Err(err) => Err(Box::new(Value::String(err))),
+                    };
+                    fut_bg.resolve(Ok(Value::Result(res)));
+                });
+                Ok(Value::Future(fut))
+            }
+            ("async_io", "http_request") => {
+                expect_arity("async_io.http_request", 4, args.len(), span)?;
+                let http_method =
+                    expect_str(&args[0], "async_io.http_request", span)?.to_string();
+                let url = expect_str(&args[1], "async_io.http_request", span)?.to_string();
+                let headers = extract_string_map(&args[2], "async_io.http_request", span)?;
+                let body = expect_str(&args[3], "async_io.http_request", span)?.to_string();
+                let fut = FutureHandle::new_pending();
+                let fut_bg = fut.clone();
+                std::thread::spawn(move || {
+                    let res = match http_request_raw(&http_method, &url, &headers, &body, true) {
+                        Ok((status, resp_body)) => {
+                            Ok(Box::new(http_response_map_val(status, resp_body)))
+                        }
                         Err(err) => Err(Box::new(Value::String(err))),
                     };
                     fut_bg.resolve(Ok(Value::Result(res)));
@@ -3360,6 +3512,90 @@ impl Vm {
                     ));
                 };
                 fut.await_val()
+            }
+            ("sqlite", "exec" | "exec_params") => {
+                let with_params = method == "exec_params";
+                expect_arity(
+                    if with_params { "sqlite.exec_params" } else { "sqlite.exec" },
+                    if with_params { 3 } else { 2 },
+                    args.len(),
+                    span,
+                )?;
+                let db_path = expect_str(&args[0], &format!("sqlite.{method}"), span)?;
+                let sql = expect_str(&args[1], &format!("sqlite.{method}"), span)?;
+                let params = if with_params {
+                    Some(extract_string_list(&args[2], "sqlite.exec_params", span)?)
+                } else {
+                    None
+                };
+                let res = match sqlite_exec_impl(db_path, sql, params.as_deref()) {
+                    Ok(n) => Ok(Box::new(Value::Int(n))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("sqlite", "query" | "query_params") => {
+                let with_params = method == "query_params";
+                expect_arity(
+                    if with_params { "sqlite.query_params" } else { "sqlite.query" },
+                    if with_params { 3 } else { 2 },
+                    args.len(),
+                    span,
+                )?;
+                let db_path = expect_str(&args[0], &format!("sqlite.{method}"), span)?;
+                let sql = expect_str(&args[1], &format!("sqlite.{method}"), span)?;
+                let params = if with_params {
+                    Some(extract_string_list(&args[2], "sqlite.query_params", span)?)
+                } else {
+                    None
+                };
+                let res = match sqlite_query_impl(db_path, sql, params.as_deref()) {
+                    Ok(rows) => Ok(Box::new(rows_to_vitro_value(rows))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("pg", "exec" | "exec_params") => {
+                let with_params = method == "exec_params";
+                expect_arity(
+                    if with_params { "pg.exec_params" } else { "pg.exec" },
+                    if with_params { 3 } else { 2 },
+                    args.len(),
+                    span,
+                )?;
+                let conn_url = expect_str(&args[0], &format!("pg.{method}"), span)?;
+                let sql = expect_str(&args[1], &format!("pg.{method}"), span)?;
+                let params = if with_params {
+                    Some(extract_string_list(&args[2], "pg.exec_params", span)?)
+                } else {
+                    None
+                };
+                let res = match pg_exec_impl(conn_url, sql, params.as_deref()) {
+                    Ok(n) => Ok(Box::new(Value::Int(n))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("pg", "query" | "query_params") => {
+                let with_params = method == "query_params";
+                expect_arity(
+                    if with_params { "pg.query_params" } else { "pg.query" },
+                    if with_params { 3 } else { 2 },
+                    args.len(),
+                    span,
+                )?;
+                let conn_url = expect_str(&args[0], &format!("pg.{method}"), span)?;
+                let sql = expect_str(&args[1], &format!("pg.{method}"), span)?;
+                let params = if with_params {
+                    Some(extract_string_list(&args[2], "pg.query_params", span)?)
+                } else {
+                    None
+                };
+                let res = match pg_query_impl(conn_url, sql, params.as_deref()) {
+                    Ok(rows) => Ok(Box::new(rows_to_vitro_value(rows))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
             }
             _ => Err(RuntimeError::with_span(
                 RuntimeErrorKind::UnmockedCapability,
@@ -3791,53 +4027,67 @@ fn match_pattern(
     }
 }
 
-fn http_get_sync(url: &str) -> Result<String, String> {
-    let rest = url
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("unsupported URL scheme (expected http://): `{url}`"))?;
-    let (host_port, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
+fn extract_string_map(
+    val: &Value,
+    ctx: &str,
+    span: Span,
+) -> Result<BTreeMap<String, String>, RuntimeError> {
+    let Value::Map(entries) = val else {
+        return Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("{ctx} expects Map<String, String>, found {}", val.type_name()),
+            span,
+        ));
     };
-    if host_port.is_empty() {
-        return Err(format!("missing host in URL `{url}`"));
+    let mut out = BTreeMap::new();
+    for (k, v) in entries {
+        let key_str = match k {
+            ValueKey::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        let val_str = expect_str(v, ctx, span)?.to_string();
+        out.insert(key_str, val_str);
     }
-    let addr_str = if host_port.contains(':') {
-        host_port.to_string()
-    } else {
-        format!("{host_port}:80")
+    Ok(out)
+}
+
+fn extract_string_list(val: &Value, ctx: &str, span: Span) -> Result<Vec<String>, RuntimeError> {
+    let Value::List(items) = val else {
+        return Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("{ctx} expects List<String>, found {}", val.type_name()),
+            span,
+        ));
     };
-    let addr: SocketAddr = addr_str
-        .to_socket_addrs()
-        .map_err(|e| format!("failed to resolve `{addr_str}`: {e}"))?
-        .next()
-        .ok_or_else(|| format!("no socket address found for `{addr_str}`"))?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        out.push(expect_str(item, ctx, span)?.to_string());
+    }
+    Ok(out)
+}
 
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5))
-        .map_err(|e| format!("TCP connect failed for `{addr}`: {e}"))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+fn rows_to_vitro_value(rows: Vec<BTreeMap<String, String>>) -> Value {
+    let list_items = rows
+        .into_iter()
+        .map(|row| {
+            let map = row
+                .into_iter()
+                .map(|(k, v)| (ValueKey::String(k), Value::String(v)))
+                .collect();
+            Value::Map(map)
+        })
+        .collect();
+    Value::List(list_items)
+}
 
-    let req = format!(
-        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nConnection: close\r\n\r\n"
+fn http_response_map_val(status: u16, body: String) -> Value {
+    let mut map = BTreeMap::new();
+    map.insert(
+        ValueKey::String("status".to_string()),
+        Value::String(status.to_string()),
     );
-    stream
-        .write_all(req.as_bytes())
-        .map_err(|e| format!("failed writing HTTP request: {e}"))?;
-    let _ = stream.flush();
-
-    let mut buf = Vec::new();
-    stream
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed reading HTTP response: {e}"))?;
-    let raw = String::from_utf8_lossy(&buf);
-    if let Some(idx) = raw.find("\r\n\r\n") {
-        Ok(raw[idx + 4..].to_string())
-    } else if let Some(idx) = raw.find("\n\n") {
-        Ok(raw[idx + 2..].to_string())
-    } else {
-        Err("malformed HTTP response (missing header separator)".to_string())
-    }
+    map.insert(ValueKey::String("body".to_string()), Value::String(body));
+    Value::Map(map)
 }
 
 fn http_respond_once_sync(port: i64, status: i64, body: &str) -> Result<String, String> {

@@ -303,6 +303,7 @@ fn expr_pure_or_mocked(
             receiver,
             method,
             args,
+            ..
         } => {
             if !args
                 .iter()
