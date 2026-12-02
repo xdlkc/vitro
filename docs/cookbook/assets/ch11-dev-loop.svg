@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 540" width="960" height="540" role="img">
+  <rect x="0.5" y="0.5" width="959" height="539" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">基准 1：开发反馈、构建耗时与冷启动延迟对比（越短越好，单位：ms）</text>
+  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">Apple M6 · macOS 27.2.1 arm64 · 1 次预热 + 5 次取中位数（Go / Java 未在本机安装，不绘柱状值）</text>
+  <rect x="24" y="76" width="912" height="138" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="98" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">1A. 静态检查延迟（越快越适合高频 Agent 循环）</text>
+  <rect x="694" y="83" width="230" height="20" rx="10" fill="#dbeafe"/>
+  <text x="809.0" y="97" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#1e40af">Vitro 检查快 7.4× ~ 10.2×</text>
+  <text x="38" y="127" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro check (hello)</text>
+  <rect x="280" y="115" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="115" width="46.3" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="334.3" y="126" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">2.85 ms</text>
+  <text x="38" y="151" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro check (task_hub 4模块)</text>
+  <rect x="280" y="139" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="139" width="61.1" height="14" rx="4" fill="#3b82f6"/>
+  <text x="349.1" y="150" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">3.76 ms</text>
+  <text x="38" y="175" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Python py_compile (仅语法)</text>
+  <rect x="280" y="163" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="163" width="341.6" height="14" rx="4" fill="#16a34a"/>
+  <text x="629.6" y="174" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">21.02 ms</text>
+  <text x="38" y="199" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust rustc --emit=metadata</text>
+  <rect x="280" y="187" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="187" width="473.4" height="14" rx="4" fill="#ea580c"/>
+  <text x="761.4" y="198" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">29.13 ms</text>
+  <rect x="24" y="222" width="912" height="162" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="244" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">1B. 构建耗时（默认 bundle 模式全程零 rustc）</text>
+  <rect x="694" y="229" width="230" height="20" rx="10" fill="#e0e7ff"/>
+  <text x="809.0" y="243" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#3730a3">bundle 零 rustc 仅 2.19~2.77 ms</text>
+  <text x="38" y="273" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro bundle (hello, 481 B)</text>
+  <rect x="280" y="261" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="261" width="4.0" height="14" rx="4" fill="#6366f1"/>
+  <text x="292.0" y="272" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">2.19 ms</text>
+  <text x="38" y="297" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro bundle (task_hub, 8.2 KiB)</text>
+  <rect x="280" y="285" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="285" width="4.2" height="14" rx="4" fill="#6366f1"/>
+  <text x="292.2" y="296" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">2.77 ms</text>
+  <text x="38" y="321" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust rustc -O (459.5 KiB)</text>
+  <rect x="280" y="309" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="309" width="99.5" height="14" rx="4" fill="#ea580c"/>
+  <text x="387.5" y="320" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">65.03 ms</text>
+  <text x="38" y="345" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro native (hello, 459.8 KiB)</text>
+  <rect x="280" y="333" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="333" width="222.0" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="510.0" y="344" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">145.16 ms</text>
+  <text x="38" y="369" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro native (task_hub, 586.8 KiB)</text>
+  <rect x="280" y="357" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="357" width="482.1" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="770.1" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">315.25 ms</text>
+  <rect x="24" y="390" width="912" height="162" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="38" y="412" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">1C. Hello World 稳态进程冷启动时间</text>
+  <rect x="694" y="397" width="230" height="20" rx="10" fill="#dcfce7"/>
+  <text x="809.0" y="411" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11" font-weight="600" fill="#166534">VM 与 Native 均在 2~3 ms 级</text>
+  <text x="38" y="441" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro VM (vitro run)</text>
+  <rect x="280" y="429" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="429" width="65.6" height="14" rx="4" fill="#3b82f6"/>
+  <text x="353.6" y="440" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">2.27 ms</text>
+  <text x="38" y="465" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro Native (AOT 二进制)</text>
+  <rect x="280" y="453" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="453" width="91.3" height="14" rx="4" fill="#1d4ed8"/>
+  <text x="379.3" y="464" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">3.16 ms</text>
+  <text x="38" y="489" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Rust (-O 原生二进制)</text>
+  <rect x="280" y="477" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="477" width="127.7" height="14" rx="4" fill="#ea580c"/>
+  <text x="415.7" y="488" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">4.42 ms</text>
+  <text x="38" y="513" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Vitro Bundle (sh 引导+VM)</text>
+  <rect x="280" y="501" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="501" width="197.3" height="14" rx="4" fill="#6366f1"/>
+  <text x="485.3" y="512" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">6.83 ms</text>
+  <text x="38" y="537" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#0f172a">Python 3.9.6</text>
+  <rect x="280" y="525" width="520" height="14" rx="4" fill="#e2e8f0" opacity="0.55"/>
+  <rect x="280" y="525" width="466.8" height="14" rx="4" fill="#16a34a"/>
+  <text x="754.8" y="536" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11.5" font-weight="600" fill="#0f172a">16.16 ms</text>
+</svg>

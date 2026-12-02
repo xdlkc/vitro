@@ -1,0 +1,58 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 510" width="960" height="510" role="img">
+  <rect x="0.5" y="0.5" width="959" height="509" rx="12" fill="#ffffff" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="28" y="36" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="18" font-weight="700" fill="#0f172a">五语言后端综合能力定位雷达图（定性架构评分，1–5 分）</text>
+  <text x="28" y="58" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="12" fill="#475569">基于语言设计、工具链与生态成熟度的定性定位对比，用于直观区分各自优势区间与 Vitro 0.0.1 短板</text>
+  <polygon points="275.0,254.0 301.8,269.5 301.8,300.5 275.0,316.0 248.2,300.5 248.2,269.5" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="280.0" y="258.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">1</text>
+  <polygon points="275.0,223.0 328.7,254.0 328.7,316.0 275.0,347.0 221.3,316.0 221.3,254.0" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="280.0" y="227.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">2</text>
+  <polygon points="275.0,192.0 355.5,238.5 355.5,331.5 275.0,378.0 194.5,331.5 194.5,238.5" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="280.0" y="196.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">3</text>
+  <polygon points="275.0,161.0 382.4,223.0 382.4,347.0 275.0,409.0 167.6,347.0 167.6,223.0" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="280.0" y="165.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">4</text>
+  <polygon points="275.0,130.0 409.2,207.5 409.2,362.5 275.0,440.0 140.8,362.5 140.8,207.5" fill="none" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="280.0" y="134.0" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="9.5" fill="#94a3b8">5</text>
+  <line x1="275" y1="285" x2="275.0" y2="130.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="275.0" y="99.2" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">编译/检查反馈速度</text>
+  <line x1="275" y1="285" x2="409.2" y2="207.5" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="432.6" y="198.1" text-anchor="start" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">峰值执行性能</text>
+  <line x1="275" y1="285" x2="409.2" y2="362.5" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="432.6" y="383.9" text-anchor="start" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">副作用与契约护栏</text>
+  <line x1="275" y1="285" x2="275.0" y2="440.0" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="275.0" y="476.8" text-anchor="middle" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">Agent 语义编辑与回放</text>
+  <line x1="275" y1="285" x2="140.8" y2="362.5" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="117.4" y="383.9" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">并发与后端生态成熟度</text>
+  <line x1="275" y1="285" x2="140.8" y2="207.5" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="117.4" y="198.1" text-anchor="end" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" font-weight="600" fill="#0f172a">LLM 语料零冷启动</text>
+  <polygon points="275.0,130.0 382.4,223.0 409.2,362.5 275.0,440.0 234.7,308.2 234.7,261.8" fill="#1d4ed8" fill-opacity="0.18" stroke="#1d4ed8" stroke-width="2.2"/>
+  <polygon points="275.0,207.5 409.2,207.5 382.4,347.0 275.0,378.0 154.2,354.8 167.6,223.0" fill="#ea580c" fill-opacity="0.10" stroke="#ea580c" stroke-width="2.2"/>
+  <polygon points="275.0,145.5 382.4,223.0 342.1,323.8 275.0,378.0 140.8,362.5 154.2,215.3" fill="#0891b2" fill-opacity="0.08" stroke="#0891b2" stroke-width="2.2"/>
+  <polygon points="275.0,207.5 395.8,215.2 355.5,331.5 275.0,362.5 140.8,362.5 154.2,215.3" fill="#7c3aed" fill-opacity="0.08" stroke="#7c3aed" stroke-width="2.2"/>
+  <polygon points="275.0,161.0 315.3,261.8 315.3,308.2 275.0,347.0 140.8,362.5 140.8,207.5" fill="#16a34a" fill-opacity="0.08" stroke="#16a34a" stroke-width="2.2"/>
+  <rect x="538" y="84" width="398" height="396" rx="8" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="554" y="110" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">语言定位与评分速览（1–5 分）</text>
+  <rect x="554" y="134" width="12" height="12" rx="3" fill="#1d4ed8"/>
+  <text x="574" y="145" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">Vitro 0.0.1</text>
+  <text x="920" y="145" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">[5 / 4 / 5 / 5 / 1.5 / 1.5]</text>
+  <text x="574" y="166" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">反馈最快、护栏与回放最强；生态与语料刚起步</text>
+  <line x1="554" y1="182" x2="920" y2="182" stroke="#e2e8f0"/>
+  <rect x="554" y="202" width="12" height="12" rx="3" fill="#ea580c"/>
+  <text x="574" y="213" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">Rust</text>
+  <text x="920" y="213" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">[2.5 / 5 / 4 / 3 / 4.5 / 4]</text>
+  <text x="574" y="234" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">峰值性能与内存安全天花板；生命周期编译偏慢</text>
+  <line x1="554" y1="250" x2="920" y2="250" stroke="#e2e8f0"/>
+  <rect x="554" y="270" width="12" height="12" rx="3" fill="#0891b2"/>
+  <text x="574" y="281" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">Go</text>
+  <text x="920" y="281" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">[4.5 / 4 / 2.5 / 3 / 5 / 4.5]</text>
+  <text x="574" y="302" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">编译快、goroutine 高并发稳；缺副作用与契约检查</text>
+  <line x1="554" y1="318" x2="920" y2="318" stroke="#e2e8f0"/>
+  <rect x="554" y="338" width="12" height="12" rx="3" fill="#7c3aed"/>
+  <text x="574" y="349" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">Java</text>
+  <text x="920" y="349" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">[2.5 / 4.5 / 3 / 2.5 / 5 / 4.5]</text>
+  <text x="574" y="370" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">企业中间件生态统治级；JVM 启动与反射魔法较重</text>
+  <line x1="554" y1="386" x2="920" y2="386" stroke="#e2e8f0"/>
+  <rect x="554" y="406" width="12" height="12" rx="3" fill="#16a34a"/>
+  <text x="574" y="417" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="13" font-weight="700" fill="#0f172a">Python</text>
+  <text x="920" y="417" text-anchor="end" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#475569">[4 / 1.5 / 1.5 / 2 / 5 / 5]</text>
+  <text x="574" y="438" font-family="system-ui, -apple-system, 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif" font-size="11.5" fill="#475569">LLM 语料与 AI 生态最强；纯循环慢、运行期护栏弱</text>
+</svg>
