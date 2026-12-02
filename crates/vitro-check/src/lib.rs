@@ -1,0 +1,40 @@
+pub mod checker;
+pub mod diagnostic;
+pub mod query;
+pub mod types;
+
+pub use diagnostic::{CheckReport, Diagnostic, Fix, Severity};
+pub use query::{QueryReport, SymbolEntry, query_module};
+
+use vitro_syntax::parse_module;
+
+pub fn check_source(file: &str, source: &str) -> Vec<Diagnostic> {
+    match parse_module(source) {
+        Ok(module) => checker::check_module(file, &module),
+        Err(syntax_errors) => syntax_errors
+            .into_iter()
+            .map(|e| Diagnostic {
+                code: "E0001",
+                severity: Severity::Error,
+                file: file.to_string(),
+                span: e.span,
+                message: e.message,
+                hint: e.hint,
+                fix: None,
+            })
+            .collect(),
+    }
+}
+
+pub fn check_files<'a>(inputs: impl IntoIterator<Item = (&'a str, &'a str)>) -> CheckReport {
+    let mut files_checked = 0usize;
+    let mut diagnostics = Vec::new();
+    for (file, source) in inputs {
+        files_checked += 1;
+        diagnostics.extend(check_source(file, source));
+    }
+    CheckReport {
+        files_checked,
+        diagnostics,
+    }
+}

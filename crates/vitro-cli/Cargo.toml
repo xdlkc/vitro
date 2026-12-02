@@ -1,0 +1,12 @@
+[package]
+name = "vitro-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "vitro"
+path = "src/main.rs"
+
+[dependencies]
+vitro-check = { path = "../vitro-check" }
+vitro-syntax = { path = "../vitro-syntax" }

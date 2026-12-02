@@ -1,0 +1,79 @@
+module ledger::transfer
+
+type AccountId = String(len == 16)
+type Money = Int(1..=1_000_000_00)
+type Timestamp = Int(0..)
+
+struct Account {
+  id: AccountId,
+  balance: Int,
+  frozen: Bool,
+}
+
+struct Receipt {
+  id: String,
+  from: AccountId,
+  to: AccountId,
+  amount: Money,
+  settled_at: Timestamp,
+}
+
+enum TransferErr {
+  InsufficientFunds { available: Int, requested: Int },
+  AccountFrozen(AccountId),
+  StorageError(String),
+}
+
+capability db {
+  fn load_account(id: AccountId) -> Result<Account, TransferErr> effects [db.read]
+  fn commit_transfer(
+    from: AccountId,
+    to: AccountId,
+    amount: Money,
+    at: Timestamp,
+  ) -> Result<Receipt, TransferErr> effects [db.write]
+}
+
+capability clock {
+  fn now() -> Timestamp effects [clock.now]
+}
+
+capability audit {
+  fn log(event: String, detail: String) -> Unit effects [audit.log]
+}
+
+fn transfer(
+  from: AccountId,
+  to: AccountId,
+  amount: Money,
+) -> Result<Receipt, TransferErr>
+  effects [db.read, db.write, clock.now, audit.log]
+  requires from != to
+  ensures |res| match res {
+    Ok(r) => r.amount == amount,
+    Err(_) => true,
+  }
+{
+  let src = db.load_account(from)?
+  if src.frozen {
+    return Err(TransferErr::AccountFrozen(from))
+  }
+  if src.balance < amount {
+    return Err(TransferErr::InsufficientFunds {
+      available: src.balance,
+      requested: amount,
+    })
+  }
+
+  let receipt = db.commit_transfer(from, to, amount, clock.now())?
+  audit.log("transfer.ok", receipt.id)
+  Ok(receipt)
+}
+
+fn format_err(err: TransferErr) -> String {
+  match err {
+    TransferErr::InsufficientFunds { available, .. } => "insufficient funds",
+    TransferErr::AccountFrozen(id) => id,
+    TransferErr::StorageError(msg) => msg,
+  }
+}

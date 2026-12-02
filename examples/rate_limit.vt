@@ -1,0 +1,77 @@
+module gateway::rate_limit
+
+type ClientKey = String(len >= 1)
+type Limit = Int(1..=100_000)
+type WindowMs = Int(100..=3_600_000)
+type TimestampMs = Int(0..)
+
+struct Bucket {
+  window_start_ms: TimestampMs,
+  count: Int,
+}
+
+enum Decision {
+  Allow { remaining: Int },
+  Deny { retry_after_ms: Int },
+}
+
+enum LimitErr {
+  BackendUnavailable(String),
+}
+
+capability clock {
+  fn now_ms() -> TimestampMs effects [clock.now]
+}
+
+capability kv {
+  fn get_bucket(key: ClientKey) -> Result<Option<Bucket>, LimitErr> effects [kv.read]
+  fn put_bucket(key: ClientKey, bucket: Bucket) -> Result<Unit, LimitErr> effects [kv.write]
+}
+
+fn check_limit(
+  client: ClientKey,
+  limit: Limit,
+  window_ms: WindowMs,
+) -> Result<Decision, LimitErr>
+  effects [clock.now, kv.read, kv.write]
+  requires limit > 0
+  requires window_ms > 0
+  ensures |res| match res {
+    Ok(d) => match d {
+      Decision::Allow { remaining } => remaining >= 0,
+      Decision::Deny { retry_after_ms } => retry_after_ms >= 0,
+    },
+    Err(_) => true,
+  }
+{
+  let now = clock.now_ms()
+  let existing = kv.get_bucket(client)?
+
+  let mut active_start = now
+  let mut active_count = 0
+
+  match existing {
+    Some(bucket) => {
+      if now - bucket.window_start_ms < window_ms {
+        active_start = bucket.window_start_ms
+        active_count = bucket.count
+      }
+    },
+    None => {},
+  }
+
+  if active_count >= limit {
+    let elapsed = now - active_start
+    let retry_after = window_ms - elapsed
+    return Ok(Decision::Deny { retry_after_ms: retry_after })
+  }
+
+  let next_count = active_count + 1
+  let updated = Bucket {
+    window_start_ms: active_start,
+    count: next_count,
+  }
+  kv.put_bucket(client, updated)?
+  let remaining = limit - next_count
+  Ok(Decision::Allow { remaining: remaining })
+}

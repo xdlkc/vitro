@@ -1,0 +1,7 @@
+[package]
+name = "vitro-check"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vitro-syntax = { path = "../vitro-syntax" }

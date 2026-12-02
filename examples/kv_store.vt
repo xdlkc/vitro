@@ -1,0 +1,56 @@
+module engine::kv_store
+
+type Key = String(len >= 1)
+type Value = String
+
+enum Command {
+  Put { key: Key, value: Value },
+  Delete(Key),
+  Get(Key),
+}
+
+enum KvResult {
+  Stored,
+  Deleted(Bool),
+  Found(Option<Value>),
+}
+
+enum KvErr {
+  WalWriteFailed(String),
+  CorruptedEntry(String),
+}
+
+capability wal {
+  fn append(op: String, key: Key) -> Result<Int, KvErr> effects [wal.append]
+}
+
+capability mem {
+  fn get(key: Key) -> Option<Value> effects [mem.read]
+  fn set(key: Key, value: Value) -> Unit effects [mem.write]
+  fn remove(key: Key) -> Bool effects [mem.write]
+}
+
+fn apply_command(cmd: Command) -> Result<KvResult, KvErr>
+  effects [wal.append, mem.read, mem.write]
+  ensures |res| match res {
+    Ok(_) => true,
+    Err(_) => true,
+  }
+{
+  match cmd {
+    Command::Put { key, value } => {
+      wal.append("put", key)?
+      mem.set(key, value)
+      Ok(KvResult::Stored)
+    },
+    Command::Delete(key) => {
+      wal.append("delete", key)?
+      let removed = mem.remove(key)
+      Ok(KvResult::Deleted(removed))
+    },
+    Command::Get(key) => {
+      let found = mem.get(key)
+      Ok(KvResult::Found(found))
+    },
+  }
+}
