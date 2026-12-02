@@ -1,0 +1,720 @@
+use std::fmt::Write as _;
+
+use crate::ast::*;
+
+/// Formats a parsed Vitro [`Module`] into canonical, idempotent `.vt` source code.
+pub fn format_module(module: &Module) -> String {
+    let mut f = Formatter::new();
+    f.format_module(module);
+    f.out
+}
+
+struct Formatter {
+    out: String,
+}
+
+impl Formatter {
+    fn new() -> Self {
+        Self { out: String::new() }
+    }
+
+    fn push_indent(&mut self, indent: usize) {
+        for _ in 0..indent {
+            self.out.push_str("  ");
+        }
+    }
+
+    fn format_module(&mut self, module: &Module) {
+        let _ = writeln!(self.out, "module {}", module.path.join("::"));
+        for item in &module.items {
+            self.out.push('\n');
+            self.format_item(item, 0);
+            self.out.push('\n');
+        }
+    }
+
+    fn format_item(&mut self, item: &Item, indent: usize) {
+        match item {
+            Item::Capability(cap) => self.format_capability(cap, indent),
+            Item::TypeAlias(ta) => self.format_type_alias(ta, indent),
+            Item::Struct(st) => self.format_struct(st, indent),
+            Item::Enum(en) => self.format_enum(en, indent),
+            Item::Function(func) => self.format_fn(func, indent),
+            Item::Test(test) => self.format_test(test, indent),
+            Item::Mock(mock) => self.format_mock(mock, indent),
+        }
+    }
+
+    fn format_capability(&mut self, cap: &CapabilityDecl, indent: usize) {
+        self.push_indent(indent);
+        if cap.methods.is_empty() {
+            let _ = write!(self.out, "capability {} {{}}", cap.name);
+            return;
+        }
+        let _ = writeln!(self.out, "capability {} {{", cap.name);
+        for m in &cap.methods {
+            self.format_cap_method(m, indent + 1);
+            self.out.push('\n');
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_cap_method(&mut self, m: &CapMethod, indent: usize) {
+        let params_inline = format_params_inline(&m.params);
+        let ret = format_ret_opt(m.return_type.as_ref());
+        let eff = format_effects_opt(&m.effects);
+        let single_line = format!("fn {}({}){}{}", m.name, params_inline, ret, eff);
+        self.push_indent(indent);
+        if indent * 2 + single_line.len() <= 80 || m.params.is_empty() {
+            self.out.push_str(&single_line);
+        } else {
+            let _ = writeln!(self.out, "fn {}(", m.name);
+            for p in &m.params {
+                self.push_indent(indent + 1);
+                let _ = writeln!(self.out, "{}: {},", p.name, format_type_expr(&p.ty));
+            }
+            self.push_indent(indent);
+            let _ = write!(self.out, "){}{}", ret, eff);
+        }
+    }
+
+    fn format_type_alias(&mut self, ta: &TypeAliasDecl, indent: usize) {
+        self.push_indent(indent);
+        let _ = write!(self.out, "type {} = {}", ta.name, format_type_expr(&ta.base));
+        if let Some(constraint) = &ta.constraint {
+            self.out.push('(');
+            self.format_expr(constraint, indent, true);
+            self.out.push(')');
+        }
+    }
+
+    fn format_struct(&mut self, st: &StructDecl, indent: usize) {
+        self.push_indent(indent);
+        if st.fields.is_empty() {
+            let _ = write!(self.out, "struct {} {{}}", st.name);
+            return;
+        }
+        let _ = writeln!(self.out, "struct {} {{", st.name);
+        for field in &st.fields {
+            self.push_indent(indent + 1);
+            let _ = writeln!(self.out, "{}: {},", field.name, format_type_expr(&field.ty));
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_enum(&mut self, en: &EnumDecl, indent: usize) {
+        self.push_indent(indent);
+        if en.variants.is_empty() {
+            let _ = write!(self.out, "enum {} {{}}", en.name);
+            return;
+        }
+        let _ = writeln!(self.out, "enum {} {{", en.name);
+        for variant in &en.variants {
+            self.push_indent(indent + 1);
+            match &variant.kind {
+                VariantKind::Unit => {
+                    let _ = writeln!(self.out, "{},", variant.name);
+                }
+                VariantKind::Tuple(tys) => {
+                    let inner: Vec<String> = tys.iter().map(format_type_expr).collect();
+                    let _ = writeln!(self.out, "{}({}),", variant.name, inner.join(", "));
+                }
+                VariantKind::Struct(fields) => {
+                    let inner: Vec<String> = fields
+                        .iter()
+                        .map(|f| format!("{}: {}", f.name, format_type_expr(&f.ty)))
+                        .collect();
+                    let _ = writeln!(self.out, "{} {{ {} }},", variant.name, inner.join(", "));
+                }
+            }
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_fn(&mut self, func: &FnDecl, indent: usize) {
+        self.push_indent(indent);
+        let params_inline = format_params_inline(&func.params);
+        let ret = format_ret_opt(func.return_type.as_ref());
+        let eff = format_effects_opt(&func.effects);
+        let has_contracts = !func.requires.is_empty() || !func.ensures.is_empty();
+
+        let header_single = format!("fn {}({}){}", func.name, params_inline, ret);
+        let multiline_params = !func.params.is_empty()
+            && (indent * 2 + header_single.len() + eff.len() > 80);
+
+        if multiline_params {
+            let _ = writeln!(self.out, "fn {}(", func.name);
+            for p in &func.params {
+                self.push_indent(indent + 1);
+                let _ = writeln!(self.out, "{}: {},", p.name, format_type_expr(&p.ty));
+            }
+            self.push_indent(indent);
+            let _ = write!(self.out, "){}", ret);
+        } else {
+            self.out.push_str(&header_single);
+        }
+
+        if !func.effects.is_empty() {
+            if multiline_params
+                || has_contracts
+                || indent * 2 + header_single.len() + eff.len() + 2 > 80
+            {
+                self.out.push('\n');
+                self.push_indent(indent + 1);
+                self.out.push_str(eff.trim_start());
+            } else {
+                self.out.push_str(&eff);
+            }
+        }
+
+        for req in &func.requires {
+            self.out.push('\n');
+            self.push_indent(indent + 1);
+            self.out.push_str("requires ");
+            self.format_expr(req, indent + 1, false);
+        }
+
+        for ens in &func.ensures {
+            self.out.push('\n');
+            self.push_indent(indent + 1);
+            self.out.push_str("ensures ");
+            self.format_expr(ens, indent + 1, false);
+        }
+
+        if has_contracts || (multiline_params && !func.effects.is_empty()) {
+            self.out.push('\n');
+            self.push_indent(indent);
+        } else {
+            self.out.push(' ');
+        }
+        self.format_block(&func.body, indent);
+    }
+
+    fn format_test(&mut self, test: &TestDecl, indent: usize) {
+        self.push_indent(indent);
+        let _ = write!(self.out, "test \"{}\" ", escape_string(&test.name));
+        self.format_block(&test.body, indent);
+    }
+
+    fn format_mock(&mut self, mock: &MockDecl, indent: usize) {
+        self.push_indent(indent);
+        if mock.methods.is_empty() {
+            let _ = write!(self.out, "mock {} {{}}", mock.capability);
+            return;
+        }
+        let _ = writeln!(self.out, "mock {} {{", mock.capability);
+        for m in &mock.methods {
+            self.format_fn(m, indent + 1);
+            self.out.push('\n');
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_block(&mut self, block: &Block, indent: usize) {
+        if block.stmts.is_empty() && block.tail.is_none() {
+            self.out.push_str("{}");
+            return;
+        }
+        self.out.push_str("{\n");
+        for stmt in &block.stmts {
+            self.format_stmt(stmt, indent + 1);
+            self.out.push('\n');
+        }
+        if let Some(tail) = &block.tail {
+            self.push_indent(indent + 1);
+            self.format_expr(tail, indent + 1, true);
+            self.out.push('\n');
+        }
+        self.push_indent(indent);
+        self.out.push('}');
+    }
+
+    fn format_stmt(&mut self, stmt: &Stmt, indent: usize) {
+        match stmt {
+            Stmt::Let {
+                mutable,
+                name,
+                ty,
+                value,
+                ..
+            } => {
+                self.push_indent(indent);
+                self.out.push_str("let ");
+                if *mutable {
+                    self.out.push_str("mut ");
+                }
+                self.out.push_str(name);
+                if let Some(ty_expr) = ty {
+                    let _ = write!(self.out, ": {}", format_type_expr(ty_expr));
+                }
+                self.out.push_str(" = ");
+                self.format_expr(value, indent, true);
+            }
+            Stmt::Assign { target, value, .. } => {
+                self.push_indent(indent);
+                let _ = write!(self.out, "{target} = ");
+                self.format_expr(value, indent, true);
+            }
+            Stmt::Return { value, .. } => {
+                self.push_indent(indent);
+                self.out.push_str("return");
+                if let Some(expr) = value {
+                    self.out.push(' ');
+                    self.format_expr(expr, indent, true);
+                }
+            }
+            Stmt::Mock(mock) => {
+                self.format_mock(mock, indent);
+            }
+            Stmt::Expr { expr, has_semi, .. } => {
+                self.push_indent(indent);
+                self.format_expr(expr, indent, true);
+                if *has_semi {
+                    self.out.push(';');
+                }
+            }
+        }
+    }
+
+    fn format_expr(&mut self, expr: &Expr, indent: usize, allow_struct_lit: bool) {
+        match &expr.kind {
+            ExprKind::Int(v) => {
+                let _ = write!(self.out, "{v}");
+            }
+            ExprKind::Float(v) => {
+                let s = v.to_string();
+                if s.contains('.') || s.contains('e') || s.contains('E') {
+                    self.out.push_str(&s);
+                } else {
+                    let _ = write!(self.out, "{s}.0");
+                }
+            }
+            ExprKind::String(s) => {
+                let _ = write!(self.out, "\"{}\"", escape_string(s));
+            }
+            ExprKind::Bool(b) => {
+                self.out.push_str(if *b { "true" } else { "false" });
+            }
+            ExprKind::Unit => {
+                self.out.push_str("()");
+            }
+            ExprKind::Ident(name) => {
+                self.out.push_str(name);
+            }
+            ExprKind::Path(segments) => {
+                self.out.push_str(&segments.join("::"));
+            }
+            ExprKind::Binary { op, left, right } => {
+                let p = binop_prec(*op);
+                let wrap_left = expr_prec(&left.kind) < p;
+                if wrap_left {
+                    self.out.push('(');
+                    self.format_expr(left, indent, true);
+                    self.out.push(')');
+                } else {
+                    self.format_expr(left, indent, allow_struct_lit);
+                }
+                let _ = write!(self.out, " {} ", binop_str(*op));
+                let wrap_right = expr_prec(&right.kind) <= p;
+                if wrap_right {
+                    self.out.push('(');
+                    self.format_expr(right, indent, true);
+                    self.out.push(')');
+                } else {
+                    self.format_expr(right, indent, allow_struct_lit);
+                }
+            }
+            ExprKind::Unary { op, expr: inner } => {
+                self.out.push_str(match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                });
+                let wrap = expr_prec(&inner.kind) < 9;
+                if wrap {
+                    self.out.push('(');
+                    self.format_expr(inner, indent, true);
+                    self.out.push(')');
+                } else {
+                    self.format_expr(inner, indent, allow_struct_lit);
+                }
+            }
+            ExprKind::Call { callee, args } => {
+                self.format_postfix_target(callee, indent, allow_struct_lit);
+                self.out.push('(');
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.format_expr(arg, indent, true);
+                }
+                self.out.push(')');
+            }
+            ExprKind::MethodCall {
+                receiver,
+                method,
+                args,
+            } => {
+                self.format_postfix_target(receiver, indent, allow_struct_lit);
+                let _ = write!(self.out, ".{method}(");
+                for (idx, arg) in args.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.format_expr(arg, indent, true);
+                }
+                self.out.push(')');
+            }
+            ExprKind::Field { object, field } => {
+                self.format_postfix_target(object, indent, allow_struct_lit);
+                let _ = write!(self.out, ".{field}");
+            }
+            ExprKind::Index { target, index } => {
+                self.format_postfix_target(target, indent, allow_struct_lit);
+                self.out.push('[');
+                self.format_expr(index, indent, true);
+                self.out.push(']');
+            }
+            ExprKind::StructLit { path, fields } => {
+                if !allow_struct_lit {
+                    self.out.push('(');
+                }
+                self.out.push_str(&path.join("::"));
+                if fields.is_empty() {
+                    self.out.push_str(" {}");
+                } else if self.can_format_struct_lit_inline(path, fields, indent) {
+                    self.out.push_str(" { ");
+                    for (idx, f) in fields.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        let _ = write!(self.out, "{}: ", f.name);
+                        self.format_expr(&f.value, indent, true);
+                    }
+                    self.out.push_str(" }");
+                } else {
+                    self.out.push_str(" {\n");
+                    for f in fields {
+                        self.push_indent(indent + 1);
+                        let _ = write!(self.out, "{}: ", f.name);
+                        self.format_expr(&f.value, indent + 1, true);
+                        self.out.push_str(",\n");
+                    }
+                    self.push_indent(indent);
+                    self.out.push('}');
+                }
+                if !allow_struct_lit {
+                    self.out.push(')');
+                }
+            }
+            ExprKind::ListLit(items) => {
+                self.out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.format_expr(item, indent, true);
+                }
+                self.out.push(']');
+            }
+            ExprKind::Try(inner) => {
+                self.format_postfix_target(inner, indent, allow_struct_lit);
+                self.out.push('?');
+            }
+            ExprKind::Closure { params, body } => {
+                let _ = write!(self.out, "|{}| ", params.join(", "));
+                self.format_expr(body, indent, allow_struct_lit);
+            }
+            ExprKind::If {
+                cond,
+                then_branch,
+                else_branch,
+            } => {
+                self.out.push_str("if ");
+                self.format_expr(cond, indent, false);
+                self.out.push(' ');
+                self.format_block(then_branch, indent);
+                if let Some(eb) = else_branch {
+                    self.out.push_str(" else ");
+                    match eb {
+                        ElseBranch::Block(blk) => self.format_block(blk, indent),
+                        ElseBranch::If(elif) => self.format_expr(elif, indent, true),
+                    }
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.out.push_str("match ");
+                self.format_expr(scrutinee, indent, false);
+                if arms.is_empty() {
+                    self.out.push_str(" {}");
+                    return;
+                }
+                self.out.push_str(" {\n");
+                for arm in arms {
+                    self.push_indent(indent + 1);
+                    self.format_pattern(&arm.pattern);
+                    self.out.push_str(" => ");
+                    self.format_expr(&arm.body, indent + 1, true);
+                    self.out.push_str(",\n");
+                }
+                self.push_indent(indent);
+                self.out.push('}');
+            }
+            ExprKind::While { cond, body } => {
+                self.out.push_str("while ");
+                self.format_expr(cond, indent, false);
+                self.out.push(' ');
+                self.format_block(body, indent);
+            }
+            ExprKind::For { var, iter, body } => {
+                let _ = write!(self.out, "for {var} in ");
+                self.format_expr(iter, indent, false);
+                self.out.push(' ');
+                self.format_block(body, indent);
+            }
+            ExprKind::Break => {
+                self.out.push_str("break");
+            }
+            ExprKind::Continue => {
+                self.out.push_str("continue");
+            }
+            ExprKind::Block(blk) => {
+                self.format_block(blk, indent);
+            }
+            ExprKind::Range {
+                start,
+                end,
+                inclusive,
+            } => {
+                if let Some(s) = start {
+                    if expr_prec(&s.kind) <= 1 {
+                        self.out.push('(');
+                        self.format_expr(s, indent, true);
+                        self.out.push(')');
+                    } else {
+                        self.format_expr(s, indent, allow_struct_lit);
+                    }
+                }
+                self.out.push_str(if *inclusive { "..=" } else { ".." });
+                if let Some(e) = end {
+                    if expr_prec(&e.kind) <= 1 || (!allow_struct_lit && matches!(e.kind, ExprKind::Block(_))) {
+                        self.out.push('(');
+                        self.format_expr(e, indent, true);
+                        self.out.push(')');
+                    } else {
+                        self.format_expr(e, indent, allow_struct_lit);
+                    }
+                }
+            }
+        }
+    }
+
+    fn format_postfix_target(&mut self, expr: &Expr, indent: usize, allow_struct_lit: bool) {
+        if expr_prec(&expr.kind) < 9 {
+            self.out.push('(');
+            self.format_expr(expr, indent, true);
+            self.out.push(')');
+        } else {
+            self.format_expr(expr, indent, allow_struct_lit);
+        }
+    }
+
+    fn can_format_struct_lit_inline(
+        &self,
+        path: &[String],
+        fields: &[StructFieldInit],
+        indent: usize,
+    ) -> bool {
+        if fields.len() > 3 {
+            return false;
+        }
+        let has_complex = fields.iter().any(|f| {
+            matches!(
+                f.value.kind,
+                ExprKind::StructLit { .. }
+                    | ExprKind::Block(_)
+                    | ExprKind::If { .. }
+                    | ExprKind::Match { .. }
+                    | ExprKind::While { .. }
+                    | ExprKind::For { .. }
+            )
+        });
+        if has_complex {
+            return false;
+        }
+        let mut probe = Formatter::new();
+        probe.out.push_str(&path.join("::"));
+        probe.out.push_str(" { ");
+        for (idx, f) in fields.iter().enumerate() {
+            if idx > 0 {
+                probe.out.push_str(", ");
+            }
+            let _ = write!(probe.out, "{}: ", f.name);
+            probe.format_expr(&f.value, indent, true);
+        }
+        probe.out.push_str(" }");
+        !probe.out.contains('\n') && indent * 2 + probe.out.len() <= 64
+    }
+
+    fn format_pattern(&mut self, pat: &Pattern) {
+        match &pat.kind {
+            PatternKind::Wildcard => self.out.push('_'),
+            PatternKind::Ident(name) => self.out.push_str(name),
+            PatternKind::Int(v) => {
+                let _ = write!(self.out, "{v}");
+            }
+            PatternKind::Bool(b) => {
+                self.out.push_str(if *b { "true" } else { "false" });
+            }
+            PatternKind::String(s) => {
+                let _ = write!(self.out, "\"{}\"", escape_string(s));
+            }
+            PatternKind::Variant { path, args } => {
+                self.out.push_str(&path.join("::"));
+                if !args.is_empty() {
+                    self.out.push('(');
+                    for (idx, a) in args.iter().enumerate() {
+                        if idx > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.format_pattern(a);
+                    }
+                    self.out.push(')');
+                }
+            }
+            PatternKind::StructVariant {
+                path,
+                fields,
+                has_rest,
+            } => {
+                let _ = write!(self.out, "{} {{ ", path.join("::"));
+                for (idx, f) in fields.iter().enumerate() {
+                    if idx > 0 {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str(&f.name);
+                    if let Some(sub) = &f.pattern {
+                        self.out.push_str(": ");
+                        self.format_pattern(sub);
+                    }
+                }
+                if *has_rest {
+                    if !fields.is_empty() {
+                        self.out.push_str(", ");
+                    }
+                    self.out.push_str("..");
+                }
+                self.out.push_str(" }");
+            }
+        }
+    }
+}
+
+fn format_type_expr(ty: &TypeExpr) -> String {
+    if ty.args.is_empty() {
+        ty.name.clone()
+    } else {
+        let args: Vec<String> = ty.args.iter().map(format_type_expr).collect();
+        format!("{}<{}>", ty.name, args.join(", "))
+    }
+}
+
+fn format_params_inline(params: &[Param]) -> String {
+    params
+        .iter()
+        .map(|p| format!("{}: {}", p.name, format_type_expr(&p.ty)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn format_ret_opt(ret: Option<&TypeExpr>) -> String {
+    match ret {
+        Some(t) => format!(" -> {}", format_type_expr(t)),
+        None => String::new(),
+    }
+}
+
+fn format_effects_opt(effects: &[EffectRef]) -> String {
+    if effects.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = effects.iter().map(EffectRef::as_dotted).collect();
+        format!(" effects [{}]", items.join(", "))
+    }
+}
+
+fn binop_prec(op: BinOp) -> u8 {
+    match op {
+        BinOp::Or => 2,
+        BinOp::And => 3,
+        BinOp::Eq | BinOp::NotEq => 4,
+        BinOp::Lt | BinOp::LtEq | BinOp::Gt | BinOp::GtEq => 5,
+        BinOp::Add | BinOp::Sub => 6,
+        BinOp::Mul | BinOp::Div | BinOp::Rem => 7,
+    }
+}
+
+fn binop_str(op: BinOp) -> &'static str {
+    match op {
+        BinOp::Add => "+",
+        BinOp::Sub => "-",
+        BinOp::Mul => "*",
+        BinOp::Div => "/",
+        BinOp::Rem => "%",
+        BinOp::Eq => "==",
+        BinOp::NotEq => "!=",
+        BinOp::Lt => "<",
+        BinOp::LtEq => "<=",
+        BinOp::Gt => ">",
+        BinOp::GtEq => ">=",
+        BinOp::And => "&&",
+        BinOp::Or => "||",
+    }
+}
+
+fn expr_prec(kind: &ExprKind) -> u8 {
+    match kind {
+        ExprKind::Closure { .. } | ExprKind::Range { .. } => 1,
+        ExprKind::Binary { op, .. } => binop_prec(*op),
+        ExprKind::Unary { .. } => 8,
+        ExprKind::Try(_)
+        | ExprKind::Call { .. }
+        | ExprKind::MethodCall { .. }
+        | ExprKind::Field { .. }
+        | ExprKind::Index { .. } => 9,
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::String(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Unit
+        | ExprKind::Ident(_)
+        | ExprKind::Path(_)
+        | ExprKind::StructLit { .. }
+        | ExprKind::ListLit(_)
+        | ExprKind::If { .. }
+        | ExprKind::Match { .. }
+        | ExprKind::While { .. }
+        | ExprKind::For { .. }
+        | ExprKind::Break
+        | ExprKind::Continue
+        | ExprKind::Block(_) => 10,
+    }
+}
+
+fn escape_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out
+}

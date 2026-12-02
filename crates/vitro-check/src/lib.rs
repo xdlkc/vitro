@@ -4,7 +4,7 @@ pub mod query;
 pub mod types;
 
 pub use diagnostic::{CheckReport, Diagnostic, Fix, Severity};
-pub use query::{QueryReport, SymbolEntry, query_module};
+pub use query::{ImpactReport, QueryReport, SymbolEntry, query_impact, query_module};
 
 use vitro_syntax::parse_module;
 

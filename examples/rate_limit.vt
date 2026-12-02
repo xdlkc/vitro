@@ -1,8 +1,11 @@
 module gateway::rate_limit
 
 type ClientKey = String(len >= 1)
-type Limit = Int(1..=100_000)
-type WindowMs = Int(100..=3_600_000)
+
+type Limit = Int(1..=100000)
+
+type WindowMs = Int(100..=3600000)
+
 type TimestampMs = Int(0..)
 
 struct Bucket {
@@ -24,8 +27,13 @@ capability clock {
 }
 
 capability kv {
-  fn get_bucket(key: ClientKey) -> Result<Option<Bucket>, LimitErr> effects [kv.read]
-  fn put_bucket(key: ClientKey, bucket: Bucket) -> Result<Unit, LimitErr> effects [kv.write]
+  fn get_bucket(
+    key: ClientKey,
+  ) -> Result<Option<Bucket>, LimitErr> effects [kv.read]
+  fn put_bucket(
+    key: ClientKey,
+    bucket: Bucket,
+  ) -> Result<Unit, LimitErr> effects [kv.write]
 }
 
 fn check_limit(
@@ -46,10 +54,8 @@ fn check_limit(
 {
   let now = clock.now_ms()
   let existing = kv.get_bucket(client)?
-
   let mut active_start = now
   let mut active_count = 0
-
   match existing {
     Some(bucket) => {
       if now - bucket.window_start_ms < window_ms {
@@ -59,19 +65,40 @@ fn check_limit(
     },
     None => {},
   }
-
   if active_count >= limit {
     let elapsed = now - active_start
     let retry_after = window_ms - elapsed
     return Ok(Decision::Deny { retry_after_ms: retry_after })
   }
-
   let next_count = active_count + 1
-  let updated = Bucket {
-    window_start_ms: active_start,
-    count: next_count,
-  }
+  let updated = Bucket { window_start_ms: active_start, count: next_count }
   kv.put_bucket(client, updated)?
   let remaining = limit - next_count
   Ok(Decision::Allow { remaining: remaining })
+}
+
+mock clock {
+  fn now_ms() -> TimestampMs {
+    5000
+  }
+}
+
+mock kv {
+  fn get_bucket(key: ClientKey) -> Result<Option<Bucket>, LimitErr> {
+    Ok(Some(Bucket { window_start_ms: 4500, count: 2 }))
+  }
+  fn put_bucket(key: ClientKey, bucket: Bucket) -> Result<Unit, LimitErr> {
+    Ok(())
+  }
+}
+
+test "rate limit allows within quota and denies when exhausted" {
+  match check_limit("client-a", 5, 1000) {
+    Ok(Decision::Allow { remaining }) => assert(remaining == 2, "remaining should be 2"),
+    _ => assert(false, "expected allow"),
+  }
+  match check_limit("client-a", 2, 1000) {
+    Ok(Decision::Deny { retry_after_ms }) => assert(retry_after_ms == 500, "retry_after should be 500"),
+    _ => assert(false, "expected deny"),
+  }
 }

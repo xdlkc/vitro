@@ -1,0 +1,112 @@
+module service::hello
+
+type ServiceName = String(len >= 1)
+
+type Weight = Int(1..=100)
+
+struct Request {
+  id: Int,
+  route: String,
+  weight: Weight,
+}
+
+enum RouteOutcome {
+  Served { route: String, cost: Int },
+  Skipped(String),
+  Rejected { code: Int, reason: String },
+}
+
+fn evaluate_request(service: ServiceName, req: Request) -> RouteOutcome
+  requires req.id >= 0
+  ensures |out| match out {
+    RouteOutcome::Served { cost, .. } => cost > 0,
+    RouteOutcome::Skipped(_) => true,
+    RouteOutcome::Rejected { code, .. } => code >= 400,
+  }
+{
+  let clean_route = req.route.trim().to_lower()
+  if !clean_route.starts_with("/") {
+    return RouteOutcome::Rejected {
+      code: 400,
+      reason: "invalid route in " + service,
+    }
+  }
+  if clean_route == "/healthz" {
+    return RouteOutcome::Skipped("healthcheck")
+  }
+  RouteOutcome::Served {
+    route: clean_route,
+    cost: req.weight * 2,
+  }
+}
+
+fn summarize_outcomes(outcomes: List<RouteOutcome>) -> Map<String, Int> {
+  let mut counts: Map<String, Int> = Map::new()
+  counts = counts.set("served", 0)
+  counts = counts.set("skipped", 0)
+  counts = counts.set("rejected", 0)
+  for out in outcomes {
+    let key = match out {
+      RouteOutcome::Served { .. } => "served",
+      RouteOutcome::Skipped(_) => "skipped",
+      RouteOutcome::Rejected { .. } => "rejected",
+    }
+    let prev = match counts[key] {
+      Some(n) => n,
+      None => 0,
+    }
+    counts = counts.set(key, prev + 1)
+  }
+  counts
+}
+
+fn main() -> Unit effects [io.write, log.write, clock.now] {
+  let started_at = sys_clock.now_ms()
+  let service = "edge-gateway"
+  let requests = [Request { id: 1, route: " /API/Orders ", weight: 10 }, Request { id: 2, route: "/healthz", weight: 1 }, Request { id: 3, route: "bad-path", weight: 5 }]
+  let mut outcomes: List<RouteOutcome> = []
+  let mut total_cost = 0
+  for req in requests {
+    let out = evaluate_request(service, req)
+    match out {
+      RouteOutcome::Served { cost, .. } => {
+        total_cost = total_cost + cost
+      },
+      RouteOutcome::Skipped(_) => {},
+      RouteOutcome::Rejected { .. } => {},
+    }
+    outcomes = outcomes.push(out)
+  }
+  let mut retries = 0
+  while retries < 5 {
+    retries = retries + 1
+    if retries == 2 {
+      break
+    }
+  }
+  let counts = summarize_outcomes(outcomes)
+  let served_count = match counts["served"] {
+    Some(n) => n,
+    None => 0,
+  }
+  let payload = json.object([json.pair("service", json.stringify_str(service)), json.pair("served", json.stringify_int(served_count)), json.pair("total_cost", json.stringify_int(total_cost)), json.pair("retries", json.stringify_int(retries)), json.pair("ts", json.stringify_int(started_at))])
+  log.info("service.summary", payload)
+  io.println(payload)
+}
+
+test "hello service evaluates routes and summarizes counts" {
+  let r1 = evaluate_request("api", Request { id: 1, route: " /Users ", weight: 5 })
+  let r2 = evaluate_request("api", Request { id: 2, route: "/healthz", weight: 1 })
+  let r3 = evaluate_request("api", Request { id: 3, route: "relative", weight: 2 })
+  let counts = summarize_outcomes([r1, r2, r3])
+  assert(counts["served"] == Some(1), "one served")
+  assert(counts["skipped"] == Some(1), "one skipped")
+  assert(counts["rejected"] == Some(1), "one rejected")
+  assert(counts.len() == 3, "three keys in summary")
+  mock sys_clock {
+    fn now_ms() -> Int {
+      999
+    }
+  }
+  main()
+}

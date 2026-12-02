@@ -1,6 +1,7 @@
 module engine::kv_store
 
 type Key = String(len >= 1)
+
 type Value = String
 
 enum Command {
@@ -30,7 +31,9 @@ capability mem {
   fn remove(key: Key) -> Bool effects [mem.write]
 }
 
-fn apply_command(cmd: Command) -> Result<KvResult, KvErr>
+fn apply_command(
+  cmd: Command,
+) -> Result<KvResult, KvErr>
   effects [wal.append, mem.read, mem.write]
   ensures |res| match res {
     Ok(_) => true,
@@ -52,5 +55,38 @@ fn apply_command(cmd: Command) -> Result<KvResult, KvErr>
       let found = mem.get(key)
       Ok(KvResult::Found(found))
     },
+  }
+}
+
+mock wal {
+  fn append(op: String, key: Key) -> Result<Int, KvErr> {
+    Ok(1)
+  }
+}
+
+mock mem {
+  fn get(key: Key) -> Option<Value> {
+    Some("val")
+  }
+  fn set(key: Key, value: Value) -> Unit {
+    ()
+  }
+  fn remove(key: Key) -> Bool {
+    true
+  }
+}
+
+test "kv store put, delete, and get commands" {
+  match apply_command(Command::Put { key: "k1", value: "v1" }) {
+    Ok(KvResult::Stored) => assert(true, "put stored"),
+    _ => assert(false, "expected Stored"),
+  }
+  match apply_command(Command::Delete("k1")) {
+    Ok(KvResult::Deleted(removed)) => assert(removed, "delete removed"),
+    _ => assert(false, "expected Deleted"),
+  }
+  match apply_command(Command::Get("k1")) {
+    Ok(KvResult::Found(Some(val))) => assert(val == "val", "get found"),
+    _ => assert(false, "expected Found"),
   }
 }

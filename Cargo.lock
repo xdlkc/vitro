@@ -14,9 +14,36 @@ name = "vitro-cli"
 version = "0.1.0"
 dependencies = [
  "vitro-check",
+ "vitro-codegen",
+ "vitro-edit",
+ "vitro-syntax",
+ "vitro-vm",
+]
+
+[[package]]
+name = "vitro-codegen"
+version = "0.1.0"
+dependencies = [
+ "vitro-check",
+ "vitro-syntax",
+]
+
+[[package]]
+name = "vitro-edit"
+version = "0.1.0"
+dependencies = [
+ "vitro-check",
  "vitro-syntax",
 ]
 
 [[package]]
 name = "vitro-syntax"
 version = "0.1.0"
+
+[[package]]
+name = "vitro-vm"
+version = "0.1.0"
+dependencies = [
+ "vitro-check",
+ "vitro-syntax",
+]

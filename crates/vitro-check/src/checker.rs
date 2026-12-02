@@ -60,7 +60,7 @@ enum TopSymbolKind {
 pub fn check_module(file: &str, module: &Module) -> Vec<Diagnostic> {
     let mut checker = Checker::new(file);
     checker.collect_symbols(module);
-    checker.check_all_functions(module);
+    checker.check_all_items(module);
     checker.diagnostics
 }
 
@@ -79,7 +79,7 @@ struct Checker<'a> {
 
 impl<'a> Checker<'a> {
     fn new(file: &'a str) -> Self {
-        Self {
+        let mut checker = Self {
             file,
             diagnostics: Vec::new(),
             top_symbols: HashMap::new(),
@@ -89,7 +89,144 @@ impl<'a> Checker<'a> {
             structs: HashMap::new(),
             enums: HashMap::new(),
             functions: HashMap::new(),
-        }
+        };
+        checker.register_builtin_capabilities();
+        checker
+    }
+
+    fn register_builtin_capabilities(&mut self) {
+        let cap_method = |params: Vec<(&str, Ty)>, return_type: Ty, effects: Vec<&str>| CapMethodInfo {
+            params: params
+                .into_iter()
+                .map(|(name, ty)| (name.to_string(), ty))
+                .collect(),
+            return_type,
+            effects: effects.into_iter().map(str::to_string).collect(),
+        };
+
+        let mut io_methods = HashMap::new();
+        io_methods.insert(
+            "println".to_string(),
+            cap_method(vec![("msg", Ty::String)], Ty::Unit, vec!["io.write"]),
+        );
+        self.capabilities
+            .insert("io".to_string(), CapabilityInfo { methods: io_methods });
+
+        let mut sys_clock_methods = HashMap::new();
+        sys_clock_methods.insert(
+            "now_ms".to_string(),
+            cap_method(vec![], Ty::Int, vec!["clock.now"]),
+        );
+        self.capabilities.insert(
+            "sys_clock".to_string(),
+            CapabilityInfo {
+                methods: sys_clock_methods,
+            },
+        );
+
+        let mut fs_methods = HashMap::new();
+        fs_methods.insert(
+            "read_text".to_string(),
+            cap_method(
+                vec![("path", Ty::String)],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["fs.read"],
+            ),
+        );
+        fs_methods.insert(
+            "write_text".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("content", Ty::String)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["fs.write"],
+            ),
+        );
+        fs_methods.insert(
+            "exists".to_string(),
+            cap_method(vec![("path", Ty::String)], Ty::Bool, vec!["fs.read"]),
+        );
+        self.capabilities
+            .insert("fs".to_string(), CapabilityInfo { methods: fs_methods });
+
+        let mut log_methods = HashMap::new();
+        log_methods.insert(
+            "info".to_string(),
+            cap_method(
+                vec![("event", Ty::String), ("detail", Ty::String)],
+                Ty::Unit,
+                vec!["log.write"],
+            ),
+        );
+        log_methods.insert(
+            "warn".to_string(),
+            cap_method(
+                vec![("event", Ty::String), ("detail", Ty::String)],
+                Ty::Unit,
+                vec!["log.write"],
+            ),
+        );
+        self.capabilities
+            .insert("log".to_string(), CapabilityInfo { methods: log_methods });
+
+        let mut json_methods = HashMap::new();
+        json_methods.insert(
+            "stringify_str".to_string(),
+            cap_method(vec![("s", Ty::String)], Ty::String, vec![]),
+        );
+        json_methods.insert(
+            "stringify_int".to_string(),
+            cap_method(vec![("n", Ty::Int)], Ty::String, vec![]),
+        );
+        json_methods.insert(
+            "pair".to_string(),
+            cap_method(
+                vec![("k", Ty::String), ("v", Ty::String)],
+                Ty::String,
+                vec![],
+            ),
+        );
+        json_methods.insert(
+            "object".to_string(),
+            cap_method(
+                vec![("pairs", Ty::List(Box::new(Ty::String)))],
+                Ty::String,
+                vec![],
+            ),
+        );
+        self.capabilities.insert(
+            "json".to_string(),
+            CapabilityInfo {
+                methods: json_methods,
+            },
+        );
+
+        let mut http_methods = HashMap::new();
+        http_methods.insert(
+            "get".to_string(),
+            cap_method(
+                vec![("url", Ty::String)],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["net.http"],
+            ),
+        );
+        http_methods.insert(
+            "respond_once".to_string(),
+            cap_method(
+                vec![
+                    ("port", Ty::Int),
+                    ("status", Ty::Int),
+                    ("body", Ty::String),
+                ],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["net.http"],
+            ),
+        );
+        self.capabilities.insert(
+            "http".to_string(),
+            CapabilityInfo {
+                methods: http_methods,
+            },
+        );
     }
 
     fn emit(
@@ -150,6 +287,7 @@ impl<'a> Checker<'a> {
                 Item::Function(f) => {
                     self.register_top_symbol(&f.name, TopSymbolKind::Function, f.span);
                 }
+                Item::Test(_) | Item::Mock(_) => {}
             }
         }
 
@@ -245,9 +383,14 @@ impl<'a> Checker<'a> {
                     );
                 }
                 Item::Capability(c) => {
-                    let mut methods = HashMap::new();
+                    let mut methods = self
+                        .capabilities
+                        .get(&c.name)
+                        .map(|existing| existing.methods.clone())
+                        .unwrap_or_default();
+                    let mut declared_names = HashSet::new();
                     for m in &c.methods {
-                        if methods.contains_key(&m.name) {
+                        if !declared_names.insert(m.name.clone()) {
                             self.emit(
                                 "E1002",
                                 Severity::Error,
@@ -316,7 +459,7 @@ impl<'a> Checker<'a> {
                         },
                     );
                 }
-                Item::TypeAlias(_) => {}
+                Item::TypeAlias(_) | Item::Test(_) | Item::Mock(_) => {}
             }
         }
     }
@@ -483,10 +626,13 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn check_all_functions(&mut self, module: &Module) {
+    fn check_all_items(&mut self, module: &Module) {
         for item in &module.items {
-            if let Item::Function(func) = item {
-                self.check_function(func);
+            match item {
+                Item::Function(func) => self.check_function(func),
+                Item::Test(test) => self.check_test(test),
+                Item::Mock(mock) => self.check_mock(mock),
+                _ => {}
             }
         }
     }
@@ -505,6 +651,8 @@ impl<'a> Checker<'a> {
                 .map(|(name, _)| name.clone())
                 .collect(),
             used_effects: HashSet::new(),
+            allow_all_effects: false,
+            loop_depth: 0,
             scopes: vec![HashMap::new()],
         };
 
@@ -512,80 +660,8 @@ impl<'a> Checker<'a> {
             ctx.insert_binding(p_name, p_ty.clone(), false);
         }
 
-        // Check requires clauses
-        for req in &func.requires {
-            let ty = self.check_expr(req, &mut ctx, true);
-            if !ty.is_compatible(&Ty::Bool) {
-                self.emit(
-                    "E2003",
-                    Severity::Error,
-                    req.span,
-                    format!(
-                        "`requires` contract must evaluate to `Bool`, found `{}`",
-                        ty.display()
-                    ),
-                    None,
-                    None,
-                );
-            }
-        }
+        self.check_contracts(&func.requires, &func.ensures, &fn_info.return_type, &mut ctx);
 
-        // Check ensures clauses
-        for ens in &func.ensures {
-            match &ens.kind {
-                ExprKind::Closure { params, body } => {
-                    ctx.push_scope();
-                    if params.len() == 1 {
-                        ctx.insert_binding(&params[0], fn_info.return_type.clone(), false);
-                    } else {
-                        self.emit(
-                            "E2003",
-                            Severity::Error,
-                            ens.span,
-                            format!(
-                                "`ensures` closure expects 1 parameter (the return value), found {}",
-                                params.len()
-                            ),
-                            None,
-                            None,
-                        );
-                    }
-                    let body_ty = self.check_expr(body, &mut ctx, true);
-                    ctx.pop_scope();
-                    if !body_ty.is_compatible(&Ty::Bool) {
-                        self.emit(
-                            "E2003",
-                            Severity::Error,
-                            body.span,
-                            format!(
-                                "`ensures` contract must evaluate to `Bool`, found `{}`",
-                                body_ty.display()
-                            ),
-                            None,
-                            None,
-                        );
-                    }
-                }
-                _ => {
-                    let ty = self.check_expr(ens, &mut ctx, true);
-                    if !ty.is_compatible(&Ty::Bool) {
-                        self.emit(
-                            "E2003",
-                            Severity::Error,
-                            ens.span,
-                            format!(
-                                "`ensures` contract must evaluate to `Bool`, found `{}`",
-                                ty.display()
-                            ),
-                            None,
-                            None,
-                        );
-                    }
-                }
-            }
-        }
-
-        // Check function body
         let body_ty = self.check_block(&func.body, &mut ctx);
         if !block_diverges(&func.body) && !body_ty.is_compatible(&fn_info.return_type) {
             let err_span = func
@@ -609,7 +685,6 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // Warn on unused declared effects
         for (eff_name, eff_span) in &fn_info.effects {
             if !ctx.used_effects.contains(eff_name) {
                 self.emit(
@@ -623,6 +698,259 @@ impl<'a> Checker<'a> {
                     Some(format!("Remove `{eff_name}` from `effects [...]` if no longer needed.")),
                     None,
                 );
+            }
+        }
+    }
+
+    fn check_test(&mut self, test: &TestDecl) {
+        let mut ctx = FnCtx {
+            fn_name: format!("test \"{}\"", test.name),
+            ret_ty: Ty::Unit,
+            declared_effects: HashSet::new(),
+            used_effects: HashSet::new(),
+            allow_all_effects: true,
+            loop_depth: 0,
+            scopes: vec![HashMap::new()],
+        };
+        self.check_block(&test.body, &mut ctx);
+    }
+
+    fn check_mock(&mut self, mock: &MockDecl) {
+        let cap_opt = self.capabilities.get(&mock.capability).cloned();
+        if cap_opt.is_none() {
+            self.emit(
+                "E1001",
+                Severity::Error,
+                mock.span,
+                format!("undefined capability `{}` in `mock`", mock.capability),
+                None,
+                None,
+            );
+        }
+
+        let mut seen_methods = HashSet::new();
+        for method in &mock.methods {
+            if !seen_methods.insert(method.name.clone()) {
+                self.emit(
+                    "E1002",
+                    Severity::Error,
+                    method.span,
+                    format!(
+                        "duplicate mock for method `{}` on capability `{}`",
+                        method.name, mock.capability
+                    ),
+                    None,
+                    None,
+                );
+            }
+
+            let mut seen_params = HashSet::new();
+            let mut params = Vec::new();
+            for p in &method.params {
+                if !seen_params.insert(p.name.clone()) {
+                    self.emit(
+                        "E1002",
+                        Severity::Error,
+                        p.span,
+                        format!(
+                            "duplicate parameter `{}` in mock method `{}.{}`",
+                            p.name, mock.capability, method.name
+                        ),
+                        None,
+                        None,
+                    );
+                }
+                params.push((p.name.clone(), self.resolve_type_expr(&p.ty)));
+            }
+            let ret_ty = method
+                .return_type
+                .as_ref()
+                .map(|t| self.resolve_type_expr(t))
+                .unwrap_or(Ty::Unit);
+
+            if let Some(cap) = &cap_opt {
+                if let Some(cap_method) = cap.methods.get(&method.name) {
+                    if params.len() != cap_method.params.len() {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            method.span,
+                            format!(
+                                "mock method `{}.{}` expects {} parameter(s), found {}",
+                                mock.capability,
+                                method.name,
+                                cap_method.params.len(),
+                                params.len()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    for ((p_name, p_ty), (_, expected_ty)) in
+                        params.iter().zip(cap_method.params.iter())
+                    {
+                        if !p_ty.is_compatible(expected_ty) {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                method.span,
+                                format!(
+                                    "parameter `{p_name}` of mock `{}.{}` expects `{}`, found `{}`",
+                                    mock.capability,
+                                    method.name,
+                                    expected_ty.display(),
+                                    p_ty.display()
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                    if !ret_ty.is_compatible(&cap_method.return_type) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            method.span,
+                            format!(
+                                "mock `{}.{}` expects return type `{}`, found `{}`",
+                                mock.capability,
+                                method.name,
+                                cap_method.return_type.display(),
+                                ret_ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                } else {
+                    self.emit(
+                        "E1001",
+                        Severity::Error,
+                        method.span,
+                        format!(
+                            "capability `{}` has no method `{}`",
+                            mock.capability, method.name
+                        ),
+                        None,
+                        None,
+                    );
+                }
+            }
+
+            let mut ctx = FnCtx {
+                fn_name: format!("{}.{} (mock)", mock.capability, method.name),
+                ret_ty: ret_ty.clone(),
+                declared_effects: method.effects.iter().map(EffectRef::as_dotted).collect(),
+                used_effects: HashSet::new(),
+                allow_all_effects: false,
+                loop_depth: 0,
+                scopes: vec![HashMap::new()],
+            };
+            for (p_name, p_ty) in &params {
+                ctx.insert_binding(p_name, p_ty.clone(), false);
+            }
+            self.check_contracts(&method.requires, &method.ensures, &ret_ty, &mut ctx);
+            let body_ty = self.check_block(&method.body, &mut ctx);
+            if !block_diverges(&method.body) && !body_ty.is_compatible(&ret_ty) {
+                let err_span = method
+                    .body
+                    .tail
+                    .as_ref()
+                    .map(|e| e.span)
+                    .unwrap_or(method.body.span);
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    err_span,
+                    format!(
+                        "mock `{}.{}` expects return type `{}`, found `{}`",
+                        mock.capability,
+                        method.name,
+                        ret_ty.display(),
+                        body_ty.display()
+                    ),
+                    None,
+                    None,
+                );
+            }
+        }
+    }
+
+    fn check_contracts(
+        &mut self,
+        requires: &[Expr],
+        ensures: &[Expr],
+        return_type: &Ty,
+        ctx: &mut FnCtx,
+    ) {
+        for req in requires {
+            let ty = self.check_expr(req, ctx, true);
+            if !ty.is_compatible(&Ty::Bool) {
+                self.emit(
+                    "E2003",
+                    Severity::Error,
+                    req.span,
+                    format!(
+                        "`requires` contract must evaluate to `Bool`, found `{}`",
+                        ty.display()
+                    ),
+                    None,
+                    None,
+                );
+            }
+        }
+
+        for ens in ensures {
+            match &ens.kind {
+                ExprKind::Closure { params, body } => {
+                    ctx.push_scope();
+                    if params.len() == 1 {
+                        ctx.insert_binding(&params[0], return_type.clone(), false);
+                    } else {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            ens.span,
+                            format!(
+                                "`ensures` closure expects 1 parameter (the return value), found {}",
+                                params.len()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                    let body_ty = self.check_expr(body, ctx, true);
+                    ctx.pop_scope();
+                    if !body_ty.is_compatible(&Ty::Bool) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            body.span,
+                            format!(
+                                "`ensures` contract must evaluate to `Bool`, found `{}`",
+                                body_ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                }
+                _ => {
+                    let ty = self.check_expr(ens, ctx, true);
+                    if !ty.is_compatible(&Ty::Bool) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            ens.span,
+                            format!(
+                                "`ensures` contract must evaluate to `Bool`, found `{}`",
+                                ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                }
             }
         }
     }
@@ -724,6 +1052,9 @@ impl<'a> Checker<'a> {
                         );
                     }
                 }
+                Stmt::Mock(mock) => {
+                    self.check_mock(mock);
+                }
                 Stmt::Expr { expr, .. } => {
                     self.check_expr(expr, ctx, false);
                 }
@@ -752,7 +1083,13 @@ impl<'a> Checker<'a> {
                 if let Some(binding) = ctx.lookup_binding(name) {
                     return binding.ty.clone();
                 }
-                if self.functions.contains_key(name) || self.capabilities.contains_key(name) {
+                if self.functions.contains_key(name)
+                    || self.capabilities.contains_key(name)
+                    || matches!(
+                        name.as_str(),
+                        "assert" | "to_string" | "min" | "max" | "Ok" | "Err" | "Some"
+                    )
+                {
                     return Ty::Unknown;
                 }
                 self.emit(
@@ -770,7 +1107,30 @@ impl<'a> Checker<'a> {
                 let lhs = self.check_expr(left, ctx, in_contract);
                 let rhs = self.check_expr(right, ctx, in_contract);
                 match op {
-                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                    BinOp::Add => {
+                        let is_string_add = (lhs == Ty::String && rhs.is_compatible(&Ty::String))
+                            || (rhs == Ty::String && lhs.is_compatible(&Ty::String));
+                        if is_string_add {
+                            return Ty::String;
+                        }
+                        if !lhs.is_numeric() || !rhs.is_numeric() || !lhs.is_compatible(&rhs) {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                expr.span,
+                                format!(
+                                    "arithmetic operator `+` requires compatible numeric or `String` operands, found `{}` and `{}`",
+                                    lhs.display(),
+                                    rhs.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            return Ty::Unknown;
+                        }
+                        if lhs == Ty::Unknown { rhs } else { lhs }
+                    }
+                    BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
                         if !lhs.is_numeric() || !rhs.is_numeric() || !lhs.is_compatible(&rhs) {
                             self.emit(
                                 "E2003",
@@ -907,6 +1267,11 @@ impl<'a> Checker<'a> {
                             return fn_info.return_type;
                         }
 
+                        if let Some(ret_ty) = self.check_builtin_call(name, &arg_tys, args, expr.span)
+                        {
+                            return ret_ty;
+                        }
+
                         self.emit(
                             "E1001",
                             Severity::Error,
@@ -918,6 +1283,10 @@ impl<'a> Checker<'a> {
                         Ty::Unknown
                     }
                     ExprKind::Path(segments) => {
+                        if segments.len() == 2 && segments[0] == "Map" && segments[1] == "new" {
+                            self.check_arity("Map::new", 0, args.len(), expr.span);
+                            return Ty::Map(Box::new(Ty::Unknown), Box::new(Ty::Unknown));
+                        }
                         if segments.len() == 2 {
                             let enum_name = &segments[0];
                             let variant_name = &segments[1];
@@ -1050,6 +1419,11 @@ impl<'a> Checker<'a> {
                 if recv_ty == Ty::Unknown {
                     return Ty::Unknown;
                 }
+                if let Some(ret_ty) =
+                    self.check_builtin_method(&recv_ty, method, &arg_tys, args, expr.span)
+                {
+                    return ret_ty;
+                }
                 self.emit(
                     "E1001",
                     Severity::Error,
@@ -1104,6 +1478,54 @@ impl<'a> Checker<'a> {
             }
             ExprKind::StructLit { path, fields } => {
                 self.check_struct_lit(path, fields, expr.span, ctx, in_contract)
+            }
+            ExprKind::Index { target, index } => {
+                let target_ty = self.check_expr(target, ctx, in_contract);
+                let index_ty = self.check_expr(index, ctx, in_contract);
+                match target_ty {
+                    Ty::List(elem_ty) => {
+                        if !index_ty.is_compatible(&Ty::Int) {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                index.span,
+                                format!("list index must be `Int`, found `{}`", index_ty.display()),
+                                None,
+                                None,
+                            );
+                        }
+                        *elem_ty
+                    }
+                    Ty::Map(k_ty, v_ty) => {
+                        if !index_ty.is_compatible(&k_ty) {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                index.span,
+                                format!(
+                                    "map index expects key type `{}`, found `{}`",
+                                    k_ty.display(),
+                                    index_ty.display()
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                        Ty::Option(v_ty)
+                    }
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            expr.span,
+                            format!("cannot index into type `{}`", other.display()),
+                            None,
+                            None,
+                        );
+                        Ty::Unknown
+                    }
+                }
             }
             ExprKind::ListLit(items) => {
                 let mut elem_ty = Ty::Unknown;
@@ -1247,15 +1669,110 @@ impl<'a> Checker<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.check_match(scrutinee, arms, expr.span, ctx, in_contract)
             }
+            ExprKind::While { cond, body } => {
+                let cond_ty = self.check_expr(cond, ctx, in_contract);
+                if !cond_ty.is_compatible(&Ty::Bool) {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        cond.span,
+                        format!(
+                            "`while` condition must be `Bool`, found `{}`",
+                            cond_ty.display()
+                        ),
+                        None,
+                        None,
+                    );
+                }
+                ctx.loop_depth += 1;
+                self.check_block(body, ctx);
+                ctx.loop_depth -= 1;
+                Ty::Unit
+            }
+            ExprKind::For { var, iter, body } => {
+                let iter_ty = self.check_expr(iter, ctx, in_contract);
+                let elem_ty = match iter_ty {
+                    Ty::List(elem) => *elem,
+                    Ty::Range => Ty::Int,
+                    Ty::Unknown => Ty::Unknown,
+                    other => {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            iter.span,
+                            format!(
+                                "`for` iterable must be `List<T>` or `Range`, found `{}`",
+                                other.display()
+                            ),
+                            None,
+                            None,
+                        );
+                        Ty::Unknown
+                    }
+                };
+                ctx.push_scope();
+                ctx.insert_binding(var, elem_ty, false);
+                ctx.loop_depth += 1;
+                self.check_block(body, ctx);
+                ctx.loop_depth -= 1;
+                ctx.pop_scope();
+                Ty::Unit
+            }
+            ExprKind::Break => {
+                if ctx.loop_depth == 0 {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        expr.span,
+                        "`break` cannot be used outside of a loop",
+                        None,
+                        None,
+                    );
+                }
+                Ty::Unknown
+            }
+            ExprKind::Continue => {
+                if ctx.loop_depth == 0 {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        expr.span,
+                        "`continue` cannot be used outside of a loop",
+                        None,
+                        None,
+                    );
+                }
+                Ty::Unknown
+            }
             ExprKind::Block(blk) => self.check_block(blk, ctx),
             ExprKind::Range { start, end, .. } => {
                 if let Some(s) = start {
-                    self.check_expr(s, ctx, in_contract);
+                    let s_ty = self.check_expr(s, ctx, in_contract);
+                    if !s_ty.is_compatible(&Ty::Int) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            s.span,
+                            format!("range bound must be `Int`, found `{}`", s_ty.display()),
+                            None,
+                            None,
+                        );
+                    }
                 }
                 if let Some(e) = end {
-                    self.check_expr(e, ctx, in_contract);
+                    let e_ty = self.check_expr(e, ctx, in_contract);
+                    if !e_ty.is_compatible(&Ty::Int) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            e.span,
+                            format!("range bound must be `Int`, found `{}`", e_ty.display()),
+                            None,
+                            None,
+                        );
+                    }
                 }
-                Ty::Unknown
+                Ty::Range
             }
         }
     }
@@ -1868,6 +2385,163 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn check_builtin_call(
+        &mut self,
+        name: &str,
+        arg_tys: &[Ty],
+        args: &[Expr],
+        call_span: Span,
+    ) -> Option<Ty> {
+        match name {
+            "assert" => {
+                let params = [("cond".to_string(), Ty::Bool), ("msg".to_string(), Ty::String)];
+                self.check_call_args("assert", &params, arg_tys, args, call_span);
+                Some(Ty::Unit)
+            }
+            "to_string" => {
+                self.check_arity("to_string", 1, args.len(), call_span);
+                if let Some(ty) = arg_tys.first()
+                    && !matches!(
+                        ty,
+                        Ty::Int | Ty::Float | Ty::Bool | Ty::String | Ty::Unknown
+                    )
+                {
+                    self.emit(
+                        "E2003",
+                        Severity::Error,
+                        args[0].span,
+                        format!(
+                            "`to_string` expects `Int`, `Float`, `Bool`, or `String`, found `{}`",
+                            ty.display()
+                        ),
+                        None,
+                        None,
+                    );
+                }
+                Some(Ty::String)
+            }
+            "min" | "max" => {
+                let params = [("a".to_string(), Ty::Int), ("b".to_string(), Ty::Int)];
+                self.check_call_args(name, &params, arg_tys, args, call_span);
+                Some(Ty::Int)
+            }
+            _ => None,
+        }
+    }
+
+    fn check_builtin_method(
+        &mut self,
+        recv_ty: &Ty,
+        method: &str,
+        arg_tys: &[Ty],
+        args: &[Expr],
+        call_span: Span,
+    ) -> Option<Ty> {
+        match recv_ty {
+            Ty::String => match method {
+                "len" => {
+                    self.check_arity("String.len", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                "contains" => {
+                    let params = [("s".to_string(), Ty::String)];
+                    self.check_call_args("String.contains", &params, arg_tys, args, call_span);
+                    Some(Ty::Bool)
+                }
+                "starts_with" => {
+                    let params = [("s".to_string(), Ty::String)];
+                    self.check_call_args("String.starts_with", &params, arg_tys, args, call_span);
+                    Some(Ty::Bool)
+                }
+                "trim" => {
+                    self.check_arity("String.trim", 0, args.len(), call_span);
+                    Some(Ty::String)
+                }
+                "to_upper" => {
+                    self.check_arity("String.to_upper", 0, args.len(), call_span);
+                    Some(Ty::String)
+                }
+                "to_lower" => {
+                    self.check_arity("String.to_lower", 0, args.len(), call_span);
+                    Some(Ty::String)
+                }
+                _ => None,
+            },
+            Ty::List(elem_ty) => match method {
+                "len" => {
+                    self.check_arity("List.len", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                "is_empty" => {
+                    self.check_arity("List.is_empty", 0, args.len(), call_span);
+                    Some(Ty::Bool)
+                }
+                "get" => {
+                    let params = [("i".to_string(), Ty::Int)];
+                    self.check_call_args("List.get", &params, arg_tys, args, call_span);
+                    Some(Ty::Option(elem_ty.clone()))
+                }
+                "push" => {
+                    let params = [("v".to_string(), (**elem_ty).clone())];
+                    self.check_call_args("List.push", &params, arg_tys, args, call_span);
+                    let refined = if **elem_ty == Ty::Unknown {
+                        arg_tys.first().cloned().unwrap_or(Ty::Unknown)
+                    } else {
+                        (**elem_ty).clone()
+                    };
+                    Some(Ty::List(Box::new(refined)))
+                }
+                _ => None,
+            },
+            Ty::Map(k_ty, v_ty) => match method {
+                "get" => {
+                    let params = [("k".to_string(), (**k_ty).clone())];
+                    self.check_call_args("Map.get", &params, arg_tys, args, call_span);
+                    Some(Ty::Option(v_ty.clone()))
+                }
+                "set" => {
+                    let params = [
+                        ("k".to_string(), (**k_ty).clone()),
+                        ("v".to_string(), (**v_ty).clone()),
+                    ];
+                    self.check_call_args("Map.set", &params, arg_tys, args, call_span);
+                    let refined_k = if **k_ty == Ty::Unknown {
+                        arg_tys.first().cloned().unwrap_or(Ty::Unknown)
+                    } else {
+                        (**k_ty).clone()
+                    };
+                    let refined_v = if **v_ty == Ty::Unknown {
+                        arg_tys.get(1).cloned().unwrap_or(Ty::Unknown)
+                    } else {
+                        (**v_ty).clone()
+                    };
+                    Some(Ty::Map(Box::new(refined_k), Box::new(refined_v)))
+                }
+                "remove" => {
+                    let params = [("k".to_string(), (**k_ty).clone())];
+                    self.check_call_args("Map.remove", &params, arg_tys, args, call_span);
+                    let refined_k = if **k_ty == Ty::Unknown {
+                        arg_tys.first().cloned().unwrap_or(Ty::Unknown)
+                    } else {
+                        (**k_ty).clone()
+                    };
+                    Some(Ty::Map(Box::new(refined_k), v_ty.clone()))
+                }
+                "contains_key" => {
+                    let params = [("k".to_string(), (**k_ty).clone())];
+                    self.check_call_args("Map.contains_key", &params, arg_tys, args, call_span);
+                    Some(Ty::Bool)
+                }
+                "len" => {
+                    self.check_arity("Map.len", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     fn check_arity(&mut self, name: &str, expected: usize, actual: usize, span: Span) {
         if expected != actual {
             self.emit(
@@ -1926,7 +2600,7 @@ impl<'a> Checker<'a> {
                     Some("Move effectful calls out of `requires` / `ensures` contracts.".into()),
                     None,
                 );
-            } else if !ctx.declared_effects.contains(eff) {
+            } else if !ctx.allow_all_effects && !ctx.declared_effects.contains(eff) {
                 self.emit(
                     "E2001",
                     Severity::Error,
@@ -1954,6 +2628,8 @@ struct FnCtx {
     ret_ty: Ty,
     declared_effects: HashSet<String>,
     used_effects: HashSet<String>,
+    allow_all_effects: bool,
+    loop_depth: usize,
     scopes: Vec<HashMap<String, Binding>>,
 }
 
@@ -1982,9 +2658,35 @@ impl FnCtx {
     }
 }
 
-fn block_diverges(block: &Block) -> bool {
-    if block.tail.is_some() {
-        return false;
+fn expr_diverges(expr: &Expr) -> bool {
+    match &expr.kind {
+        ExprKind::Break | ExprKind::Continue => true,
+        ExprKind::Block(b) => block_diverges(b),
+        ExprKind::If {
+            then_branch,
+            else_branch: Some(eb),
+            ..
+        } => {
+            let else_div = match eb {
+                ElseBranch::Block(b) => block_diverges(b),
+                ElseBranch::If(elif) => expr_diverges(elif),
+            };
+            block_diverges(then_branch) && else_div
+        }
+        ExprKind::Match { arms, .. } => {
+            !arms.is_empty() && arms.iter().all(|arm| expr_diverges(&arm.body))
+        }
+        _ => false,
     }
-    matches!(block.stmts.last(), Some(Stmt::Return { .. }))
+}
+
+fn block_diverges(block: &Block) -> bool {
+    if let Some(tail) = &block.tail {
+        return expr_diverges(tail);
+    }
+    match block.stmts.last() {
+        Some(Stmt::Return { .. }) => true,
+        Some(Stmt::Expr { expr, .. }) => expr_diverges(expr),
+        _ => false,
+    }
 }

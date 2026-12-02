@@ -1,0 +1,8 @@
+[package]
+name = "vitro-codegen"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+vitro-syntax = { path = "../vitro-syntax" }
+vitro-check = { path = "../vitro-check" }

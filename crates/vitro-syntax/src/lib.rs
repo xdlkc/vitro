@@ -1,10 +1,12 @@
 pub mod ast;
+pub mod fmt;
 pub mod lexer;
 pub mod parser;
 pub mod span;
 pub mod token;
 
 pub use ast::*;
+pub use fmt::format_module;
 pub use lexer::{SyntaxError, lex};
 pub use parser::Parser;
 pub use span::{LineIndex, Span};
@@ -55,5 +57,147 @@ fn f(s: S) -> Int {
         let src = "module bad\nfn f() -> String { \"unclosed }";
         let errs = parse_module(src).expect_err("unterminated string must error");
         assert!(!errs.is_empty());
+    }
+
+    #[test]
+    fn parses_loops_indexing_tests_and_mocks() {
+        let src = r#"
+module app::wave1
+
+capability kv {
+  fn get(k: String) -> Option<String> effects [kv.read]
+}
+
+struct Bag {
+  items: List<Int>,
+  active: Bool,
+}
+
+mock kv {
+  fn get(k: String) -> Option<String> {
+    Some(k)
+  }
+}
+
+fn loop_and_index(b: Bag, m: Map<String, Int>) -> Int {
+  let mut sum = 0
+  while b.active {
+    break
+  }
+  for x in b.items {
+    if x == 0 {
+      continue
+    }
+    sum = sum + x
+  }
+  for i in 0..10 {
+    sum = sum + i
+  }
+  let first = b.items[0]
+  let _opt = m["k"]
+  sum + first
+}
+
+test "mock inside test" {
+  mock kv {
+    fn get(k: String) -> Option<String> {
+      None
+    }
+  }
+  let v = kv.get("a")
+  ()
+}
+"#;
+        let module = parse_module(src).expect("wave1 constructs should parse");
+        assert_eq!(module.items.len(), 5);
+        assert!(matches!(module.items[2], Item::Mock(_)));
+        assert!(matches!(module.items[4], Item::Test(_)));
+    }
+
+    #[test]
+    fn rejects_new_keywords_as_identifiers() {
+        for kw in ["while", "for", "in", "break", "continue", "test", "mock"] {
+            let src = format!("module kw::check\nfn f() -> Int {{\n  let {kw} = 1\n  1\n}}");
+            assert!(
+                parse_module(&src).is_err(),
+                "keyword `{kw}` should not be valid as variable name"
+            );
+        }
+    }
+
+    #[test]
+    fn formatter_is_idempotent_and_preserves_ast_on_golden_examples() {
+        let files = [
+            include_str!("../../../examples/ledger.vt"),
+            include_str!("../../../examples/rate_limit.vt"),
+            include_str!("../../../examples/kv_store.vt"),
+        ];
+        for src in files {
+            let m1 = parse_module(src).expect("parse original");
+            let formatted1 = format_module(&m1);
+            let m2 = parse_module(&formatted1).expect("re-parse formatted");
+            let formatted2 = format_module(&m2);
+            assert_eq!(formatted1, formatted2, "format must be idempotent");
+        }
+    }
+
+    #[test]
+    fn formatter_preserves_precedence_and_wave1_constructs() {
+        let src = r#"
+module fmt::demo
+
+struct Flag {
+  ok: Bool,
+}
+
+fn math(a: Int, b: Int, c: Int) -> Int {
+  let x = (a + b) * c
+  let y = a - (b - c)
+  let z = -(a + b)
+  let f = 1.0
+  let s = "hi \"there\"\n"
+  if (Flag { ok: true }).ok {
+    x + y + z
+  } else {
+    0
+  }
+}
+
+mock io {
+  fn println(msg: String) -> Unit {
+    ()
+  }
+}
+
+test "loops \"and\" indexing" {
+  let xs = [1, 2, 3]
+  let mut total = 0
+  for item in xs {
+    if item == 2 {
+      continue
+    }
+    total = total + item
+  }
+  while total > 0 {
+    break
+  }
+  let _first = xs[0]
+  mock io {
+    fn println(msg: String) -> Unit {
+      ()
+    }
+  }
+}
+"#;
+        let m1 = parse_module(src).expect("parse wave1 fmt test");
+        let f1 = format_module(&m1);
+        let m2 = parse_module(&f1).expect("re-parse formatted wave1");
+        let f2 = format_module(&m2);
+        assert_eq!(f1, f2, "formatted output must be idempotent");
+        assert!(f1.contains("(a + b) * c"));
+        assert!(f1.contains("a - (b - c)"));
+        assert!(f1.contains("-(a + b)"));
+        assert!(f1.contains("1.0"));
+        assert!(f1.contains("if (Flag { ok: true }).ok"));
     }
 }

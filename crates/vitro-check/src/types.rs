@@ -10,6 +10,7 @@ pub enum Ty {
     Result(Box<Ty>, Box<Ty>),
     List(Box<Ty>),
     Map(Box<Ty>, Box<Ty>),
+    Range,
     Unknown,
 }
 
@@ -26,6 +27,7 @@ impl Ty {
             Ty::Result(ok, err) => format!("Result<{}, {}>", ok.display(), err.display()),
             Ty::List(item) => format!("List<{}>", item.display()),
             Ty::Map(k, v) => format!("Map<{}, {}>", k.display(), v.display()),
+            Ty::Range => "Range".into(),
             Ty::Unknown => "<unknown>".into(),
         }
     }
@@ -45,6 +47,7 @@ impl Ty {
             }
             (Ty::List(a), Ty::List(b)) => a.is_compatible(b),
             (Ty::Map(k1, v1), Ty::Map(k2, v2)) => k1.is_compatible(k2) && v1.is_compatible(v2),
+            (Ty::Range, Ty::Range) => true,
             _ => false,
         }
     }

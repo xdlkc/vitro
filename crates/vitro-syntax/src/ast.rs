@@ -14,6 +14,22 @@ pub enum Item {
     Struct(StructDecl),
     Enum(EnumDecl),
     Function(FnDecl),
+    Test(TestDecl),
+    Mock(MockDecl),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TestDecl {
+    pub name: String,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct MockDecl {
+    pub capability: String,
+    pub methods: Vec<FnDecl>,
+    pub span: Span,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -138,6 +154,7 @@ pub enum Stmt {
         value: Option<Expr>,
         span: Span,
     },
+    Mock(MockDecl),
     Expr {
         expr: Expr,
         has_semi: bool,
@@ -182,6 +199,10 @@ pub enum ExprKind {
         object: Box<Expr>,
         field: String,
     },
+    Index {
+        target: Box<Expr>,
+        index: Box<Expr>,
+    },
     StructLit {
         path: Vec<String>,
         fields: Vec<StructFieldInit>,
@@ -201,6 +222,17 @@ pub enum ExprKind {
         scrutinee: Box<Expr>,
         arms: Vec<MatchArm>,
     },
+    While {
+        cond: Box<Expr>,
+        body: Block,
+    },
+    For {
+        var: String,
+        iter: Box<Expr>,
+        body: Block,
+    },
+    Break,
+    Continue,
     Block(Block),
     Range {
         start: Option<Box<Expr>>,

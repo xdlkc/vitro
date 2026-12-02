@@ -9,4 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 vitro-check = { path = "../vitro-check" }
+vitro-codegen = { path = "../vitro-codegen" }
+vitro-edit = { path = "../vitro-edit" }
 vitro-syntax = { path = "../vitro-syntax" }
+vitro-vm = { path = "../vitro-vm" }

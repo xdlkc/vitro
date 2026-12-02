@@ -68,11 +68,25 @@ impl Parser {
                         self.recover_to_item();
                     }
                 }
+                TokenKind::KwTest => {
+                    if let Some(test) = self.parse_test() {
+                        items.push(Item::Test(test));
+                    } else {
+                        self.recover_to_item();
+                    }
+                }
+                TokenKind::KwMock => {
+                    if let Some(mock) = self.parse_mock() {
+                        items.push(Item::Mock(mock));
+                    } else {
+                        self.recover_to_item();
+                    }
+                }
                 other => {
                     let msg = format!("unexpected token {} at top level", other.describe());
                     self.error_here(
                         msg,
-                        Some("Top-level items must start with `capability`, `type`, `struct`, `enum`, or `fn`."),
+                        Some("Top-level items must start with `capability`, `type`, `struct`, `enum`, `fn`, `test`, or `mock`."),
                     );
                     self.advance();
                     self.recover_to_item();
@@ -89,6 +103,8 @@ impl Parser {
                     Item::Struct(s) => s.span,
                     Item::Enum(e) => e.span,
                     Item::Function(f) => f.span,
+                    Item::Test(t) => t.span,
+                    Item::Mock(m) => m.span,
                 })
                 .unwrap_or(start_span);
             Ok(Module {
@@ -184,7 +200,9 @@ impl Parser {
                 | TokenKind::KwType
                 | TokenKind::KwStruct
                 | TokenKind::KwEnum
-                | TokenKind::KwFn => break,
+                | TokenKind::KwFn
+                | TokenKind::KwTest
+                | TokenKind::KwMock => break,
                 _ => {
                     self.advance();
                 }
@@ -192,15 +210,26 @@ impl Parser {
         }
     }
 
+    fn expect_module_segment(&mut self) -> Option<(String, Span)> {
+        match &self.peek().kind {
+            TokenKind::Ident(_) => self.expect_ident(),
+            TokenKind::KwTest => {
+                let tok = self.advance();
+                Some(("test".to_string(), tok.span))
+            }
+            _ => self.expect_ident(),
+        }
+    }
+
     fn parse_path_segments(&mut self) -> Vec<String> {
         let mut segments = Vec::new();
-        if let Some((first, _)) = self.expect_ident() {
+        if let Some((first, _)) = self.expect_module_segment() {
             segments.push(first);
         } else {
             return segments;
         }
         while self.eat(&TokenKind::ColonColon) {
-            if let Some((seg, _)) = self.expect_ident() {
+            if let Some((seg, _)) = self.expect_module_segment() {
                 segments.push(seg);
             } else {
                 break;
@@ -395,6 +424,61 @@ impl Parser {
         })
     }
 
+    fn parse_test(&mut self) -> Option<TestDecl> {
+        let start = self.advance().span; // test
+        let name = match &self.peek().kind {
+            TokenKind::StringLit(_) => {
+                if let TokenKind::StringLit(s) = self.advance().kind {
+                    s
+                } else {
+                    unreachable!()
+                }
+            }
+            other => {
+                let found = other.describe();
+                self.error_here(
+                    format!("expected test name string literal, found {found}"),
+                    None,
+                );
+                return None;
+            }
+        };
+        let body = self.parse_block()?;
+        let end = body.span;
+        Some(TestDecl {
+            name,
+            body,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_mock(&mut self) -> Option<MockDecl> {
+        let start = self.advance().span; // mock
+        let (capability, _) = self.expect_ident()?;
+        self.expect(&TokenKind::LBrace)?;
+        let mut methods = Vec::new();
+        while !self.check(&TokenKind::RBrace) && !self.at_eof() {
+            if !self.check(&TokenKind::KwFn) {
+                self.error_here(
+                    format!(
+                        "expected `fn` inside `mock {capability}`, found {}",
+                        self.peek().kind.describe()
+                    ),
+                    None,
+                );
+                self.advance();
+                continue;
+            }
+            methods.push(self.parse_fn()?);
+        }
+        let end = self.expect(&TokenKind::RBrace)?.span;
+        Some(MockDecl {
+            capability,
+            methods,
+            span: start.merge(end),
+        })
+    }
+
     fn parse_param_list(&mut self) -> Option<Vec<Param>> {
         self.expect(&TokenKind::LParen)?;
         let mut params = Vec::new();
@@ -513,6 +597,12 @@ impl Parser {
                 continue;
             }
 
+            if self.check(&TokenKind::KwMock) {
+                let m = self.parse_mock()?;
+                stmts.push(Stmt::Mock(m));
+                continue;
+            }
+
             // Assignment: `ident = expr`
             if matches!(self.peek().kind, TokenKind::Ident(_))
                 && matches!(self.peek_n(1).kind, TokenKind::Eq)
@@ -591,7 +681,9 @@ impl Parser {
         if self.check(&TokenKind::DotDot) || self.check(&TokenKind::DotDotEq) {
             let op_tok = self.advance();
             let inclusive = matches!(op_tok.kind, TokenKind::DotDotEq);
-            let end_expr = if self.can_start_expr() {
+            let end_expr = if self.can_start_expr()
+                && (allow_struct_lit || !self.check(&TokenKind::LBrace))
+            {
                 Some(Box::new(self.parse_binary(1, allow_struct_lit)?))
             } else {
                 None
@@ -611,7 +703,9 @@ impl Parser {
         if self.check(&TokenKind::DotDot) || self.check(&TokenKind::DotDotEq) {
             let op_tok = self.advance();
             let inclusive = matches!(op_tok.kind, TokenKind::DotDotEq);
-            let end_expr = if self.can_start_expr() {
+            let end_expr = if self.can_start_expr()
+                && (allow_struct_lit || !self.check(&TokenKind::LBrace))
+            {
                 Some(Box::new(self.parse_binary(1, allow_struct_lit)?))
             } else {
                 None
@@ -752,6 +846,17 @@ impl Parser {
                         span,
                     };
                 }
+            } else if self.eat(&TokenKind::LBracket) {
+                let index = self.parse_expr(true)?;
+                let end = self.expect(&TokenKind::RBracket)?.span;
+                let span = expr.span.merge(end);
+                expr = Expr {
+                    kind: ExprKind::Index {
+                        target: Box::new(expr),
+                        index: Box::new(index),
+                    },
+                    span,
+                };
             } else {
                 break;
             }
@@ -831,6 +936,22 @@ impl Parser {
             }
             TokenKind::KwIf => self.parse_if_expr(),
             TokenKind::KwMatch => self.parse_match_expr(),
+            TokenKind::KwWhile => self.parse_while_expr(),
+            TokenKind::KwFor => self.parse_for_expr(),
+            TokenKind::KwBreak => {
+                self.advance();
+                Some(Expr {
+                    kind: ExprKind::Break,
+                    span: tok.span,
+                })
+            }
+            TokenKind::KwContinue => {
+                self.advance();
+                Some(Expr {
+                    kind: ExprKind::Continue,
+                    span: tok.span,
+                })
+            }
             TokenKind::LBrace => {
                 let block = self.parse_block()?;
                 let span = block.span;
@@ -962,6 +1083,37 @@ impl Parser {
             kind: ExprKind::Match {
                 scrutinee: Box::new(scrutinee),
                 arms,
+            },
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_while_expr(&mut self) -> Option<Expr> {
+        let start = self.advance().span; // while
+        let cond = self.parse_expr(false)?;
+        let body = self.parse_block()?;
+        let end = body.span;
+        Some(Expr {
+            kind: ExprKind::While {
+                cond: Box::new(cond),
+                body,
+            },
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_for_expr(&mut self) -> Option<Expr> {
+        let start = self.advance().span; // for
+        let (var, _) = self.expect_ident()?;
+        self.expect(&TokenKind::KwIn)?;
+        let iter = self.parse_expr(false)?;
+        let body = self.parse_block()?;
+        let end = body.span;
+        Some(Expr {
+            kind: ExprKind::For {
+                var,
+                iter: Box::new(iter),
+                body,
             },
             span: start.merge(end),
         })
@@ -1105,6 +1257,10 @@ impl Parser {
                 | TokenKind::LBrace
                 | TokenKind::KwIf
                 | TokenKind::KwMatch
+                | TokenKind::KwWhile
+                | TokenKind::KwFor
+                | TokenKind::KwBreak
+                | TokenKind::KwContinue
                 | TokenKind::Minus
                 | TokenKind::Bang
                 | TokenKind::Pipe

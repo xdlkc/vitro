@@ -1,7 +1,9 @@
 module ledger::transfer
 
 type AccountId = String(len == 16)
-type Money = Int(1..=1_000_000_00)
+
+type Money = Int(1..=100000000)
+
 type Timestamp = Int(0..)
 
 struct Account {
@@ -25,7 +27,9 @@ enum TransferErr {
 }
 
 capability db {
-  fn load_account(id: AccountId) -> Result<Account, TransferErr> effects [db.read]
+  fn load_account(
+    id: AccountId,
+  ) -> Result<Account, TransferErr> effects [db.read]
   fn commit_transfer(
     from: AccountId,
     to: AccountId,
@@ -64,7 +68,6 @@ fn transfer(
       requested: amount,
     })
   }
-
   let receipt = db.commit_transfer(from, to, amount, clock.now())?
   audit.log("transfer.ok", receipt.id)
   Ok(receipt)
@@ -75,5 +78,59 @@ fn format_err(err: TransferErr) -> String {
     TransferErr::InsufficientFunds { available, .. } => "insufficient funds",
     TransferErr::AccountFrozen(id) => id,
     TransferErr::StorageError(msg) => msg,
+  }
+}
+
+mock db {
+  fn load_account(id: AccountId) -> Result<Account, TransferErr> {
+    if id == "acct_frozen_0001" {
+      Ok(Account { id: id, balance: 1000, frozen: true })
+    } else {
+      Ok(Account { id: id, balance: 500, frozen: false })
+    }
+  }
+  fn commit_transfer(
+    from: AccountId,
+    to: AccountId,
+    amount: Money,
+    at: Timestamp,
+  ) -> Result<Receipt, TransferErr> {
+    Ok(Receipt {
+      id: "rcpt-0001",
+      from: from,
+      to: to,
+      amount: amount,
+      settled_at: at,
+    })
+  }
+}
+
+mock clock {
+  fn now() -> Timestamp {
+    1700000000
+  }
+}
+
+mock audit {
+  fn log(event: String, detail: String) -> Unit {
+    ()
+  }
+}
+
+test "ledger transfer succeeds and rejects invalid states" {
+  let ok_res = transfer("acct_alice_00001", "acct_bob_0000001", 250)
+  match ok_res {
+    Ok(r) => assert(r.amount == 250 && r.settled_at == 1700000000, "receipt settled"),
+    Err(_) => assert(false, "expected transfer to succeed"),
+  }
+  let frozen_res = transfer("acct_frozen_0001", "acct_bob_0000001", 100)
+  match frozen_res {
+    Ok(_) => assert(false, "expected frozen account error"),
+    Err(err) => assert(format_err(err) == "acct_frozen_0001", "frozen account id returned"),
+  }
+  let low_res = transfer("acct_alice_00001", "acct_bob_0000001", 900)
+  match low_res {
+    Ok(_) => assert(false, "expected insufficient funds error"),
+    Err(err) => assert(format_err(err) == "insufficient funds", "insufficient funds msg"),
   }
 }

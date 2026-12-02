@@ -4,6 +4,9 @@ members = [
     "crates/vitro-syntax",
     "crates/vitro-check",
     "crates/vitro-cli",
+    "crates/vitro-vm",
+    "crates/vitro-codegen",
+    "crates/vitro-edit",
 ]
 
 [workspace.package]
