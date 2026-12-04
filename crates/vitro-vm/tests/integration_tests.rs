@@ -8,9 +8,10 @@ use vitro_check::{check_program, load_program};
 use vitro_syntax::parse_module;
 use vitro_vm::json::parse_json;
 use vitro_vm::{
-    BUNDLE_MARKER, RuntimeErrorKind, TestKind, Value, build_bundle_executable, exec_bundle_file,
-    replay_program_trace, replay_trace, run_function, run_main, run_program_main,
-    run_program_main_with_args, run_program_tests, run_tests,
+    BUNDLE_MARKER, DebugAction, DebugEvent, DebugSession, DebugStopReason, RuntimeErrorKind,
+    TestKind, Value, build_bundle_executable, exec_bundle_file, replay_program_trace,
+    replay_trace, run_function, run_main, run_module_profiled, run_program_main,
+    run_program_main_with_args, run_program_profiled, run_program_tests, run_tests,
 };
 
 fn unique_temp_dir(label: &str) -> PathBuf {
@@ -1879,3 +1880,1168 @@ fn main() -> String {
         Value::String("24|area=12|circle:12|7|container".to_string())
     );
 }
+
+#[test]
+fn bytes_cow_and_bits_operations_work_in_vm() {
+    let src = r#"
+module sys_bytes_bits
+
+fn is_ok_bytes(r: Result<Bytes, String>) -> Bool {
+  match r {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+}
+
+fn is_ok_str(r: Result<String, String>) -> Bool {
+  match r {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+}
+
+fn is_ok_int(r: Result<Int, String>) -> Bool {
+  match r {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+}
+
+fn main() -> Int {
+  let empty = Bytes::new()
+  assert(empty.is_empty() && empty.len() == 0, "empty bytes")
+
+  let mut b1 = Bytes::from_string("hello")
+  let b2 = b1
+  b1 = b1.push(33) // '!'
+  assert(b1.len() == 6 && b2.len() == 5, "CoW isolation on Bytes.push")
+  assert(b1.to_string() == Ok("hello!"), "to_string valid utf8")
+  assert(b2.to_string() == Ok("hello"), "alias unchanged")
+  assert(b1.get(5) == Some(33) && b1.get(99) == None && b1.get(-1) == None, "Bytes.get bounds")
+
+  let raw = Bytes::from_list([222, 173, 190, 239])
+  assert(raw.to_hex() == "deadbeef", "to_hex")
+  assert(raw.to_list() == [222, 173, 190, 239], "to_list")
+  assert(!is_ok_str(raw.to_string()), "invalid utf8 returns Err")
+
+  let parsed = Bytes::from_hex("CAFEBABE")
+  assert(is_ok_bytes(parsed), "from_hex upper/lower")
+  let p = match parsed {
+    Ok(x) => x,
+    Err(_) => Bytes::new(),
+  }
+  assert(p.to_hex() == "cafebabe", "normalized lower hex")
+  assert(!is_ok_bytes(Bytes::from_hex("abc")), "odd hex fails")
+  assert(!is_ok_bytes(Bytes::from_hex("zz")), "bad hex char fails")
+
+  let joined = b2.concat(Bytes::from_string(" world"))
+  assert(joined.starts_with(Bytes::from_string("hello")), "starts_with")
+  assert(joined.find(Bytes::from_string("wor")) == Some(6), "find hit")
+  assert(joined.find(Bytes::from_string("xyz")) == None, "find miss")
+  assert(joined.find(Bytes::new()) == Some(0), "find empty")
+  assert(joined.slice(6, 11) == Bytes::from_string("world"), "slice")
+
+  // Bitwise ops and big-endian u32 encoding/decoding
+  assert(bits.and(255, 15) == 15, "bits.and")
+  assert(bits.or(16, 2) == 18, "bits.or")
+  assert(bits.xor(10, 12) == 6, "bits.xor")
+  assert(bits.not(0) == -1, "bits.not")
+  assert(bits.shl(1, 8) == 256, "bits.shl")
+  assert(bits.shr(256, 4) == 16, "bits.shr")
+
+  let enc = bits.put_u32_be(305419896) // 0x12345678
+  assert(enc.to_hex() == "12345678", "put_u32_be")
+  assert(bits.u32_be(enc, 0) == Ok(305419896), "u32_be")
+  assert(!is_ok_int(bits.u32_be(enc, 1)), "u32_be out of bounds")
+
+  joined.len()
+}
+"#;
+    let module = parse_module(src).expect("parse bytes/bits");
+    let rep = run_main("bytes_bits.vt", &module).expect("run bytes/bits");
+    assert_eq!(rep.return_value, Value::Int(11));
+}
+
+#[test]
+fn tcp_loopback_and_unix_sockets_and_mock_work_in_vm() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let sock_path = std::env::temp_dir().join(format!(
+        "vt_u_{}_{}.sock",
+        std::process::id(),
+        nanos % 1_000_000_000
+    ));
+    let _ = fs::remove_file(&sock_path);
+    let sock_str = sock_path.to_string_lossy().replace('\\', "/");
+
+    let unix_section = if cfg!(unix) {
+        format!(
+            r#"
+  // Unix domain socket client/server
+  let ul = tcp.listen_unix("{sock_str}")?
+  let u_server = task.spawn(|| {{
+    serve_unix_once(ul)
+  }})
+  let uc = tcp.connect_unix("{sock_str}", 2000)?
+  let _ = tcp.write(uc, Bytes::from_string("ping"))?
+  let u_resp = tcp.read(uc, 64)?
+  let _ = tcp.close(uc)?
+  let _ = tcp.close(ul)?
+  let _ = u_server.join()?
+  assert(u_resp == Bytes::from_string("ping-pong"), "unix socket echo")
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    let src = format!(
+        r#"
+module sys_tcp_test
+
+fn serve_tcp_once(lid: Int) -> Result<String, String> effects [net.tcp] {{
+  let conn = tcp.accept(lid, 2000)?
+  let msg = tcp.read(conn, 1024)?
+  let _ = tcp.write(conn, Bytes::from_string("ack:").concat(msg))?
+  let _ = tcp.close(conn)?
+  Ok("served")
+}}
+
+fn serve_unix_once(ul: Int) -> Result<String, String> effects [net.tcp] {{
+  let conn = tcp.accept(ul, 2000)?
+  let req = tcp.read(conn, 64)?
+  let _ = tcp.write(conn, req.concat(Bytes::from_string("-pong")))?
+  let _ = tcp.close(conn)?
+  Ok("ok")
+}}
+
+fn main() -> Result<String, String> effects [net.tcp, task.spawn] {{
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+
+  // Timeout check when no client connects
+  let timed_out = tcp.accept(lid, 15)
+  let accept_timed_out = match timed_out {{
+    Ok(_) => false,
+    Err(_) => true,
+  }}
+  assert(accept_timed_out, "accept times out when idle")
+
+  let server = task.spawn(|| {{
+    serve_tcp_once(lid)
+  }})
+
+  let cid = tcp.connect(addr, 2000)?
+  let written = tcp.write(cid, Bytes::from_string("hello-tcp"))?
+  assert(written == 9, "wrote 9 bytes")
+  let resp = tcp.read(cid, 1024)?
+  let _ = tcp.close(cid)?
+  let _ = tcp.close(lid)?
+  let s_res = server.join()?
+  assert(s_res == Ok("served"), "server task finished")
+  {unix_section}
+  resp.to_string()
+}}
+
+test "mock tcp overrides network calls" {{
+  mock tcp {{
+    fn listen(addr: String) -> Result<Int, String> {{ Ok(99) }}
+    fn connect(addr: String, timeout_ms: Int) -> Result<Int, String> {{ Ok(100) }}
+    fn write(conn_id: Int, data: Bytes) -> Result<Int, String> {{ Ok(data.len()) }}
+    fn read(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> {{ Ok(Bytes::from_string("mock-reply")) }}
+    fn close(handle_id: Int) -> Result<Unit, String> {{ Ok(()) }}
+  }}
+  let c = match tcp.connect("10.0.0.1:6379", 100) {{
+    Ok(id) => id,
+    Err(_) => -1,
+  }}
+  assert(c == 100, "mocked connect")
+  let got = match tcp.read(c, 32) {{
+    Ok(b) => b,
+    Err(_) => Bytes::new(),
+  }}
+  assert(got == Bytes::from_string("mock-reply"), "mocked read")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse tcp test");
+    let rep = run_main("tcp_test.vt", &module).expect("run tcp test");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::String("ack:hello-tcp".to_string()))))
+    );
+    let trep = run_tests("tcp_test.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+    let _ = fs::remove_file(&sock_path);
+}
+
+#[test]
+fn fs_binary_range_append_sync_and_mock_work_in_vm() {
+    let dir = unique_temp_dir("fs_bin");
+    let file_path = dir.join("wal.bin");
+    let path_str = file_path.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"
+module sys_fs_bin
+
+fn main() -> Result<String, String> effects [fs.read, fs.write] {{
+  let p = "{path_str}"
+  fs.write_bytes(p, Bytes::from_list([1, 2, 3, 4]))?
+  fs.append_bytes(p, Bytes::from_list([5, 6, 7]))?
+  fs.sync(p)?
+
+  let all = fs.read_bytes(p)?
+  assert(all.to_list() == [1, 2, 3, 4, 5, 6, 7], "write + append bytes")
+
+  let slice = fs.read_range(p, 2, 3)?
+  assert(slice.to_list() == [3, 4, 5], "read_range middle")
+
+  let eof_slice = fs.read_range(p, 5, 10)?
+  assert(eof_slice.to_list() == [6, 7], "read_range clamped at EOF")
+
+  Ok(all.to_hex())
+}}
+
+test "mock fs overrides read_bytes and append_bytes" {{
+  mock fs {{
+    fn read_bytes(path: String) -> Result<Bytes, String> {{
+      Ok(Bytes::from_string("mock-bytes:" + path))
+    }}
+    fn append_bytes(path: String, data: Bytes) -> Result<Unit, String> {{
+      Ok(())
+    }}
+  }}
+  let b = match fs.read_bytes("/virtual/aof") {{
+    Ok(x) => x,
+    Err(_) => Bytes::new(),
+  }}
+  assert(b == Bytes::from_string("mock-bytes:/virtual/aof"), "mock fs.read_bytes")
+  let app_ok = match fs.append_bytes("/virtual/aof", b) {{
+    Ok(_) => true,
+    Err(_) => false,
+  }}
+  assert(app_ok, "mock fs.append_bytes")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse fs bin");
+    let rep = run_main("fs_bin.vt", &module).expect("run fs bin");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::String("01020304050607".to_string()))))
+    );
+    let trep = run_tests("fs_bin.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn sys_pid_signal_trap_and_mock_work_in_vm() {
+    let signal_delivery = if cfg!(unix) {
+        r#"
+  sys.install_signal_trap("SIGUSR1")?
+  assert(!sys.signal_triggered("SIGUSR1"), "flag initially false")
+  let cmd = "kill -USR1 " + to_string(pid) + "\n"
+  let _ = ffi.exec_plugin("/bin/sh", Bytes::from_string(cmd), 2000)?
+  assert(sys.signal_triggered("SIGUSR1"), "SIGUSR1 flag set after signal delivery")
+"#
+    } else {
+        ""
+    };
+
+    let src = format!(
+        r#"
+module sys_signal_test
+
+fn main() -> Result<Int, String> effects [sys.info, sys.signal, ffi.unsafe] {{
+  let pid = sys.pid()
+  assert(pid > 0, "pid positive")
+  {signal_delivery}
+  Ok(pid)
+}}
+
+test "mock sys overrides pid and signals" {{
+  mock sys {{
+    fn pid() -> Int {{ 4242 }}
+    fn install_signal_trap(name: String) -> Result<Unit, String> {{ Ok(()) }}
+    fn signal_triggered(name: String) -> Bool {{ name == "SIGTERM" }}
+  }}
+  assert(sys.pid() == 4242, "mock pid")
+  let trap_ok = match sys.install_signal_trap("SIGTERM") {{
+    Ok(_) => true,
+    Err(_) => false,
+  }}
+  assert(trap_ok, "mock trap")
+  assert(sys.signal_triggered("SIGTERM"), "mock triggered")
+  assert(!sys.signal_triggered("SIGINT"), "mock not triggered")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse sys test");
+    let rep = run_main("sys_test.vt", &module).expect("run sys test");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::Int(std::process::id() as i64))))
+    );
+    let trep = run_tests("sys_test.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+}
+
+#[test]
+fn cancel_token_atomic_int_rwcell_recv_timeout_and_async_select_timeout_work() {
+    let src = r#"
+module sys_concurrency_test
+
+fn main() -> Int effects [task.spawn, async.io] {
+  // 1. CancelToken parent -> child tree propagation
+  let root = CancelToken::new()
+  let c1 = root.child()
+  let gc = c1.child()
+  let c2 = root.child()
+  assert(!root.is_cancelled() && !c1.is_cancelled() && !gc.is_cancelled(), "initially uncancelled")
+
+  c2.cancel()
+  assert(c2.is_cancelled(), "c2 cancelled")
+  assert(!root.is_cancelled() && !c1.is_cancelled(), "cancelling child does not cancel parent")
+
+  root.cancel()
+  assert(root.is_cancelled() && c1.is_cancelled() && gc.is_cancelled(), "parent cancels all descendants")
+  let post = root.child()
+  assert(post.is_cancelled(), "child created from cancelled parent inherits cancellation")
+
+  // 2. AtomicInt across spawned threads
+  let counter = AtomicInt::new(10)
+  assert(counter.load() == 10, "initial load")
+  counter.store(100)
+  assert(counter.fetch_add(5) == 100 && counter.load() == 105, "fetch_add returns old")
+  assert(!counter.compare_exchange(99, 200), "cas fail")
+  assert(counter.compare_exchange(105, 200) && counter.load() == 200, "cas success")
+
+  let t1 = task.spawn(|| {
+    for _ in 0..50 {
+      let _ = counter.fetch_add(1)
+    }
+    0
+  })
+  let t2 = task.spawn(|| {
+    for _ in 0..50 {
+      let _ = counter.fetch_add(1)
+    }
+    0
+  })
+  let _ = t1.join()
+  let _ = t2.join()
+  assert(counter.load() == 300, "concurrent AtomicInt increments")
+
+  // 3. RwCell read/write/update
+  let cell = RwCell::new(10)
+  assert(cell.read() == 10, "rwcell read")
+  cell.write(20)
+  assert(cell.read() == 20, "rwcell write")
+  let updated = cell.update(|v| v + 5)
+  assert(updated == 25 && cell.read() == 25, "rwcell update")
+
+  let u1 = task.spawn(|| {
+    for _ in 0..25 {
+      let _ = cell.update(|v| v + 1)
+    }
+    0
+  })
+  let u2 = task.spawn(|| {
+    for _ in 0..25 {
+      let _ = cell.update(|v| v + 1)
+    }
+    0
+  })
+  let _ = u1.join()
+  let _ = u2.join()
+  assert(cell.read() == 75, "concurrent RwCell.update atomic")
+
+  // 4. Channel.recv_timeout
+  let ch: Channel<Int> = Channel::new()
+  assert(ch.recv_timeout(15) == None, "recv_timeout expires when empty")
+  let _ = ch.send(42)
+  assert(ch.recv_timeout(500) == Some(42), "recv_timeout returns queued value")
+  ch.close()
+  assert(ch.recv_timeout(500) == None, "recv_timeout returns None when closed")
+
+  // 5. async_io.with_timeout & async_io.select_index
+  let ok_res = async_io.with_timeout(async_io.sleep_ms(5), 2000).await
+  let is_ok = match ok_res {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+  assert(is_ok, "with_timeout succeeds before deadline")
+  let err_res = async_io.with_timeout(async_io.sleep_ms(500), 15).await
+  let is_err = match err_res {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(is_err, "with_timeout expires on slow future")
+
+  let idx = async_io.select_index([
+    async_io.sleep_ms(400),
+    async_io.sleep_ms(5),
+    async_io.sleep_ms(500),
+  ]).await
+  assert(idx == 1, "select_index picks fastest future immediately")
+
+  cell.read() + counter.load()
+}
+"#;
+    let module = parse_module(src).expect("parse concurrency test");
+    let rep = run_main("conc_ext.vt", &module).expect("run concurrency test");
+    assert_eq!(rep.return_value, Value::Int(375));
+}
+
+#[test]
+fn ffi_exec_plugin_call_c_and_mocks_work_in_vm() {
+    let call_c_section = if cfg!(unix) {
+        let libc_path = if cfg!(target_os = "macos") {
+            "libSystem.B.dylib"
+        } else {
+            "libc.so.6"
+        };
+        format!(
+            r#"
+  let abs_val = ffi.call_c("{libc_path}", "labs", [-42])?
+  assert(abs_val == 42, "real POSIX dlopen/dlsym labs(-42) == 42")
+"#
+        )
+    } else {
+        String::new()
+    };
+
+    let exec_plugin_section = if cfg!(unix) {
+        r#"
+  let echo = ffi.exec_plugin("/bin/cat", Bytes::from_string("plugin-payload"), 2000)?
+  assert(echo == Bytes::from_string("plugin-payload"), "exec_plugin /bin/cat")
+
+  let timed_out = ffi.exec_plugin("/bin/sh", Bytes::from_string("sleep 2\n"), 25)
+  let timed_out_err = match timed_out {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(timed_out_err, "exec_plugin timeout kills slow child")
+"#
+    } else {
+        ""
+    };
+
+    let src = format!(
+        r#"
+module sys_ffi_test
+
+fn main() -> Result<Int, String> effects [ffi.unsafe] {{
+  {call_c_section}
+  {exec_plugin_section}
+  Ok(1)
+}}
+
+test "mock ffi overrides call_c and exec_plugin" {{
+  mock ffi {{
+    fn call_c(lib_path: String, symbol: String, args: List<Int>) -> Result<Int, String> {{
+      Ok(args[0] + args[1])
+    }}
+    fn exec_plugin(binary: String, stdin_bytes: Bytes, timeout_ms: Int) -> Result<Bytes, String> {{
+      Ok(Bytes::from_string(binary + ":").concat(stdin_bytes))
+    }}
+  }}
+  assert(ffi.call_c("libdemo.so", "add", [19, 23]) == Ok(42), "mock call_c")
+  let p = match ffi.exec_plugin("plug", Bytes::from_string("hi"), 100) {{
+    Ok(b) => b,
+    Err(_) => Bytes::new(),
+  }}
+  assert(p == Bytes::from_string("plug:hi"), "mock exec_plugin")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse ffi test");
+    let rep = run_main("ffi_test.vt", &module).expect("run ffi test");
+    assert_eq!(rep.return_value, Value::Result(Ok(Box::new(Value::Int(1)))));
+    let trep = run_tests("ffi_test.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+}
+
+#[test]
+fn profiler_reports_calls_timing_and_flamegraph_stacks() {
+    let src = r#"
+module app
+
+fn leaf(x: Int) -> Int {
+  x * 2 + 1
+}
+
+fn fib(n: Int) -> Int {
+  if n <= 1 {
+    return n
+  }
+  fib(n - 1) + fib(n - 2)
+}
+
+fn main() -> Int {
+  let a = fib(7)
+  let b = leaf(a)
+  a + b
+}
+"#;
+    let module = parse_module(src).expect("parse profile test");
+    let prof = run_module_profiled("prof.vt", &module).expect("profile run");
+    // fib(7) = 13, leaf(13) = 27, 13 + 27 = 40
+    assert_eq!(prof.return_value, Value::Int(40));
+    assert!(prof.total_ns > 0);
+
+    let main_entry = prof
+        .entries
+        .iter()
+        .find(|e| e.name == "main")
+        .expect("main entry");
+    let fib_entry = prof
+        .entries
+        .iter()
+        .find(|e| e.name == "fib")
+        .expect("fib entry");
+    let leaf_entry = prof
+        .entries
+        .iter()
+        .find(|e| e.name == "leaf")
+        .expect("leaf entry");
+
+    assert_eq!(main_entry.calls, 1);
+    assert_eq!(leaf_entry.calls, 1);
+    assert_eq!(fib_entry.calls, 41); // calls for fib(7)
+    assert!(fib_entry.total_ns <= main_entry.total_ns);
+    assert!(leaf_entry.self_ns > 0);
+
+    let flame = prof.to_flamegraph();
+    assert!(flame.contains("app::main;app::fib"), "flamegraph:\n{flame}");
+    assert!(flame.contains("app::main;app::leaf"), "flamegraph:\n{flame}");
+
+    let json = parse_json(&prof.to_json()).expect("valid profile JSON");
+    assert_eq!(json.get("ok").and_then(|v| v.as_bool()), Some(true));
+    assert!(
+        json.get("entries")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.len() >= 3)
+    );
+
+    // Also verify run_program_profiled on a single-file LoadedProgram
+    let dir = unique_temp_dir("prof_prog");
+    let file_path = dir.join("main.vt");
+    fs::write(&file_path, src).unwrap();
+    let loaded = load_program(&file_path).expect("load program");
+    let p_prof = run_program_profiled(&loaded).expect("run_program_profiled");
+    assert_eq!(p_prof.return_value, Value::Int(40));
+    assert!(p_prof.entries.iter().any(|e| e.name == "fib" && e.calls == 41));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bytebuf_operations_and_json_roundtrip_work_in_vm() {
+    let src = r#"
+module bytebuf_test
+
+fn main() -> Bytes {
+  let buf = ByteBuf::with_capacity(32)
+  assert(buf.len() == 0, "initial len 0")
+  buf.write_u8(65)
+  buf.write_string("BC")
+  buf.write_u32_be(16909060)
+  buf.write_bytes(Bytes::from_list([254, 255]))
+  assert(buf.len() == 9, "len 9")
+  let frozen = buf.freeze()
+  assert(frozen.to_hex() == "41424301020304feff", "frozen hex")
+  buf.clear()
+  assert(buf.len() == 0, "cleared len 0")
+  let b2 = ByteBuf::new()
+  b2.write_string("ok")
+  assert(b2.freeze() == Bytes::from_string("ok"), "ByteBuf::new works")
+  frozen
+}
+"#;
+    let module = parse_module(src).expect("parse bytebuf");
+    let rep = run_main("bytebuf.vt", &module).expect("run bytebuf");
+    assert_eq!(
+        rep.return_value,
+        Value::bytes(vec![0x41, 0x42, 0x43, 0x01, 0x02, 0x03, 0x04, 0xfe, 0xff])
+    );
+
+    let bb = Value::byte_buf(vec![1, 2, 3]);
+    let json = vitro_vm::json::value_to_json(&bb);
+    let rt = vitro_vm::json::json_to_value(&json).expect("json roundtrip");
+    assert_eq!(rt, Value::byte_buf(vec![1, 2, 3]));
+}
+
+#[test]
+fn reactor_kqueue_epoll_tcp_async_loopback_and_mock_work() {
+    let backend = vitro_vm::reactor::reactor_backend_name();
+    if cfg!(target_os = "macos") {
+        assert_eq!(backend, "kqueue");
+    } else if cfg!(target_os = "linux") {
+        assert_eq!(backend, "epoll");
+    }
+
+    let large_payload = "V".repeat(65_536);
+    let src = format!(
+        r#"
+module async_tcp_test
+
+fn main() -> Result<Int, String> effects [net.tcp, async.io, task.spawn] {{
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+
+  let server = task.spawn(|| {{
+    let conn = tcp.accept_async(lid).await?
+    let mut received = ByteBuf::new()
+    while received.len() < 65536 {{
+      let chunk = tcp.read_async(conn, 16384).await?
+      if chunk.len() == 0 {{
+        break
+      }}
+      received.write_bytes(chunk)
+    }}
+    let _ = tcp.write_async(conn, Bytes::from_string("echo-ok:")).await?
+    let _ = tcp.close(conn)?
+    Ok(received.len())
+  }})
+
+  let cid = tcp.connect(addr, 2000)?
+  let payload = Bytes::from_string("{large_payload}")
+  let sent = tcp.write_async(cid, payload).await?
+  assert(sent == 65536, "async write sent all 64KB")
+  let ack = tcp.read_async(cid, 64).await?
+  assert(ack == Bytes::from_string("echo-ok:"), "async read got ack")
+  let _ = tcp.close(cid)?
+  let _ = tcp.close(lid)?
+  let srv_len = server.join()?
+  assert(srv_len == Ok(65536), "server received full 64KB via reactor")
+  Ok(sent)
+}}
+
+test "mock tcp overrides async tcp methods" {{
+  mock tcp {{
+    async fn accept_async(listener_id: Int) -> Result<Int, String> {{ Ok(listener_id + 10) }}
+    async fn read_async(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> {{
+      Ok(Bytes::from_string("mock-async"))
+    }}
+    async fn write_async(conn_id: Int, data: Bytes) -> Result<Int, String> {{ Ok(data.len()) }}
+  }}
+  let c = tcp.accept_async(5).await
+  assert(c == Ok(15), "mock accept_async")
+  let r = tcp.read_async(15, 16).await
+  assert(r == Ok(Bytes::from_string("mock-async")), "mock read_async")
+  let w = tcp.write_async(15, Bytes::from_string("abcd")).await
+  assert(w == Ok(4), "mock write_async")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse async tcp");
+    let rep = run_main("async_tcp.vt", &module).expect("run async tcp");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::Int(65536))))
+    );
+    let trep = run_tests("async_tcp.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+}
+
+#[test]
+fn crypto_rfc_vectors_jwt_chacha20_poly1305_and_mock_work() {
+    let src = r#"
+module crypto_test
+
+fn main() -> Result<Int, String> effects [sys.random] {
+  // RFC 4231 Test Case 2
+  let mac_hex = crypto.hmac_sha256_hex(
+    Bytes::from_string("Jefe"),
+    Bytes::from_string("what do ya want for nothing?")
+  )
+  assert(
+    mac_hex == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843",
+    "RFC 4231 HMAC-SHA256"
+  )
+  let mac_raw = crypto.hmac_sha256(
+    Bytes::from_string("Jefe"),
+    Bytes::from_string("what do ya want for nothing?")
+  )
+  assert(mac_raw.to_hex() == mac_hex, "hmac_sha256 raw matches hex")
+  assert(crypto.constant_time_eq(mac_raw, mac_raw), "ct eq true")
+  assert(!crypto.constant_time_eq(mac_raw, Bytes::from_string("wrong")), "ct eq false")
+
+  // RFC 4648 Base64 & Base64URL
+  assert(crypto.base64_encode(Bytes::from_string("foobar")) == "Zm9vYmFy", "b64 encode")
+  assert(crypto.base64_decode("Zm9vYmFy")? == Bytes::from_string("foobar"), "b64 decode")
+  let url_data = Bytes::from_list([251, 255, 191])
+  let u_enc = crypto.base64url_encode(url_data)
+  assert(u_enc == "-_-_", "b64url encode")
+  assert(crypto.base64url_decode(u_enc)? == url_data, "b64url decode")
+
+  // HS256 JWT
+  let tok = crypto.jwt_sign_hs256("{\"sub\":\"42\",\"role\":\"admin\"}", "super-secret")?
+  let verified = crypto.jwt_verify_hs256(tok, "super-secret")?
+  assert(verified == "{\"sub\":\"42\",\"role\":\"admin\"}", "jwt verify ok")
+  let bad_sig = match crypto.jwt_verify_hs256(tok, "wrong-secret") {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bad_sig, "jwt wrong secret fails")
+
+  // RFC 8439 Section 2.8.2 AEAD ChaCha20-Poly1305 test vector
+  let key = Bytes::from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+  let nonce = Bytes::from_hex("070000004041424344454647")?
+  let aad = Bytes::from_hex("50515253c0c1c2c3c4c5c6c7")?
+  let pt = Bytes::from_string("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+  let ct_tag = crypto.aead_encrypt(key, nonce, aad, pt)?
+  let expected_ct = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b6116"
+  let expected_tag = "1ae10b594f09e26a7e902ecbd0600691"
+  assert(ct_tag.to_hex() == expected_ct + expected_tag, "RFC 8439 AEAD ciphertext+tag")
+  let dec = crypto.aead_decrypt(key, nonce, aad, ct_tag)?
+  assert(dec == pt, "RFC 8439 AEAD decrypt ok")
+
+  // Tamper AAD or ciphertext must fail tag verification
+  let bad_aad_fail = match crypto.aead_decrypt(key, nonce, Bytes::from_string("tamper"), ct_tag) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bad_aad_fail, "AEAD tamper AAD rejected")
+  let tampered_ct = Bytes::from_list([255]).concat(ct_tag.slice(1, ct_tag.len()))
+  let bad_ct_fail = match crypto.aead_decrypt(key, nonce, aad, tampered_ct) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bad_ct_fail, "AEAD tamper ciphertext rejected")
+
+  // Random bytes
+  let r1 = crypto.random_bytes(32)?
+  let r2 = crypto.random_bytes(32)?
+  assert(r1.len() == 32 && r2.len() == 32 && r1 != r2, "urandom 32 bytes")
+  Ok(1)
+}
+
+test "mock crypto overrides random_bytes and hmac" {
+  mock crypto {
+    fn random_bytes(len: Int) -> Result<Bytes, String> {
+      Ok(Bytes::from_string("fixed-rng"))
+    }
+  }
+  let r = crypto.random_bytes(16)
+  assert(r == Ok(Bytes::from_string("fixed-rng")), "mock crypto")
+}
+"#;
+    let module = parse_module(src).expect("parse crypto");
+    let rep = run_main("crypto.vt", &module).expect("run crypto");
+    assert_eq!(rep.return_value, Value::Result(Ok(Box::new(Value::Int(1)))));
+    let trep = run_tests("crypto.vt", src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+}
+
+#[test]
+fn tls_mock_and_graceful_error_work() {
+    let src = r#"
+module tls_test
+
+fn main() -> Bool effects [net.tcp] {
+  let err_res = tls.connect("127.0.0.1", 1, "")
+  match err_res {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+}
+
+test "mock tls overrides connect, connect_mtls, read, write, close" {
+  mock tls {
+    fn connect(host: String, port: Int, ca_cert_path: String) -> Result<Int, String> { Ok(7) }
+    fn connect_mtls(host: String, port: Int, ca_cert: String, client_cert: String, client_key: String) -> Result<Int, String> { Ok(8) }
+    fn write(conn_id: Int, data: Bytes) -> Result<Int, String> { Ok(data.len()) }
+    fn read(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> { Ok(Bytes::from_string("tls-ok")) }
+    fn close(conn_id: Int) -> Result<Unit, String> { Ok(()) }
+  }
+  let c1 = match tls.connect("api.internal", 443, "/etc/ca.pem") { Ok(id) => id, Err(_) => -1 }
+  let c2 = match tls.connect_mtls("api.internal", 443, "/ca.pem", "/c.pem", "/k.pem") { Ok(id) => id, Err(_) => -1 }
+  assert(c1 == 7 && c2 == 8, "mock tls connect")
+  assert(tls.write(c1, Bytes::from_string("PING")) == Ok(4), "mock tls write")
+  assert(tls.read(c1, 64) == Ok(Bytes::from_string("tls-ok")), "mock tls read")
+  assert(tls.close(c1) == Ok(()), "mock tls close")
+}
+"#;
+    let module = parse_module(src).expect("parse tls");
+    let rep = run_main("tls.vt", &module).expect("run tls");
+    assert_eq!(rep.return_value, Value::Bool(true));
+    let trep = run_tests("tls.vt", src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+}
+
+#[test]
+fn proto_protobuf_grpc_and_websocket_work() {
+    let src = r#"
+module proto_test
+
+fn main() -> Result<Int, String> {
+  let v = proto.encode_varint(300)
+  assert(v.to_hex() == "ac02", "varint 300")
+  let dv = proto.decode_varint(v, 0)?
+  assert(dv == [300, 2], "decode_varint [val, next_offset]")
+
+  let msg = proto.encode_field_varint(1, 150)
+    .concat(proto.encode_field_string(2, "vitro"))
+    .concat(proto.encode_field_bytes(3, Bytes::from_list([1, 2])))
+  let fields = proto.decode_fields(msg)?
+  let f1_list = match fields["1"] { Some(xs) => xs, None => [] }
+  let f1_dec = proto.decode_varint(f1_list[0], 0)?
+  assert(f1_dec[0] == 150, "field 1 varint")
+  let f2_list = match fields["2"] { Some(xs) => xs, None => [] }
+  assert(f2_list[0].to_string()? == "vitro", "field 2 string")
+  let f3_list = match fields["3"] { Some(xs) => xs, None => [] }
+  assert(f3_list[0].to_list() == [1, 2], "field 3 bytes")
+
+  let gf = proto.grpc_frame(msg)
+  assert(gf.len() == 5 + msg.len(), "grpc 5-byte prefix")
+  let gun = proto.grpc_unframe(gf)?
+  assert(gun == msg, "grpc unframe roundtrip")
+
+  let ws_masked = proto.ws_encode_frame(1, Bytes::from_string("hello-ws"), true)
+  let ws_dec = proto.ws_decode_frame(ws_masked)?
+  assert(ws_dec["fin"] == Some("true"), "ws fin")
+  assert(ws_dec["opcode"] == Some("1"), "ws opcode")
+  assert(ws_dec["payload_text"] == Some("hello-ws"), "ws text")
+  assert(ws_dec["payload_hex"] == Some(Bytes::from_string("hello-ws").to_hex()), "ws hex")
+  assert(ws_dec["consumed"] == Some(to_string(ws_masked.len())), "ws consumed")
+  Ok(1)
+}
+"#;
+    let module = parse_module(src).expect("parse proto");
+    let rep = run_main("proto.vt", &module).expect("run proto");
+    assert_eq!(rep.return_value, Value::Result(Ok(Box::new(Value::Int(1)))));
+}
+
+#[test]
+fn compress_lz4_and_crc32_work() {
+    let src = r#"
+module compress_test
+
+fn main() -> Result<Int, String> {
+  let c = compress.crc32(Bytes::from_string("123456789"))
+  assert(c == 3421780262, "IEEE 802.3 CRC32 vector 0xCBF43926")
+
+  let mut text = ""
+  for _ in 0..40 {
+    text = text + "vitro-lz4-block-compression-"
+  }
+  let raw = Bytes::from_string(text)
+  let zipped = compress.lz4_compress(raw)
+  assert(zipped.len() < raw.len(), "lz4 compresses repetitive payload")
+  let unzipped = compress.lz4_decompress(zipped, 8192)?
+  assert(unzipped == raw, "lz4 decompress roundtrip")
+
+  let bomb_err = match compress.lz4_decompress(zipped, 16) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bomb_err, "max_size guard prevents decompression bomb")
+  Ok(c)
+}
+"#;
+    let module = parse_module(src).expect("parse compress");
+    let rep = run_main("compress.vt", &module).expect("run compress");
+    assert_eq!(
+        rep.return_value,
+        Value::Result(Ok(Box::new(Value::Int(3_421_780_262))))
+    );
+}
+
+#[test]
+fn regex_thompson_nfa_linear_time_and_operations_work() {
+    let mut pat = String::new();
+    let mut txt = String::new();
+    for _ in 0..28 {
+        pat.push_str("a?");
+    }
+    for _ in 0..28 {
+        pat.push('a');
+        txt.push('a');
+    }
+
+    let src = format!(
+        r#"
+module regex_test
+
+fn main() -> Result<Int, String> {{
+  // Linear-time Thompson NFA: a?^28 a^28 against a^28 (would hang backtracking engines)
+  assert(regex.is_match("{pat}", "{txt}")?, "a?^28 a^28 matches in linear time")
+  assert(regex.is_match("^req-[0-9]+$", "req-429")?, "anchors and char class")
+  assert(!regex.is_match("^req-\\d+$", "req-abc")?, "non-match digits")
+  assert(regex.is_match("[^a-z]+", "123")?, "negated class")
+
+  let first = regex.find("\\w+@\\w+\\.\\w+", "contact: ops@vitro.dev or root@vitro.dev")?
+  assert(first == Some("ops@vitro.dev"), "regex find")
+
+  let all = regex.find_all("(foo|bar)\\d+", "foo1 baz bar22 foo333")?
+  assert(all == ["foo1", "bar22", "foo333"], "regex find_all")
+
+  let replaced = regex.replace_all("\\s+", "a   b\tc", "-")?
+  assert(replaced == "a-b-c", "regex replace_all")
+
+  let bad_pat = match regex.is_match("[unclosed", "abc") {{
+    Ok(_) => false,
+    Err(_) => true,
+  }}
+  assert(bad_pat, "invalid regex returns Err")
+  Ok(1)
+}}
+"#
+    );
+    let started = std::time::Instant::now();
+    let module = parse_module(&src).expect("parse regex");
+    let rep = run_main("regex.vt", &module).expect("run regex");
+    assert_eq!(rep.return_value, Value::Result(Ok(Box::new(Value::Int(1)))));
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(2),
+        "Thompson NFA should run in linear time, took {:?}",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn time_rfc3339_otel_and_ffi_call_c_bytes_work() {
+    let dir = unique_temp_dir("ffi_bytes");
+    let c_lib_section = if cfg!(unix) {
+        let c_file = dir.join("bufmod.c");
+        let lib_ext = if cfg!(target_os = "macos") {
+            "dylib"
+        } else {
+            "so"
+        };
+        let lib_file = dir.join(format!("libbufmod.{lib_ext}"));
+        let c_src = r#"
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+ssize_t vitro_upper_echo(const uint8_t* inp, size_t in_len, uint8_t* out, size_t out_cap) {
+    if (in_len > out_cap) return -1;
+    for (size_t i = 0; i < in_len; i++) {
+        uint8_t c = inp[i];
+        if (c >= 'a' && c <= 'z') c = (uint8_t)(c - 32);
+        out[i] = c;
+    }
+    return (ssize_t)in_len;
+}
+"#;
+        fs::write(&c_file, c_src).expect("write c file");
+        let compiled = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC"])
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&lib_file)
+            .status()
+            .is_ok_and(|s| s.success());
+        if compiled {
+            let p = lib_file.to_string_lossy().replace('\\', "/");
+            format!(
+                r#"
+  let ffi_out = ffi.call_c_bytes("{p}", "vitro_upper_echo", Bytes::from_string("hello-ffi"), 64)?
+  assert(ffi_out == Bytes::from_string("HELLO-FFI"), "real dlopen call_c_bytes")
+"#
+            )
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
+    let src = format!(
+        r#"
+module time_otel_ffi_test
+
+fn main() -> Result<String, String> effects [obs.trace, ffi.unsafe] {{
+  // Time RFC 3339
+  assert(time.format_rfc3339(0) == "1970-01-01T00:00:00Z", "epoch 0")
+  let ts = 1700000000123
+  let formatted = time.format_rfc3339(ts)
+  let parsed = time.parse_rfc3339(formatted)?
+  assert(parsed == ts, "rfc3339 roundtrip")
+  assert(time.parse_rfc3339("2024-01-02T03:04:05+02:00")? == time.parse_rfc3339("2024-01-02T01:04:05Z")?, "offset")
+  assert(time.add_ms(1000, 250) == 1250, "add_ms")
+  assert(time.diff_ms(1250, 1000) == 250, "diff_ms")
+
+  // OTel
+  let mut attrs: Map<String, String> = Map::new()
+  attrs = attrs.set("route", "/v1/gateway")
+  let sid = otel.span_start("gateway.handle", attrs)
+  otel.metric_inc("requests_total", 3, attrs)
+  otel.metric_gauge("inflight", 2.5, attrs)
+  otel.span_end(sid, "OK")
+  let exported = otel.export_json()
+
+  {c_lib_section}
+  Ok(exported)
+}}
+
+test "mock otel and mock ffi.call_c_bytes" {{
+  mock otel {{
+    fn span_start(name: String, attrs: Map<String, String>) -> Int {{ 99 }}
+    fn span_end(span_id: Int, status: String) -> Unit {{ () }}
+    fn metric_inc(name: String, delta: Int, labels: Map<String, String>) -> Unit {{ () }}
+    fn metric_gauge(name: String, value: Float, labels: Map<String, String>) -> Unit {{ () }}
+    fn export_json() -> String {{ "{{\"mocked\":true}}" }}
+  }}
+  mock ffi {{
+    fn call_c_bytes(lib_path: String, symbol: String, input: Bytes, out_cap: Int) -> Result<Bytes, String> {{
+      Ok(Bytes::from_string("mock-c-bytes:").concat(input))
+    }}
+  }}
+  let sid = otel.span_start("s", Map::new())
+  assert(sid == 99, "mock otel span_start")
+  assert(otel.export_json() == "{{\"mocked\":true}}", "mock otel export")
+  let fb = ffi.call_c_bytes("libx.so", "fn", Bytes::from_string("abc"), 32)
+  assert(fb == Ok(Bytes::from_string("mock-c-bytes:abc")), "mock call_c_bytes")
+}}
+"#
+    );
+
+    let module = parse_module(&src).expect("parse time/otel/ffi");
+    let rep = run_main("time_otel_ffi.vt", &module).expect("run time/otel/ffi");
+    let Value::Result(Ok(inner)) = rep.return_value else {
+        panic!("expected Ok, got {:?}", rep.return_value);
+    };
+    let Value::String(json_str) = *inner else {
+        panic!("expected String");
+    };
+    let parsed_otel = parse_json(&json_str).expect("valid otel export JSON");
+    assert!(
+        parsed_otel
+            .get("spans")
+            .and_then(|v| v.as_array())
+            .is_some_and(|arr| arr.len() == 1)
+    );
+    let trep = run_tests("time_otel_ffi.vt", &src, &module, None);
+    assert!(trep.all_passed(), "{}", trep.to_human());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn debug_session_breakpoints_step_over_and_variables_work() {
+    let src = r#"module dbg_app
+
+fn helper(a: Int, b: Int) -> Int {
+  let sum = a + b
+  sum * 2
+}
+
+fn main() -> Int {
+  let x = 10
+  let y = helper(x, 5)
+  let z = y + 1
+  z
+}
+"#;
+    let module = parse_module(src).expect("parse debug module");
+    let mut sess = DebugSession::from_module("dbg_app.vt", &module).expect("debug session");
+    // Line 5: `  sum * 2` inside helper
+    // Line 10: `  let y = helper(x, 5)` inside main
+    sess.set_breakpoints("dbg_app.vt", &[5, 10]);
+
+    let ev1 = sess.start(false);
+    let DebugEvent::Stopped(snap1) = ev1 else {
+        panic!("expected first breakpoint stop, got {ev1:?}");
+    };
+    assert_eq!(snap1.reason, DebugStopReason::Breakpoint);
+    assert_eq!(snap1.frames.len(), 1);
+    assert_eq!(snap1.frames[0].name, "main");
+    assert_eq!(snap1.frames[0].line, 10);
+    assert!(
+        snap1.frames[0]
+            .locals
+            .iter()
+            .any(|v| v.name == "x" && v.value == "10" && v.ty == "Int")
+    );
+
+    // StepOver line 10 -> skips line 4 inside helper unless breakpoint is hit!
+    // Wait: line 5 HAS a breakpoint inside helper, so Continue/StepOver stops at line 5 first!
+    let ev2 = sess.step(DebugAction::StepOver);
+    let DebugEvent::Stopped(snap2) = ev2 else {
+        panic!("expected breakpoint inside helper, got {ev2:?}");
+    };
+    assert_eq!(snap2.reason, DebugStopReason::Breakpoint);
+    assert_eq!(snap2.frames.len(), 2);
+    assert_eq!(snap2.frames[0].name, "helper");
+    assert_eq!(snap2.frames[0].line, 5);
+    assert!(
+        snap2.frames[0]
+            .locals
+            .iter()
+            .any(|v| v.name == "sum" && v.value == "15")
+    );
+    assert_eq!(snap2.frames[1].name, "main");
+    assert_eq!(snap2.frames[1].line, 10);
+    assert!(
+        snap2.frames[1]
+            .locals
+            .iter()
+            .any(|v| v.name == "x" && v.value == "10")
+    );
+
+    // Clear breakpoints and test pure StepOver on line 5 -> returns to main line 11
+    sess.set_breakpoints("dbg_app.vt", &[]);
+    let ev3 = sess.step(DebugAction::StepOver);
+    let DebugEvent::Stopped(snap3) = ev3 else {
+        panic!("expected step back to main line 11, got {ev3:?}");
+    };
+    assert_eq!(snap3.reason, DebugStopReason::Step);
+    assert_eq!(snap3.frames.len(), 1);
+    assert_eq!(snap3.frames[0].name, "main");
+    assert_eq!(snap3.frames[0].line, 11);
+    assert!(
+        snap3.frames[0]
+            .locals
+            .iter()
+            .any(|v| v.name == "y" && v.value == "30")
+    );
+
+    // StepOver line 11 -> line 12
+    let ev4 = sess.step(DebugAction::StepOver);
+    let DebugEvent::Stopped(snap4) = ev4 else {
+        panic!("expected step to line 12, got {ev4:?}");
+    };
+    assert_eq!(snap4.reason, DebugStopReason::Step);
+    assert_eq!(snap4.frames[0].line, 12);
+    assert!(
+        snap4.frames[0]
+            .locals
+            .iter()
+            .any(|v| v.name == "z" && v.value == "31")
+    );
+
+    // Continue -> Terminated with return_value == 31
+    let ev5 = sess.step(DebugAction::Continue);
+    match ev5 {
+        DebugEvent::Terminated {
+            return_value,
+            error,
+            ..
+        } => {
+            assert_eq!(error, None);
+            assert_eq!(return_value.as_deref(), Some(&Value::Int(31)));
+        }
+        other => panic!("expected Terminated, got {other:?}"),
+    }
+
+    // Also test stop_on_entry + Disconnect
+    let mut sess2 = DebugSession::from_module("dbg_app.vt", &module).expect("debug session 2");
+    let entry_ev = sess2.start(true);
+    let DebugEvent::Stopped(entry_snap) = entry_ev else {
+        panic!("expected Entry stop, got {entry_ev:?}");
+    };
+    assert_eq!(entry_snap.reason, DebugStopReason::Entry);
+    let disc_ev = sess2.step(DebugAction::Disconnect);
+    assert!(matches!(disc_ev, DebugEvent::Terminated { error: None, .. }));
+}
+

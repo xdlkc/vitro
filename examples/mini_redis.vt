@@ -1,0 +1,543 @@
+module demo::mini_redis
+
+// Mini Redis server & RESP2/binary-AOF protocol engine.
+// Demonstrates Bytes CoW slicing, bits framing, RwCell<Map>, AtomicInt metrics,
+// loopback TCP sockets, durable binary AOF fs ops, CancelToken, and signal traps.
+enum RespFrame {
+  Simple(String),
+  ErrFrame(String),
+  Integer(Int),
+  Bulk(Option<String>),
+}
+
+enum RedisCmd {
+  Ping,
+  Set { key: String, val: String, ttl_ms: Int },
+  Get(String),
+  Del(String),
+  Quit,
+}
+
+struct KvEntry {
+  val: String,
+  expires_at_ms: Int,
+}
+
+struct RedisMetrics {
+  hits: AtomicInt,
+  misses: AtomicInt,
+  writes: AtomicInt,
+  expirations: AtomicInt,
+}
+
+struct MiniRedis {
+  store: RwCell<Map<String, KvEntry>>,
+  aof_path: String,
+  metrics: RedisMetrics,
+  cancel: CancelToken,
+}
+
+fn new_mini_redis(aof_path: String, cancel: CancelToken) -> MiniRedis {
+  let empty_map: Map<String, KvEntry> = Map::new()
+  MiniRedis {
+    store: RwCell::new(empty_map),
+    aof_path: aof_path,
+    metrics: RedisMetrics {
+      hits: AtomicInt::new(0),
+      misses: AtomicInt::new(0),
+      writes: AtomicInt::new(0),
+      expirations: AtomicInt::new(0),
+    },
+    cancel: cancel,
+  }
+}
+
+pub fn encode_resp(frame: RespFrame) -> Bytes {
+  match frame {
+    RespFrame::Simple(s) => Bytes::from_string("+" + s + "\r\n"),
+    RespFrame::ErrFrame(msg) => Bytes::from_string("-" + msg + "\r\n"),
+    RespFrame::Integer(n) => Bytes::from_string(":" + to_string(n) + "\r\n"),
+    RespFrame::Bulk(Some(s)) => {
+      let payload = Bytes::from_string(s)
+      let hdr = "$" + to_string(payload.len()) + "\r\n"
+      Bytes::from_string(hdr).concat(payload).concat(Bytes::from_string("\r\n"))
+    },
+    RespFrame::Bulk(None) => Bytes::from_string("$-1\r\n"),
+  }
+}
+
+pub fn encode_resp_command(parts: List<String>) -> Bytes
+  requires parts.len() >= 1
+{
+  let mut out = Bytes::from_string("*" + to_string(parts.len()) + "\r\n")
+  for part in parts {
+    let b = Bytes::from_string(part)
+    let hdr = Bytes::from_string("$" + to_string(b.len()) + "\r\n")
+    out = out.concat(hdr).concat(b).concat(Bytes::from_string("\r\n"))
+  }
+  out
+}
+
+struct CrlfLine {
+  text: String,
+  next_pos: Int,
+}
+
+fn read_crlf_line(raw: Bytes, start: Int) -> Result<CrlfLine, String> {
+  let tail = raw.slice(start, raw.len())
+  let crlf = Bytes::from_string("\r\n")
+  match tail.find(crlf) {
+    Some(rel) => {
+      let line = tail.slice(0, rel).to_string()?
+      Ok(CrlfLine { text: line, next_pos: start + rel + 2 })
+    },
+    None => Err("incomplete RESP line"),
+  }
+}
+
+pub fn parse_resp_args(raw: Bytes) -> Result<List<String>, String> {
+  if raw.is_empty() {
+    return Err("empty RESP frame")
+  }
+  let star = Bytes::from_string("*")
+  if raw.starts_with(star) {
+    let first = read_crlf_line(raw, 1)?
+    let count = parse_int(first.text)?
+    if count <= 0 {
+      return Err("RESP array count must be positive")
+    }
+    let mut pos = first.next_pos
+    let mut args: List<String> = []
+    for _ in 0..count {
+      let hdr_byte = raw.get(pos)
+      if hdr_byte != Some(36) {
+        return Err("expected '$' bulk string prefix")
+      }
+      let len_line = read_crlf_line(raw, pos + 1)?
+      let blen = parse_int(len_line.text)?
+      if blen < 0 {
+        return Err("unexpected null bulk string in command")
+      }
+      let data_start = len_line.next_pos
+      let data_end = data_start + blen
+      if data_end + 2 > raw.len() {
+        return Err("truncated RESP bulk payload")
+      }
+      let item = raw.slice(data_start, data_end).to_string()?
+      args = args.push(item)
+      pos = data_end + 2
+    }
+    return Ok(args)
+  }
+  let text = raw.to_string()?
+  let trimmed = text.trim()
+  if trimmed == "" {
+    return Err("blank command")
+  }
+  Ok(trimmed.split(" "))
+}
+
+pub fn parse_redis_cmd(raw: Bytes) -> Result<RedisCmd, String> {
+  let args = parse_resp_args(raw)?
+  if args.len() == 0 {
+    return Err("missing command verb")
+  }
+  let verb = args[0]
+  if verb == "PING" || verb == "ping" {
+    return Ok(RedisCmd::Ping)
+  }
+  if verb == "QUIT" || verb == "quit" {
+    return Ok(RedisCmd::Quit)
+  }
+  if verb == "GET" || verb == "get" {
+    if args.len() != 2 {
+      return Err("ERR wrong number of arguments for 'GET'")
+    }
+    return Ok(RedisCmd::Get(args[1]))
+  }
+  if verb == "DEL" || verb == "del" {
+    if args.len() != 2 {
+      return Err("ERR wrong number of arguments for 'DEL'")
+    }
+    return Ok(RedisCmd::Del(args[1]))
+  }
+  if verb == "SET" || verb == "set" {
+    if args.len() == 3 {
+      return Ok(RedisCmd::Set { key: args[1], val: args[2], ttl_ms: 0 })
+    }
+    if args.len() == 5 && (args[3] == "PX" || args[3] == "px") {
+      let ttl = parse_int(args[4])?
+      return Ok(RedisCmd::Set { key: args[1], val: args[2], ttl_ms: ttl })
+    }
+    return Err("ERR syntax error for 'SET'")
+  }
+  Err("ERR unknown command '" + verb + "'")
+}
+
+// Binary AOF record format:
+//   [4B magic+flags: (0xA0F1_0000 | op)] [4B key_len] [4B val_len] [4B ttl_ms] [key bytes] [val bytes]
+pub fn encode_aof_record(
+  op: Int,
+  key: String,
+  val: String,
+  ttl_ms: Int,
+) -> Bytes
+  requires op >= 1 && op <= 2
+{
+  let kb = Bytes::from_string(key)
+  let vb = Bytes::from_string(val)
+  let header_tag = bits.or(bits.shl(41201, 16), bits.and(op, 255))
+  let clamped_ttl = if ttl_ms < 0 {
+    0
+  } else {
+    ttl_ms
+  }
+  bits.put_u32_be(header_tag).concat(bits.put_u32_be(kb.len())).concat(bits.put_u32_be(vb.len())).concat(bits.put_u32_be(clamped_ttl)).concat(kb).concat(vb)
+}
+
+pub fn decode_aof_records(data: Bytes) -> Result<List<RedisCmd>, String> {
+  let mut cmds: List<RedisCmd> = []
+  let mut off = 0
+  while off < data.len() {
+    if off + 16 > data.len() {
+      return Err("truncated AOF header")
+    }
+    let tag = bits.u32_be(data, off)?
+    let magic = bits.shr(tag, 16)
+    if magic != 41201 {
+      return Err("invalid AOF magic header")
+    }
+    let op = bits.and(tag, 255)
+    let klen = bits.u32_be(data, off + 4)?
+    let vlen = bits.u32_be(data, off + 8)?
+    let ttl_ms = bits.u32_be(data, off + 12)?
+    let body_start = off + 16
+    let body_end = body_start + klen + vlen
+    if body_end > data.len() {
+      return Err("truncated AOF body")
+    }
+    let key = data.slice(body_start, body_start + klen).to_string()?
+    let val = data.slice(body_start + klen, body_end).to_string()?
+    if op == 1 {
+      cmds = cmds.push(RedisCmd::Set { key: key, val: val, ttl_ms: ttl_ms })
+    } else if op == 2 {
+      cmds = cmds.push(RedisCmd::Del(key))
+    } else {
+      return Err("unknown AOF opcode")
+    }
+    off = body_end
+  }
+  Ok(cmds)
+}
+
+fn apply_command(
+  db: MiniRedis,
+  cmd: RedisCmd,
+  now_ms: Int,
+  persist: Bool,
+) -> Result<RespFrame, String>
+  effects [fs.write]
+{
+  match cmd {
+    RedisCmd::Ping => Ok(RespFrame::Simple("PONG")),
+    RedisCmd::Quit => Ok(RespFrame::Simple("OK")),
+    RedisCmd::Set { key, val, ttl_ms } => {
+      let exp = if ttl_ms > 0 {
+        now_ms + ttl_ms
+      } else {
+        0
+      }
+      let entry = KvEntry { val: val, expires_at_ms: exp }
+      let _ = db.store.update(|m| m.set(key, entry))
+      let _ = db.metrics.writes.fetch_add(1)
+      if persist {
+        let rec = encode_aof_record(1, key, val, ttl_ms)
+        fs.append_bytes(db.aof_path, rec)?
+        fs.sync(db.aof_path)?
+      }
+      Ok(RespFrame::Simple("OK"))
+    },
+    RedisCmd::Get(key) => {
+      let snap = db.store.read()
+      match snap.get(key) {
+        Some(entry) => {
+          if entry.expires_at_ms > 0 && now_ms >= entry.expires_at_ms {
+            let _ = db.store.update(|m| m.remove(key))
+            let _ = db.metrics.expirations.fetch_add(1)
+            let _ = db.metrics.misses.fetch_add(1)
+            Ok(RespFrame::Bulk(None))
+          } else {
+            let _ = db.metrics.hits.fetch_add(1)
+            Ok(RespFrame::Bulk(Some(entry.val)))
+          }
+        },
+        None => {
+          let _ = db.metrics.misses.fetch_add(1)
+          Ok(RespFrame::Bulk(None))
+        },
+      }
+    },
+    RedisCmd::Del(key) => {
+      let had = match db.store.read().get(key) {
+        Some(_) => true,
+        None => false,
+      }
+      if had {
+        let _ = db.store.update(|m| m.remove(key))
+        let _ = db.metrics.writes.fetch_add(1)
+        if persist {
+          let rec = encode_aof_record(2, key, "", 0)
+          fs.append_bytes(db.aof_path, rec)?
+          fs.sync(db.aof_path)?
+        }
+        Ok(RespFrame::Integer(1))
+      } else {
+        Ok(RespFrame::Integer(0))
+      }
+    },
+  }
+}
+
+fn replay_aof(
+  db: MiniRedis,
+  now_ms: Int,
+) -> Result<Int, String>
+  effects [fs.read, fs.write]
+{
+  if !fs.exists(db.aof_path) {
+    return Ok(0)
+  }
+  let raw = fs.read_bytes(db.aof_path)?
+  let cmds = decode_aof_records(raw)?
+  let mut applied = 0
+  for cmd in cmds {
+    let _ = apply_command(db, cmd, now_ms, false)?
+    applied = applied + 1
+  }
+  Ok(applied)
+}
+
+fn serve_loop(
+  lid: Int,
+  db: MiniRedis,
+  max_requests: Int,
+) -> Result<Int, String>
+  effects [net.tcp, fs.write, clock.now, sys.signal]
+{
+  let mut handled = 0
+  while handled < max_requests && !db.cancel.is_cancelled() && !sys.signal_triggered("SIGTERM") {
+    match tcp.accept(lid, 500) {
+      Ok(conn) => {
+        let mut active = true
+        while active && handled < max_requests && !db.cancel.is_cancelled() {
+          let req_bytes = tcp.read(conn, 4096)?
+          if req_bytes.is_empty() {
+            active = false
+          } else {
+            let reply = match parse_redis_cmd(req_bytes) {
+              Ok(RedisCmd::Quit) => {
+                active = false
+                RespFrame::Simple("OK")
+              },
+              Ok(cmd) => {
+                let now = sys_clock.now_ms()
+                match apply_command(db, cmd, now, true) {
+                  Ok(frame) => frame,
+                  Err(msg) => RespFrame::ErrFrame(msg),
+                }
+              },
+              Err(msg) => RespFrame::ErrFrame(msg),
+            }
+            let _ = tcp.write(conn, encode_resp(reply))?
+            handled = handled + 1
+          }
+        }
+        let _ = tcp.close(conn)?
+      },
+      Err(_) => {
+        // Accept timeout allows periodic shutdown check.
+      },
+    }
+  }
+  Ok(handled)
+}
+
+fn send_and_recv(
+  conn: Int,
+  parts: List<String>,
+) -> Result<String, String>
+  effects [net.tcp]
+{
+  let frame = encode_resp_command(parts)
+  let _ = tcp.write(conn, frame)?
+  let resp = tcp.read(conn, 4096)?
+  resp.to_string()
+}
+
+fn run_client_session(addr: String) -> Result<String, String>
+  effects [net.tcp] {
+  let conn = tcp.connect(addr, 2000)?
+  let _ = tcp.write(conn, encode_resp_command(["PING"]))?
+  let r_ping = tcp.read(conn, 1024)?.to_string()?
+  let _ = tcp.write(conn, encode_resp_command(["SET", "service", "vitro-kv"]))?
+  let r_set = tcp.read(conn, 1024)?.to_string()?
+  let _ = tcp.write(conn, encode_resp_command(["GET", "service"]))?
+  let r_get = tcp.read(conn, 1024)?.to_string()?
+  let _ = tcp.write(conn, encode_resp_command(["DEL", "service"]))?
+  let r_del = tcp.read(conn, 1024)?.to_string()?
+  let _ = tcp.write(conn, encode_resp_command(["QUIT"]))?
+  let r_quit = tcp.read(conn, 1024)?.to_string()?
+  let _ = tcp.close(conn)?
+  Ok("ping=" + r_ping.trim() + " set=" + r_set.trim() + " get=" + r_get.trim() + " del=" + r_del.trim() + " quit=" + r_quit.trim())
+}
+
+fn main() -> Result<Unit, String>
+  effects [net.tcp, fs.read, fs.write, sys.info, sys.signal, clock.now, task.spawn, io.write] {
+  sys.install_signal_trap("SIGTERM")?
+  let pid = sys.pid()
+  let aof_path = "/tmp/vitro_mini_redis_" + to_string(pid) + ".aof"
+  fs.write_bytes(aof_path, Bytes::new())?
+  let root_cancel = CancelToken::new()
+  let srv_cancel = root_cancel.child()
+  let db = new_mini_redis(aof_path, srv_cancel)
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+  let client_task = task.spawn(|| {
+    run_client_session(addr)
+  })
+  let handled = serve_loop(lid, db, 5)?
+  let client_summary = client_task.join()??
+  root_cancel.cancel()
+  let _ = tcp.close(lid)?
+  let restored = new_mini_redis(aof_path, CancelToken::new())
+  let replayed = replay_aof(restored, sys_clock.now_ms())?
+  io.println("mini_redis pid=" + to_string(pid) + " addr=" + addr + " handled=" + to_string(handled) + " " + client_summary + " replayed=" + to_string(replayed) + " hits=" + to_string(db.metrics.hits.load()) + " writes=" + to_string(db.metrics.writes.load()))
+  Ok(())
+}
+
+test "RESP2 command parsing and binary AOF framing round-trip" {
+  let req = encode_resp_command(["SET", "alpha", "42", "PX", "500"])
+  let parsed = parse_redis_cmd(req)
+  assert(parsed == Ok(RedisCmd::Set { key: "alpha", val: "42", ttl_ms: 500 }), "RESP2 SET PX")
+  let rec1 = encode_aof_record(1, "alpha", "42", 500)
+  let rec2 = encode_aof_record(2, "alpha", "", 0)
+  let decoded = decode_aof_records(rec1.concat(rec2))
+  assert(decoded == Ok([RedisCmd::Set { key: "alpha", val: "42", ttl_ms: 500 }, RedisCmd::Del("alpha")]), "binary AOF encode/decode round-trip")
+}
+
+test "loopback TCP SET/GET/DEL, TTL expiry, and AOF reload" {
+  let pid = sys.pid()
+  let aof_path = "/tmp/vitro_mini_redis_test_" + to_string(pid) + ".aof"
+  let init_ok = match fs.write_bytes(aof_path, Bytes::new()) {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+  assert(init_ok, "initialize temp AOF file")
+  let root_cancel = CancelToken::new()
+  let db = new_mini_redis(aof_path, root_cancel.child())
+  let lid = match tcp.listen("127.0.0.1:0") {
+    Ok(id) => id,
+    Err(_) => -1,
+  }
+  assert(lid >= 0, "ephemeral TCP listen succeeds")
+  let addr = match tcp.local_addr(lid) {
+    Ok(a) => a,
+    Err(_) => "",
+  }
+  let client = task.spawn(|| {
+    let conn = tcp.connect(addr, 2000)?
+    let _ = tcp.write(conn, encode_resp_command(["SET", "k1", "v1"]))?
+    let s1 = tcp.read(conn, 1024)?.to_string()?
+    let _ = tcp.write(conn, encode_resp_command(["GET", "k1"]))?
+    let g1 = tcp.read(conn, 1024)?.to_string()?
+    let _ = tcp.write(conn, encode_resp_command(["SET", "temp", "ephemeral", "PX", "10"]))?
+    let s2 = tcp.read(conn, 1024)?.to_string()?
+    let _ = tcp.write(conn, encode_resp_command(["DEL", "temp"]))?
+    let d1 = tcp.read(conn, 1024)?.to_string()?
+    let _ = tcp.close(conn)?
+    assert(s1 == "+OK\r\n", "SET k1")
+    assert(g1 == "$2\r\nv1\r\n", "GET k1")
+    assert(s2 == "+OK\r\n", "SET temp PX")
+    assert(d1 == ":1\r\n", "DEL temp")
+    Ok(4)
+  })
+  let _ = serve_loop(lid, db, 4)
+  let c_res = client.join()
+  let ran_ok = match c_res {
+    Ok(Ok(4)) => true,
+    _ => false,
+  }
+  assert(ran_ok, "loopback TCP client commands all succeeded")
+  root_cancel.cancel()
+  assert(db.cancel.is_cancelled(), "parent cancel propagates to server child token")
+  let _ = tcp.close(lid)
+  let reloaded = new_mini_redis(aof_path, CancelToken::new())
+  let count = match replay_aof(reloaded, 1000) {
+    Ok(n) => n,
+    Err(_) => -1,
+  }
+  assert(count == 3, "replayed 3 AOF mutations")
+  let got_k1 = match apply_command(reloaded, RedisCmd::Get("k1"), 1001, false) {
+    Ok(f) => f,
+    Err(_) => RespFrame::Bulk(None),
+  }
+  assert(got_k1 == RespFrame::Bulk(Some("v1")), "replayed k1 present")
+  // Verify TTL expiration at now_ms >= expires_at_ms
+  let _ = apply_command(reloaded, RedisCmd::Set { key: "ttl_k", val: "soon", ttl_ms: 50 }, 2000, false)
+  let expired = match apply_command(reloaded, RedisCmd::Get("ttl_k"), 2060, false) {
+    Ok(f) => f,
+    Err(_) => RespFrame::Simple("ERR"),
+  }
+  assert(expired == RespFrame::Bulk(None), "expired key returns null bulk string")
+  assert(reloaded.metrics.expirations.load() == 1, "expiration counter incremented")
+}
+
+test "mock tcp, fs, and sys verify offline protocol and trap checks" {
+  mock tcp {
+    fn listen(addr: String) -> Result<Int, String> {
+      Ok(77)
+    }
+    fn connect(addr: String, timeout_ms: Int) -> Result<Int, String> {
+      Ok(88)
+    }
+    fn write(conn_id: Int, data: Bytes) -> Result<Int, String> {
+      Ok(data.len())
+    }
+    fn read(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> {
+      Ok(Bytes::from_string("+PONG\r\n"))
+    }
+    fn close(handle_id: Int) -> Result<Unit, String> {
+      Ok(())
+    }
+  }
+  mock fs {
+    fn append_bytes(path: String, data: Bytes) -> Result<Unit, String> {
+      Ok(())
+    }
+    fn sync(path: String) -> Result<Unit, String> {
+      Ok(())
+    }
+  }
+  mock sys {
+    fn install_signal_trap(name: String) -> Result<Unit, String> {
+      Ok(())
+    }
+    fn signal_triggered(name: String) -> Bool {
+      name == "SIGTERM"
+    }
+  }
+  let trap_ok = match sys.install_signal_trap("SIGTERM") {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+  assert(trap_ok && sys.signal_triggered("SIGTERM"), "mock sys trap works")
+  let db = new_mini_redis("/virtual/mini_redis.aof", CancelToken::new())
+  let set_res = apply_command(db, RedisCmd::Set { key: "mk", val: "mv", ttl_ms: 0 }, 100, true)
+  assert(set_res == Ok(RespFrame::Simple("OK")), "mock fs append+sync succeeds")
+  let c = match tcp.connect("127.0.0.1:6379", 100) {
+    Ok(id) => id,
+    Err(_) => -1,
+  }
+  let reply = send_and_recv(c, ["PING"])
+  assert(reply == Ok("+PONG\r\n"), "mock tcp round-trip")
+}

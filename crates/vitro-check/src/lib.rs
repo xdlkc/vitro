@@ -1,9 +1,16 @@
+pub mod audit;
+pub mod cache;
 pub mod checker;
 pub mod diagnostic;
 pub mod project;
 pub mod query;
 pub mod types;
 
+pub use audit::{
+    AuditCallEdge, AuditEntry, AuditReport, PRIVILEGED_EFFECTS, audit_program_effects,
+    is_privileged_effect,
+};
+pub use cache::{CachedCheckReport, check_program_cached};
 pub use diagnostic::{CheckReport, Diagnostic, Fix, Severity};
 pub use project::{
     DependencySpec, LoadedModule, LoadedProgram, Lockfile, LockedPackage, Manifest,

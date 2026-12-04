@@ -1,0 +1,397 @@
+module demo::cloud_gateway
+
+// Cloud-Native Zero-Trust Edge Gateway demo.
+// Combines ByteBuf zero-copy builders, ChaCha20-Poly1305 AEAD, HS256 JWT + HMAC-SHA256,
+// Protobuf/gRPC/WebSocket framing, LZ4 + CRC32, linear-time regex routing,
+// RFC 3339 timestamps, OpenTelemetry tracing/metrics, kqueue/epoll async TCP,
+// and hierarchical CancelToken shutdown.
+struct GatewayConfig {
+  jwt_secret: String,
+  hmac_key: Bytes,
+  aead_key: Bytes,
+  route_pattern: String,
+}
+
+struct TelemetryEnvelope {
+  route: String,
+  tenant: String,
+  timestamp_ms: Int,
+  payload: Bytes,
+  crc32_val: Int,
+}
+
+fn new_gateway_config(secret: String) -> GatewayConfig {
+  let hmac_key = Bytes::from_string(secret)
+  let aead_key = crypto.hmac_sha256(hmac_key, Bytes::from_string("chacha20-poly1305-v1"))
+  GatewayConfig {
+    jwt_secret: secret,
+    hmac_key: hmac_key,
+    aead_key: aead_key,
+    route_pattern: "^/v[0-9]+/ingest/[a-z0-9_-]+$",
+  }
+}
+
+pub fn validate_route(pattern: String, path: String) -> Result<Bool, String> {
+  regex.is_match(pattern, path)
+}
+
+pub fn redact_tokens(log_line: String) -> Result<String, String> {
+  regex.replace_all("token=[A-Za-z0-9_.-]+", log_line, "token=[REDACTED]")
+}
+
+pub fn build_auth_headers(
+  cfg: GatewayConfig,
+  tenant: String,
+  route: String,
+) -> Result<String, String> {
+  let claims = "{\"sub\":\"" + tenant + "\",\"scope\":\"ingest:write\",\"route\":\"" + route + "\"}"
+  crypto.jwt_sign_hs256(claims, cfg.jwt_secret)
+}
+
+pub fn verify_auth_token(
+  cfg: GatewayConfig,
+  token: String,
+) -> Result<String, String> {
+  let claims_json = crypto.jwt_verify_hs256(token, cfg.jwt_secret)?
+  match json.get_str(claims_json, "sub") {
+    Some(sub) => Ok(sub),
+    None => Err("JWT missing `sub` claim"),
+  }
+}
+
+pub fn seal_gateway_frame(
+  cfg: GatewayConfig,
+  route: String,
+  tenant: String,
+  timestamp_ms: Int,
+  raw_payload: Bytes,
+  nonce12: Bytes,
+) -> Result<Bytes, String>
+  requires nonce12.len() == 12
+  requires raw_payload.len() >= 1
+{
+  let rfc_ts = time.format_rfc3339(timestamp_ms)
+  let pb = proto.encode_field_string(1, route).concat(proto.encode_field_string(2, tenant)).concat(proto.encode_field_string(3, rfc_ts)).concat(proto.encode_field_bytes(4, raw_payload))
+  let compressed = compress.lz4_compress(pb)
+  let sum = compress.crc32(compressed)
+  let aad = Bytes::from_string(route + "|" + tenant)
+  let sealed = crypto.aead_encrypt(cfg.aead_key, nonce12, aad, compressed)?
+  let mac = crypto.hmac_sha256(cfg.hmac_key, sealed)
+  let buf = ByteBuf::with_capacity(128 + sealed.len())
+  // Frame layout: magic "VGW1" (4B) + raw_len (4B) + crc32 (4B) + nonce12 (12B) + mac (32B) + sealed
+  buf.write_string("VGW1")
+  buf.write_u32_be(pb.len())
+  buf.write_u32_be(sum)
+  buf.write_bytes(nonce12)
+  buf.write_bytes(mac)
+  buf.write_bytes(sealed)
+  let packed = buf.freeze()
+  buf.clear()
+  Ok(proto.grpc_frame(packed))
+}
+
+fn read_u32_be_at(b: Bytes, offset: Int) -> Result<Int, String> {
+  if offset + 4 > b.len() {
+    return Err("truncated u32_be field")
+  }
+  let b0 = match b.get(offset) {
+    Some(v) => v,
+    None => 0,
+  }
+  let b1 = match b.get(offset + 1) {
+    Some(v) => v,
+    None => 0,
+  }
+  let b2 = match b.get(offset + 2) {
+    Some(v) => v,
+    None => 0,
+  }
+  let b3 = match b.get(offset + 3) {
+    Some(v) => v,
+    None => 0,
+  }
+  Ok(b0 * 16777216 + b1 * 65536 + b2 * 256 + b3)
+}
+
+pub fn open_gateway_frame(
+  cfg: GatewayConfig,
+  route: String,
+  tenant: String,
+  grpc_bytes: Bytes,
+) -> Result<TelemetryEnvelope, String> {
+  let packed = proto.grpc_unframe(grpc_bytes)?
+  if packed.len() < 56 {
+    return Err("gateway frame too short")
+  }
+  if packed.slice(0, 4) != Bytes::from_string("VGW1") {
+    return Err("invalid gateway magic")
+  }
+  let pb_len = read_u32_be_at(packed, 4)?
+  let expected_crc = read_u32_be_at(packed, 8)?
+  let nonce12 = packed.slice(12, 24)
+  let mac = packed.slice(24, 56)
+  let sealed = packed.slice(56, packed.len())
+  let computed_mac = crypto.hmac_sha256(cfg.hmac_key, sealed)
+  if !crypto.constant_time_eq(mac, computed_mac) {
+    return Err("gateway HMAC verification failed")
+  }
+  let aad = Bytes::from_string(route + "|" + tenant)
+  let compressed = crypto.aead_decrypt(cfg.aead_key, nonce12, aad, sealed)?
+  let actual_crc = compress.crc32(compressed)
+  if actual_crc != expected_crc {
+    return Err("gateway CRC32 mismatch")
+  }
+  let pb = compress.lz4_decompress(compressed, pb_len + 64)?
+  let fields = proto.decode_fields(pb)?
+  let f1 = match fields["1"] {
+    Some(xs) => xs,
+    None => [],
+  }
+  let f2 = match fields["2"] {
+    Some(xs) => xs,
+    None => [],
+  }
+  let f3 = match fields["3"] {
+    Some(xs) => xs,
+    None => [],
+  }
+  let f4 = match fields["4"] {
+    Some(xs) => xs,
+    None => [],
+  }
+  if f1.len() == 0 || f2.len() == 0 || f3.len() == 0 || f4.len() == 0 {
+    return Err("missing protobuf envelope field")
+  }
+  let dec_route = f1[0].to_string()?
+  let dec_tenant = f2[0].to_string()?
+  let dec_ts = time.parse_rfc3339(f3[0].to_string()?)?
+  let dec_payload = f4[0]
+  Ok(TelemetryEnvelope {
+    route: dec_route,
+    tenant: dec_tenant,
+    timestamp_ms: dec_ts,
+    payload: dec_payload,
+    crc32_val: actual_crc,
+  })
+}
+
+fn handle_wire_request(
+  cfg: GatewayConfig,
+  token: String,
+  route: String,
+  grpc_bytes: Bytes,
+) -> Result<Bytes, String>
+  effects [obs.trace]
+{
+  let mut attrs: Map<String, String> = Map::new()
+  attrs = attrs.set("route", route)
+  let sid = otel.span_start("gateway.ingest", attrs)
+  if !validate_route(cfg.route_pattern, route)? {
+    otel.span_end(sid, "ERROR")
+    return Err("route rejected by regex policy")
+  }
+  let tenant = verify_auth_token(cfg, token)?
+  let env = open_gateway_frame(cfg, route, tenant, grpc_bytes)?
+  let expires_ms = time.add_ms(env.timestamp_ms, 30000)
+  let ttl_ms = time.diff_ms(expires_ms, env.timestamp_ms)
+  assert(ttl_ms == 30000, "RFC3339 timestamp window math")
+  otel.metric_inc("gateway.requests_ok", 1, attrs)
+  otel.metric_gauge("gateway.payload_bytes", 75.0, attrs)
+  otel.span_end(sid, "OK")
+  let ack_sig = crypto.hmac_sha256_hex(cfg.hmac_key, Bytes::from_string(env.tenant + ":" + to_string(env.crc32_val)))
+  let ack_json = "{\"ok\":true,\"tenant\":\"" + env.tenant + "\",\"crc32\":" + to_string(env.crc32_val) + ",\"sig\":\"" + ack_sig + "\"}"
+  Ok(proto.ws_encode_frame(1, Bytes::from_string(ack_json), false))
+}
+
+async fn run_gateway_server(
+  lid: Int,
+  cfg: GatewayConfig,
+  token: String,
+  route: String,
+  cancel: CancelToken,
+) -> Result<Int, String>
+  effects [net.tcp, async.io, obs.trace]
+{
+  if cancel.is_cancelled() {
+    return Ok(0)
+  }
+  let conn = tcp.accept_async(lid).await?
+  let header_bytes = tcp.read_async(conn, 65536).await?
+  let ack_ws = handle_wire_request(cfg, token, route, header_bytes)?
+  let wrote = tcp.write_async(conn, ack_ws).await?
+  let _ = tcp.close(conn)?
+  Ok(wrote)
+}
+
+async fn send_gateway_request(
+  addr: String,
+  req_frame: Bytes,
+) -> Result<Bytes, String>
+  effects [net.tcp, async.io]
+{
+  let cid = tcp.connect(addr, 3000)?
+  let _ = tcp.write_async(cid, req_frame).await?
+  let ws_reply = tcp.read_async(cid, 8192).await?
+  let _ = tcp.close(cid)?
+  Ok(ws_reply)
+}
+
+fn main() -> Result<Unit, String>
+  effects [net.tcp, async.io, task.spawn, sys.random, obs.trace, io.write] {
+  let cfg = new_gateway_config("vitro-zero-trust-edge-secret-2026")
+  let route = "/v2/ingest/otel-metrics"
+  let tenant = "tenant-prod-01"
+  let token = build_auth_headers(cfg, tenant, route)?
+  let nonce = crypto.random_bytes(12)?
+  let payload = Bytes::from_string("metric=cpu_util,value=0.42,region=us-west-2,metric=cpu_util,value=0.42")
+  let req_frame = seal_gateway_frame(cfg, route, tenant, 1733241600250, payload, nonce)?
+  let root_cancel = CancelToken::new()
+  let srv_cancel = root_cancel.child()
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+  let server_task = task.spawn(|| {
+    async_io.block_on(run_gateway_server(lid, cfg, token, route, srv_cancel))
+  })
+  let ws_reply = async_io.block_on(send_gateway_request(addr, req_frame))?
+  let srv_wrote = server_task.join()??
+  root_cancel.cancel()
+  let _ = tcp.close(lid)?
+  let ws_dec = proto.ws_decode_frame(ws_reply)?
+  let ack_text = match ws_dec["payload_text"] {
+    Some(s) => s,
+    None => "",
+  }
+  let ack_ok = match json.get_bool(ack_text, "ok") {
+    Some(b) => b,
+    None => false,
+  }
+  let otel_json = otel.export_json()
+  let redacted = redact_tokens("auth token=eyJhbGciOiJIUzI1NiJ9.payload.sig ok")?
+  assert(ack_ok, "gateway WebSocket ACK ok")
+  assert(srv_cancel.is_cancelled(), "CancelToken tree propagated")
+  assert(otel_json.contains("gateway.ingest"), "OTel span exported")
+  assert(redacted == "auth token=[REDACTED] ok", "regex redaction works")
+  io.println("cloud_gateway addr=" + addr + " route=" + route + " jwt_ok=true aead_ok=true ws_bytes=" + to_string(srv_wrote) + " otel_ok=true")
+  Ok(())
+}
+
+test "AEAD tamper detection, JWT verification, LZ4+CRC32, and ByteBuf" {
+  let cfg = new_gateway_config("unit-test-secret")
+  let route = "/v1/ingest/edge-node-7"
+  let tenant = "acme-corp"
+  let tok = match build_auth_headers(cfg, tenant, route) {
+    Ok(t) => t,
+    Err(_) => "",
+  }
+  assert(verify_auth_token(cfg, tok) == Ok("acme-corp"), "HS256 JWT verifies")
+  let bad_sig = verify_auth_token(new_gateway_config("wrong-secret"), tok)
+  let sig_rejected = match bad_sig {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(sig_rejected, "HS256 JWT rejects tampered/wrong secret")
+  let nonce = Bytes::from_list([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12])
+  let body = Bytes::from_string("{\"events\":[1,2,3,4,5,6,7,8,9,10],\"status\":\"healthy\"}")
+  let sealed = match seal_gateway_frame(cfg, route, tenant, 1733241600000, body, nonce) {
+    Ok(f) => f,
+    Err(_) => Bytes::new(),
+  }
+  let opened = open_gateway_frame(cfg, route, tenant, sealed)
+  let opened_ok = match opened {
+    Ok(env) => env.tenant == "acme-corp" && env.payload == body && env.timestamp_ms == 1733241600000,
+    Err(_) => false,
+  }
+  assert(opened_ok, "gRPC + HMAC + AEAD + CRC32 + LZ4 + Protobuf round-trip")
+  // Tamper with final byte -> HMAC / AEAD rejects
+  let raw_list = sealed.to_list()
+  let last_idx = raw_list.len() - 1
+  let mut tampered_list: List<Int> = []
+  for idx in 0..raw_list.len() {
+    if idx == last_idx {
+      tampered_list = tampered_list.push((raw_list[idx] + 1) % 256)
+    } else {
+      tampered_list = tampered_list.push(raw_list[idx])
+    }
+  }
+  let tampered = Bytes::from_list(tampered_list)
+  let tamper_rejected = match open_gateway_frame(cfg, route, tenant, tampered) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(tamper_rejected, "tampered gateway frame rejected")
+  // Verify base64url + ByteBuf + regex find_all + varint helpers
+  let b64u = crypto.base64url_encode(Bytes::from_string("vitro"))
+  assert(crypto.base64url_decode(b64u) == Ok(Bytes::from_string("vitro")), "base64url roundtrip")
+  let matches = regex.find_all("[0-9]+", "node-12-rack-34")
+  assert(matches == Ok(["12", "34"]), "regex find_all")
+  let vi = proto.encode_varint(624485)
+  let dv = proto.decode_varint(vi, 0)
+  assert(dv == Ok([624485, 3]), "varint roundtrip")
+}
+
+test "mock tcp and otel verify offline gateway handler" {
+  mock tcp {
+    async fn accept_async(listener_id: Int) -> Result<Int, String> {
+      Ok(listener_id + 100)
+    }
+    async fn read_async(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> {
+      let cfg = new_gateway_config("mock-secret")
+      let nonce = Bytes::from_list([9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2])
+      seal_gateway_frame(cfg, "/v1/ingest/mock", "mock-tenant", 1700000000500, Bytes::from_string("mock-telemetry"), nonce)
+    }
+    async fn write_async(conn_id: Int, data: Bytes) -> Result<Int, String> {
+      Ok(data.len())
+    }
+    fn close(handle_id: Int) -> Result<Unit, String> {
+      Ok(())
+    }
+  }
+  mock otel {
+    fn span_start(name: String, attrs: Map<String, String>) -> Int {
+      42
+    }
+    fn span_end(span_id: Int, status: String) -> Unit {
+      ()
+    }
+    fn metric_inc(name: String, delta: Int, labels: Map<String, String>) -> Unit {
+      ()
+    }
+    fn metric_gauge(
+      name: String,
+      value: Float,
+      labels: Map<String, String>,
+    ) -> Unit {
+      ()
+    }
+    fn export_json() -> String {
+      "{\"spans\":1}"
+    }
+  }
+  let cfg = new_gateway_config("mock-secret")
+  let tok = match build_auth_headers(cfg, "mock-tenant", "/v1/ingest/mock") {
+    Ok(t) => t,
+    Err(_) => "",
+  }
+  let cancel = CancelToken::new()
+  let wrote = run_gateway_server(7, cfg, tok, "/v1/ingest/mock", cancel).await
+  let wrote_ok = match wrote {
+    Ok(n) => n > 10,
+    Err(_) => false,
+  }
+  assert(wrote_ok, "mock async tcp + otel gateway server wrote WebSocket ACK")
+  assert(otel.export_json() == "{\"spans\":1}", "mock otel export_json")
+}
+
+test "mock crypto overrides JWT and HMAC offline" {
+  mock crypto {
+    fn jwt_verify_hs256(token: String, secret: String) -> Result<String, String> {
+      Ok("{\"sub\":\"mock-tenant\"}")
+    }
+    fn hmac_sha256_hex(key: Bytes, data: Bytes) -> String {
+      "deadbeef"
+    }
+  }
+  let cfg = new_gateway_config("any-secret")
+  assert(verify_auth_token(cfg, "fake.jwt.tok") == Ok("mock-tenant"), "mock jwt_verify_hs256")
+  assert(crypto.hmac_sha256_hex(Bytes::from_string("k"), Bytes::from_string("d")) == "deadbeef", "mock hmac_sha256_hex")
+}

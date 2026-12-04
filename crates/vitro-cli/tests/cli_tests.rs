@@ -47,7 +47,7 @@ fn cli_help_lists_all_nine_subcommands() {
     assert!(out.status.success());
     let stdout = String::from_utf8_lossy(&out.stdout);
     for cmd in [
-        "check", "query", "run", "test", "replay", "build", "fmt", "edit", "new", "lsp",
+        "check", "query", "run", "test", "replay", "build", "fmt", "edit", "new", "lsp", "debug",
     ] {
         assert!(stdout.contains(cmd), "help missing subcommand `{cmd}`");
     }
@@ -69,7 +69,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     );
     let human_out = String::from_utf8_lossy(&human.stdout);
     assert!(
-        human_out.contains("OK: checked 11 file(s), 0 errors, 0 warnings"),
+        human_out.contains("OK: checked 14 file(s), 0 errors, 0 warnings"),
         "unexpected human output: {human_out}"
     );
 
@@ -81,7 +81,7 @@ fn cli_check_examples_succeeds_human_and_json() {
     assert!(json.status.success());
     let json_out = String::from_utf8_lossy(&json.stdout);
     assert!(json_out.contains("\"ok\": true"));
-    assert!(json_out.contains("\"files_checked\": 11"));
+    assert!(json_out.contains("\"files_checked\": 14"));
     assert!(json_out.contains("\"error_count\": 0"));
 }
 
@@ -191,7 +191,7 @@ fn cli_test_and_replay_examples_end_to_end() {
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"ok\": true"));
-    assert!(stdout.contains("\"files_tested\": 8"));
+    assert!(stdout.contains("\"files_tested\": 11"));
     assert!(stdout.contains("\"failed\": 0"));
 
     // Find a generated trace JSON file and replay it via `vitro replay`
@@ -416,23 +416,142 @@ fn greet(name: String) -> Unit {
     assert!(after_replace.contains("io.println(\"hello \" + name)"));
     assert!(after_replace.contains("// Greet user"));
 
-    // 4. Apply add-variant triggers E2002 on non-exhaustive match and exits 1
+    // 4. Apply add-variant triggers E2002 on non-exhaustive match, omits formatted_source, and exits 0 unless --strict-exit
     let add_var = Command::new(vitro_bin())
         .args(["edit", "--json", "add-variant"])
         .arg(&file)
         .args(["Mode", "Turbo"])
         .output()
         .expect("run edit add-variant");
-    assert_eq!(add_var.status.code(), Some(1));
+    assert!(
+        add_var.status.success(),
+        "default applied edit should exit 0 even with remaining E2002: {}",
+        String::from_utf8_lossy(&add_var.stderr)
+    );
     let add_var_out = String::from_utf8_lossy(&add_var.stdout);
     assert!(add_var_out.contains("\"applied\": true"));
     assert!(add_var_out.contains("\"ok\": false"));
     assert!(add_var_out.contains("\"code\": \"E2002\""));
+    assert!(!add_var_out.contains("\"formatted_source\""));
     assert!(
         fs::read_to_string(&file)
             .unwrap()
             .contains("// Execution mode enum")
     );
+
+    // 5. Verify --include-source includes formatted_source and --strict-exit exits 1 when ok=false
+    let strict_dry = Command::new(vitro_bin())
+        .args([
+            "edit",
+            "--json",
+            "--include-source",
+            "--strict-exit",
+            "--dry-run",
+            "add-variant",
+        ])
+        .arg(&file)
+        .args(["Mode", "Ultra"])
+        .output()
+        .expect("run edit add-variant --strict-exit --include-source");
+    assert_eq!(strict_dry.status.code(), Some(1));
+    let strict_out = String::from_utf8_lossy(&strict_dry.stdout);
+    assert!(strict_out.contains("\"applied\": true"));
+    assert!(strict_out.contains("\"ok\": false"));
+    assert!(strict_out.contains("\"formatted_source\":"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_edit_batch_and_compact_json() {
+    let dir = unique_temp_dir("edit_batch");
+    let file = dir.join("order.vt");
+    let ops_file = dir.join("ops.json");
+    let initial = r#"module app::order
+
+// Order lifecycle
+enum OrderState {
+  Pending,
+  Paid,
+}
+
+fn state_code(s: OrderState) -> String {
+  match s {
+    OrderState::Pending => "PENDING",
+    OrderState::Paid => "PAID",
+  }
+}
+
+// Audit helper
+fn log_refund(id: Int) -> Unit {
+  io.println("refund " + to_string(id))
+}
+"#;
+    fs::write(&file, initial).unwrap();
+
+    // 1. Inline --ops batch applies 3 edits in one call, omits formatted_source, preserves comments, passes check
+    let inline_ops = r#"[
+      {"op": "add-variant", "target": "OrderState", "value": "Refunded"},
+      {"op": "add-effect", "target": "log_refund", "value": "io.write"},
+      {"op": "replace-fn", "target": "state_code", "value": "{\n  match s {\n    OrderState::Pending => \"PENDING\",\n    OrderState::Paid => \"PAID\",\n    OrderState::Refunded => \"REFUNDED\",\n  }\n}"}
+    ]"#;
+    let batch_ok = Command::new(vitro_bin())
+        .args(["edit", "--json", "batch"])
+        .arg(&file)
+        .args(["--ops", inline_ops])
+        .output()
+        .expect("run edit batch");
+    assert!(
+        batch_ok.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&batch_ok.stderr),
+        String::from_utf8_lossy(&batch_ok.stdout)
+    );
+    let batch_out = String::from_utf8_lossy(&batch_ok.stdout);
+    assert!(batch_out.contains("\"ok\": true"), "out: {batch_out}");
+    assert!(batch_out.contains("\"applied\": true"), "out: {batch_out}");
+    assert!(
+        batch_out.contains("\"operation\": \"batch(3)\""),
+        "out: {batch_out}"
+    );
+    assert!(!batch_out.contains("\"formatted_source\""));
+
+    let updated = fs::read_to_string(&file).unwrap();
+    assert!(updated.contains("Refunded"));
+    assert!(updated.contains("effects [io.write]"));
+    assert!(updated.contains("OrderState::Refunded => \"REFUNDED\""));
+    assert!(updated.contains("// Order lifecycle"));
+    assert!(updated.contains("// Audit helper"));
+
+    let chk = Command::new(vitro_bin())
+        .args(["check", "--json"])
+        .arg(&file)
+        .output()
+        .expect("run vitro check");
+    assert!(chk.status.success());
+
+    // 2. Atomic rollback when step 2 fails (file must remain unchanged on disk)
+    fs::write(
+        &ops_file,
+        r#"[
+          {"op": "add-variant", "target": "OrderState", "value": "Disputed"},
+          {"op": "replace-fn", "target": "missing_fn", "value": "{ 1 }"}
+        ]"#,
+    )
+    .unwrap();
+    let batch_fail = Command::new(vitro_bin())
+        .args(["edit", "--json", "--include-source", "batch"])
+        .arg(&file)
+        .arg("--ops-file")
+        .arg(&ops_file)
+        .output()
+        .expect("run failing edit batch");
+    assert_eq!(batch_fail.status.code(), Some(1));
+    let fail_out = String::from_utf8_lossy(&batch_fail.stdout);
+    assert!(fail_out.contains("\"applied\": false"));
+    assert!(fail_out.contains("\"formatted_source\": null"));
+    assert!(fail_out.contains("step 2/2"));
+    assert_eq!(fs::read_to_string(&file).unwrap(), updated);
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1612,5 +1731,1028 @@ fn cli_lsp_stdio_json_rpc_e2e() {
 
     let status = child.wait().expect("wait vitro lsp");
     assert!(status.success(), "vitro lsp exit status: {status}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_help_lists_audit_profile_cache_and_registry_flags() {
+    let help = Command::new(vitro_bin())
+        .arg("--help")
+        .output()
+        .expect("run vitro --help");
+    assert!(help.status.success());
+    let stdout = String::from_utf8_lossy(&help.stdout);
+    for token in ["audit", "profile", "--cache", "--url", "--registry", "--sha256"] {
+        assert!(stdout.contains(token), "help missing `{token}`:\n{stdout}");
+    }
+}
+
+#[test]
+fn cli_audit_reports_privileged_effects_human_and_json() {
+    let dir = unique_temp_dir("audit");
+    let priv_file = dir.join("priv.vt");
+    let clean_file = dir.join("clean.vt");
+
+    fs::write(
+        &priv_file,
+        r#"module sec::audit
+
+fn touch_disk(p: String) -> Result<Unit, String> effects [fs.write] {
+  fs.write_bytes(p, Bytes::from_string("ok"))
+}
+
+fn orchestrate(p: String) -> Result<Unit, String> effects [fs.write, net.tcp, sys.signal] {
+  sys.install_signal_trap("SIGTERM")?;
+  let lid = tcp.listen("127.0.0.1:0")?;
+  let _ = tcp.close(lid)?;
+  touch_disk(p)
+}
+
+fn pure_helper(x: Int) -> Int {
+  x + 1
+}
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        &clean_file,
+        r#"module sec::pure_only
+
+fn add(a: Int, b: Int) -> Int {
+  a + b
+}
+"#,
+    )
+    .unwrap();
+
+    let human = Command::new(vitro_bin())
+        .arg("audit")
+        .arg(&priv_file)
+        .output()
+        .expect("run vitro audit");
+    assert!(human.status.success());
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains("sec::audit::touch_disk"), "{human_out}");
+    assert!(human_out.contains("sec::audit::orchestrate"), "{human_out}");
+    assert!(!human_out.contains("pure_helper"), "{human_out}");
+    assert!(human_out.contains("fs.write"), "{human_out}");
+    assert!(human_out.contains("net.tcp"), "{human_out}");
+    assert!(human_out.contains("sys.signal"), "{human_out}");
+
+    let json = Command::new(vitro_bin())
+        .args(["audit", "--json"])
+        .arg(&priv_file)
+        .output()
+        .expect("run vitro audit --json");
+    assert!(json.status.success());
+    let json_out = String::from_utf8_lossy(&json.stdout);
+    assert!(json_out.contains("\"privileged_count\": 2"), "{json_out}");
+    assert!(json_out.contains("\"function\": \"orchestrate\""), "{json_out}");
+    assert!(json_out.contains("\"transitive_calls\":"), "{json_out}");
+
+    let clean = Command::new(vitro_bin())
+        .arg("audit")
+        .arg(&clean_file)
+        .output()
+        .expect("run vitro audit on clean file");
+    assert!(clean.status.success());
+    assert!(
+        String::from_utf8_lossy(&clean.stdout).contains("0 functions touching privileged effects")
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_profile_outputs_table_json_and_flamegraph() {
+    let dir = unique_temp_dir("profile");
+    let file = dir.join("work.vt");
+    fs::write(
+        &file,
+        r#"module perf::demo
+
+fn inner_step(x: Int) -> Int {
+  x * 2 + 1
+}
+
+fn outer_loop(n: Int) -> Int {
+  let mut acc = 0
+  for i in 0..n {
+    acc = acc + inner_step(i)
+  }
+  acc
+}
+
+fn main() -> Int {
+  outer_loop(20)
+}
+"#,
+    )
+    .unwrap();
+
+    let human = Command::new(vitro_bin())
+        .arg("profile")
+        .arg(&file)
+        .output()
+        .expect("run vitro profile");
+    assert!(
+        human.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&human.stderr)
+    );
+    let human_out = String::from_utf8_lossy(&human.stdout);
+    assert!(human_out.contains("perf::demo::outer_loop"), "{human_out}");
+    assert!(human_out.contains("perf::demo::inner_step"), "{human_out}");
+    assert!(human_out.contains("=> 400"), "{human_out}");
+
+    let json = Command::new(vitro_bin())
+        .args(["profile", "--json"])
+        .arg(&file)
+        .output()
+        .expect("run vitro profile --json");
+    assert!(json.status.success());
+    let json_out = String::from_utf8_lossy(&json.stdout);
+    assert!(json_out.contains("\"ok\": true"), "{json_out}");
+    assert!(json_out.contains("\"entries\":"), "{json_out}");
+    assert!(json_out.contains("\"folded_stacks\":"), "{json_out}");
+    assert!(json_out.contains("\"calls\": 20"), "{json_out}");
+
+    let flame = Command::new(vitro_bin())
+        .args(["profile", "--flamegraph"])
+        .arg(&file)
+        .output()
+        .expect("run vitro profile --flamegraph");
+    assert!(flame.status.success());
+    let flame_out = String::from_utf8_lossy(&flame.stdout);
+    assert!(
+        flame_out.contains("perf::demo::main;perf::demo::outer_loop;perf::demo::inner_step "),
+        "{flame_out}"
+    );
+
+    let conflict = Command::new(vitro_bin())
+        .args(["profile", "--json", "--flamegraph"])
+        .arg(&file)
+        .output()
+        .expect("run vitro profile --json --flamegraph");
+    assert_eq!(conflict.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_check_cache_creates_cache_hits_and_invalidates_on_edit() {
+    let dir = unique_temp_dir("check_cache");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        dir.join("vitro.toml"),
+        "[package]\nname = \"cached_app\"\nversion = \"0.0.1\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    let main_vt = src_dir.join("main.vt");
+    fs::write(&main_vt, "module main\n\nfn main() -> Int {\n  42\n}\n").unwrap();
+
+    // 1. Cold check -> cache miss + populates .vitro-cache/
+    let first = Command::new(vitro_bin())
+        .args(["check", "--cache", "--json"])
+        .arg(&dir)
+        .output()
+        .expect("first vitro check --cache");
+    assert!(first.status.success());
+    let first_out = String::from_utf8_lossy(&first.stdout);
+    assert!(first_out.contains("\"ok\": true"), "{first_out}");
+    assert!(first_out.contains("\"cached\": false"), "{first_out}");
+    assert!(first_out.contains("\"cache_misses\": 1"), "{first_out}");
+    assert!(dir.join(".vitro-cache").is_dir());
+
+    // 2. Second check -> cache hit (JSON + human)
+    let second = Command::new(vitro_bin())
+        .args(["check", "--cache", "--json"])
+        .arg(&dir)
+        .output()
+        .expect("second vitro check --cache --json");
+    assert!(second.status.success());
+    let second_out = String::from_utf8_lossy(&second.stdout);
+    assert!(second_out.contains("\"cached\": true"), "{second_out}");
+    assert!(second_out.contains("\"cache_hits\": 1"), "{second_out}");
+
+    let second_human = Command::new(vitro_bin())
+        .args(["check", "--cache"])
+        .arg(&dir)
+        .output()
+        .expect("second vitro check --cache human");
+    assert!(second_human.status.success());
+    assert!(
+        String::from_utf8_lossy(&second_human.stdout).contains("(cache: hit)"),
+        "{}",
+        String::from_utf8_lossy(&second_human.stdout)
+    );
+
+    // 3. Edit source -> cache invalidated (miss again)
+    fs::write(&main_vt, "module main\n\nfn main() -> Int {\n  99\n}\n").unwrap();
+    let third = Command::new(vitro_bin())
+        .args(["check", "--cache", "--json"])
+        .arg(&dir)
+        .output()
+        .expect("third vitro check --cache after edit");
+    assert!(third.status.success());
+    let third_out = String::from_utf8_lossy(&third.stdout);
+    assert!(third_out.contains("\"cached\": false"), "{third_out}");
+    assert!(third_out.contains("\"cache_misses\": 1"), "{third_out}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_build_native_incremental_cache_hit_on_second_run() {
+    let dir = unique_temp_dir("native_cache");
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(
+        dir.join("vitro.toml"),
+        "[package]\nname = \"native_cached\"\nversion = \"0.0.1\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("helper.vt"),
+        "module helper\n\npub fn answer() -> Int {\n  77\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        src_dir.join("main.vt"),
+        "module main\n\nimport helper::{answer}\n\nfn main() -> Unit effects [io.write] {\n  io.println(\"ans=\" + to_string(answer()))\n}\n",
+    )
+    .unwrap();
+    let bin_out = dir.join("app_native");
+
+    let build1 = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&bin_out)
+        .arg(&dir)
+        .output()
+        .expect("first native build");
+    assert!(
+        build1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build1.stderr)
+    );
+    let out1 = String::from_utf8_lossy(&build1.stdout);
+    assert!(out1.contains("native)"), "unexpected build1 output: {out1}");
+    assert!(!out1.contains("cached"), "build1 should not be cached: {out1}");
+
+    let build2 = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&bin_out)
+        .arg(&dir)
+        .output()
+        .expect("second native build");
+    assert!(
+        build2.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build2.stderr)
+    );
+    let out2 = String::from_utf8_lossy(&build2.stdout);
+    assert!(out2.contains("native, cached)"), "expected cached build2 output: {out2}");
+
+    let run = Command::new(&bin_out).output().expect("execute native binary");
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), "ans=77");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_pkg_registry_url_resolution_cache_hit_and_sha256_verification() {
+    let base = unique_temp_dir("pkg_registry");
+    let cache_dir = base.join("cache");
+    let reg_dir = base.join("registry");
+    let remote_pkg = base.join("remote_math");
+    let app_dir = base.join("app");
+
+    // 1. Create a remote package directory for `file://` URL resolution
+    fs::create_dir_all(remote_pkg.join("src")).unwrap();
+    fs::write(
+        remote_pkg.join("vitro.toml"),
+        "[package]\nname = \"remote_math\"\nversion = \"0.2.0\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        remote_pkg.join("src/lib.vt"),
+        "module remote_math\n\npub fn triple(x: Int) -> Int {\n  x * 3\n}\n",
+    )
+    .unwrap();
+
+    // Create a tar.gz package inside a local `file://` registry with index JSON
+    fs::create_dir_all(reg_dir.join("reg_util")).unwrap();
+    let reg_src = base.join("reg_util_src");
+    fs::create_dir_all(reg_src.join("src")).unwrap();
+    fs::write(
+        reg_src.join("vitro.toml"),
+        "[package]\nname = \"reg_util\"\nversion = \"0.1.0\"\nentry = \"src/lib.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        reg_src.join("src/lib.vt"),
+        "module reg_util\n\npub fn bump(x: Int) -> Int {\n  x + 5\n}\n",
+    )
+    .unwrap();
+    let tgz_path = reg_dir.join("reg_util").join("0.1.0.tar.gz");
+    let tar_ok = Command::new("tar")
+        .args(["-czf"])
+        .arg(&tgz_path)
+        .args(["-C"])
+        .arg(&reg_src)
+        .arg(".")
+        .output()
+        .expect("pack reg_util.tar.gz");
+    assert!(tar_ok.status.success());
+
+    // Also host the same tarball over local loopback HTTP to verify http:// fetch + offline cache
+    let tgz_bytes = fs::read(&tgz_path).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock http server");
+    let port = listener.local_addr().unwrap().port();
+    let http_bytes = tgz_bytes.clone();
+    let http_thread = thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut req_buf = [0u8; 1024];
+            let _ = stream.read(&mut req_buf);
+            let hdr = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                http_bytes.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(&http_bytes);
+            let _ = stream.flush();
+        }
+    });
+
+    // 2. Scaffold app
+    fs::create_dir_all(app_dir.join("src")).unwrap();
+    fs::write(
+        app_dir.join("vitro.toml"),
+        "[package]\nname = \"reg_app\"\nversion = \"0.0.1\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        app_dir.join("src/main.vt"),
+        r#"module main
+
+import remote_math
+import reg_util
+import http_util
+
+fn main() -> Int effects [io.write] {
+  let out = remote_math::triple(4) + reg_util::bump(1) + http_util::bump(2)
+  io.println("sum=" + to_string(out))
+  out
+}
+"#,
+    )
+    .unwrap();
+
+    // 3. Reject wrong --sha256 before caching
+    let remote_url = format!("file://{}", remote_pkg.to_string_lossy());
+    let wrong_sha = "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+    let bad_add = Command::new(vitro_bin())
+        .args(["add", "remote_math", "--url", &remote_url, "--sha256", wrong_sha])
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro add with bad sha256");
+    assert_eq!(bad_add.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&bad_add.stderr).contains("SHA-256 verification failed"),
+        "{}",
+        String::from_utf8_lossy(&bad_add.stderr)
+    );
+
+    // 4. Add `file://` URL dep, `file://` registry dep, and `http://` URL dep
+    let add_url = Command::new(vitro_bin())
+        .args(["add", "remote_math", "--url", &remote_url])
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro add --url");
+    assert!(
+        add_url.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_url.stderr)
+    );
+
+    let reg_url = format!("file://{}", reg_dir.to_string_lossy());
+    let add_reg = Command::new(vitro_bin())
+        .args(["add", "reg_util", "--registry", &reg_url, "--version", "0.1.0"])
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro add --registry");
+    assert!(
+        add_reg.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_reg.stderr)
+    );
+
+    let http_url = format!("http://127.0.0.1:{port}/reg_util-0.1.0.tar.gz");
+    let add_http = Command::new(vitro_bin())
+        .args(["add", "http_util", "--url", &http_url])
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro add --url http://");
+    assert!(
+        add_http.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&add_http.stderr)
+    );
+    http_thread.join().expect("mock http thread finished");
+
+    let app_toml = fs::read_to_string(app_dir.join("vitro.toml")).unwrap();
+    assert!(app_toml.contains("url = \"file://"), "{app_toml}");
+    assert!(app_toml.contains("registry = \"file://"), "{app_toml}");
+    assert!(app_toml.contains("sha256 = \"sha256:"), "{app_toml}");
+    let app_lock = fs::read_to_string(app_dir.join("vitro.lock")).unwrap();
+    assert!(app_lock.contains("checksum = \"sha256:"), "{app_lock}");
+    assert!(cache_dir.join("registry").is_dir());
+
+    // 5. Delete ALL origin sources (remote_pkg & reg_dir) — HTTP server is already closed!
+    fs::remove_dir_all(&remote_pkg).unwrap();
+    fs::remove_dir_all(&reg_dir).unwrap();
+
+    // Offline cache hit must check, run, and build cleanly!
+    let check_cached = Command::new(vitro_bin())
+        .arg("check")
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro check from registry cache");
+    assert!(
+        check_cached.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&check_cached.stderr)
+    );
+
+    let run_cached = Command::new(vitro_bin())
+        .arg("run")
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro run from registry cache");
+    assert!(
+        run_cached.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&run_cached.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_cached.stdout).contains("sum=25"),
+        "{}",
+        String::from_utf8_lossy(&run_cached.stdout)
+    );
+
+    // 6. Tamper with a cached .vt file -> SHA-256 verification must detect corruption!
+    let mut tampered = false;
+    for entry in fs::read_dir(cache_dir.join("registry")).unwrap() {
+        let p = entry.unwrap().path().join("pkg").join("src").join("lib.vt");
+        if p.is_file() {
+            fs::write(&p, "module tampered\n").unwrap();
+            tampered = true;
+            break;
+        }
+    }
+    assert!(tampered, "expected cached lib.vt file");
+    let check_tampered = Command::new(vitro_bin())
+        .arg("check")
+        .env("VITRO_CACHE_DIR", &cache_dir)
+        .current_dir(&app_dir)
+        .output()
+        .expect("vitro check after cache tampering");
+    assert_eq!(check_tampered.status.code(), Some(1));
+    let tamper_out = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&check_tampered.stdout),
+        String::from_utf8_lossy(&check_tampered.stderr)
+    );
+    assert!(
+        tamper_out.contains("SHA-256 verification failed")
+            || tamper_out.contains("integrity mismatch"),
+        "{tamper_out}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn cli_flagship_examples_mini_redis_and_k8s_reconciler_e2e() {
+    let dir = unique_temp_dir("flagship_examples");
+    let examples_dir = repo_root().join("examples");
+
+    for name in ["mini_redis.vt", "k8s_reconciler.vt"] {
+        let repo_file = examples_dir.join(name);
+        let work_file = dir.join(name);
+        fs::copy(&repo_file, &work_file).unwrap();
+
+        let fmt_chk = Command::new(vitro_bin())
+            .args(["fmt", "--check"])
+            .arg(&repo_file)
+            .output()
+            .expect("fmt --check flagship example");
+        assert!(
+            fmt_chk.status.success(),
+            "{name} fmt --check: {}",
+            String::from_utf8_lossy(&fmt_chk.stdout)
+        );
+
+        let chk1 = Command::new(vitro_bin())
+            .args(["check", "--cache", "--json"])
+            .arg(&work_file)
+            .output()
+            .expect("check --cache 1");
+        assert!(chk1.status.success());
+        assert!(String::from_utf8_lossy(&chk1.stdout).contains("\"cached\": false"));
+
+        let chk2 = Command::new(vitro_bin())
+            .args(["check", "--cache", "--json"])
+            .arg(&work_file)
+            .output()
+            .expect("check --cache 2");
+        assert!(chk2.status.success());
+        assert!(String::from_utf8_lossy(&chk2.stdout).contains("\"cached\": true"));
+
+        let audit = Command::new(vitro_bin())
+            .args(["audit", "--json"])
+            .arg(&work_file)
+            .output()
+            .expect("audit --json");
+        assert!(audit.status.success());
+        let audit_out = String::from_utf8_lossy(&audit.stdout);
+        assert!(audit_out.contains("\"privileged_effects\":"), "{audit_out}");
+
+        let test = Command::new(vitro_bin())
+            .args(["test", "--json"])
+            .arg(&work_file)
+            .output()
+            .expect("test --json");
+        assert!(
+            test.status.success(),
+            "{name} test stderr: {}\nstdout: {}",
+            String::from_utf8_lossy(&test.stderr),
+            String::from_utf8_lossy(&test.stdout)
+        );
+        assert!(String::from_utf8_lossy(&test.stdout).contains("\"failed\": 0"));
+
+        let prof_json = Command::new(vitro_bin())
+            .args(["profile", "--json"])
+            .arg(&work_file)
+            .output()
+            .expect("profile --json");
+        assert!(prof_json.status.success());
+        assert!(String::from_utf8_lossy(&prof_json.stdout).contains("\"ok\": true"));
+
+        let prof_fg = Command::new(vitro_bin())
+            .args(["profile", "--flamegraph"])
+            .arg(&work_file)
+            .output()
+            .expect("profile --flamegraph");
+        assert!(prof_fg.status.success());
+        assert!(!String::from_utf8_lossy(&prof_fg.stdout).trim().is_empty());
+
+        let native_bin = dir.join(format!("{}_bin", name.trim_end_matches(".vt")));
+        let b1 = Command::new(vitro_bin())
+            .args(["build", "--backend", "native", "-o"])
+            .arg(&native_bin)
+            .arg(&work_file)
+            .current_dir(&dir)
+            .output()
+            .expect("native build 1");
+        assert!(
+            b1.status.success(),
+            "{name} build1 stderr: {}",
+            String::from_utf8_lossy(&b1.stderr)
+        );
+        let b2 = Command::new(vitro_bin())
+            .args(["build", "--backend", "native", "-o"])
+            .arg(&native_bin)
+            .arg(&work_file)
+            .current_dir(&dir)
+            .output()
+            .expect("native build 2");
+        assert!(b2.status.success());
+        assert!(
+            String::from_utf8_lossy(&b2.stdout).contains("cached)"),
+            "{}",
+            String::from_utf8_lossy(&b2.stdout)
+        );
+
+        let exec = Command::new(&native_bin).output().expect("exec native binary");
+        assert!(
+            exec.status.success(),
+            "{name} native stderr: {}",
+            String::from_utf8_lossy(&exec.stderr)
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_debug_dap_stdio_full_handshake_e2e() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    use vitro_vm::json::{JsonValue, parse_json};
+
+    fn frame(body: &str) -> String {
+        format!("Content-Length: {}\r\n\r\n{body}", body.len())
+    }
+
+    fn read_msg(reader: &mut BufReader<std::process::ChildStdout>) -> JsonValue {
+        let mut len: Option<usize> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).expect("read DAP header");
+            assert!(n > 0, "unexpected EOF reading DAP header");
+            let trimmed = line.trim_end_matches(['\r', '\n']);
+            if trimmed.is_empty() {
+                break;
+            }
+            if let Some((k, v)) = trimmed.split_once(':')
+                && k.trim().eq_ignore_ascii_case("content-length")
+            {
+                len = Some(v.trim().parse().expect("parse Content-Length"));
+            }
+        }
+        let n = len.expect("Content-Length header present");
+        let mut buf = vec![0u8; n];
+        reader.read_exact(&mut buf).expect("read DAP body");
+        let text = String::from_utf8(buf).expect("utf8 DAP body");
+        parse_json(&text).expect("parse DAP JSON")
+    }
+
+    fn read_until_event(
+        reader: &mut BufReader<std::process::ChildStdout>,
+        event_name: &str,
+    ) -> (Vec<JsonValue>, JsonValue) {
+        let mut collected = Vec::new();
+        for _ in 0..32 {
+            let msg = read_msg(reader);
+            let ev = msg.get("event").and_then(JsonValue::as_str);
+            if msg.get("type").and_then(JsonValue::as_str) == Some("event") {
+                if ev == Some(event_name) {
+                    return (collected, msg);
+                }
+                if ev == Some("terminated") && event_name != "terminated" {
+                    panic!(
+                        "program terminated before DAP event `{event_name}`; saw: {collected:?}, terminated={msg:?}"
+                    );
+                }
+            }
+            collected.push(msg);
+        }
+        panic!("did not observe DAP event `{event_name}`; saw: {collected:?}");
+    }
+
+    let gateway = repo_root().join("examples").join("cloud_gateway.vt");
+    let gateway_json = gateway
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+
+    let mut child = Command::new(vitro_bin())
+        .args(["debug", "--dap"])
+        .arg(&gateway)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn vitro debug --dap");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. initialize -> response + initialized event
+    stdin
+        .write_all(
+            frame(r#"{"seq":1,"type":"request","command":"initialize","arguments":{"adapterID":"vitro","linesStartAt1":true,"columnsStartAt1":true}}"#)
+                .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    let init_resp = read_msg(&mut reader);
+    assert_eq!(init_resp.get("command").and_then(JsonValue::as_str), Some("initialize"));
+    assert_eq!(init_resp.get("success").and_then(JsonValue::as_bool), Some(true));
+    assert_eq!(
+        init_resp
+            .get("body")
+            .and_then(|b| b.get("supportsConfigurationDoneRequest"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+    let init_evt = read_msg(&mut reader);
+    assert_eq!(init_evt.get("event").and_then(JsonValue::as_str), Some("initialized"));
+
+    // 2. launch (using default CLI path or explicit program)
+    stdin
+        .write_all(
+            frame(&format!(
+                r#"{{"seq":2,"type":"request","command":"launch","arguments":{{"program":"{gateway_json}","stopOnEntry":false}}}}"#
+            ))
+            .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    let launch_resp = read_msg(&mut reader);
+    assert_eq!(
+        launch_resp.get("success").and_then(JsonValue::as_bool),
+        Some(true),
+        "launch failed: {launch_resp:?}"
+    );
+
+    // 3. setBreakpoints on line 243 (`let tenant = "tenant-prod-01"`)
+    stdin
+        .write_all(
+            frame(&format!(
+                r#"{{"seq":3,"type":"request","command":"setBreakpoints","arguments":{{"source":{{"path":"{gateway_json}"}},"breakpoints":[{{"line":243}}]}}}}"#
+            ))
+            .as_bytes(),
+        )
+        .unwrap();
+    stdin.flush().unwrap();
+    let bp_resp = read_msg(&mut reader);
+    assert_eq!(bp_resp.get("command").and_then(JsonValue::as_str), Some("setBreakpoints"));
+    assert_eq!(
+        bp_resp
+            .get("body")
+            .and_then(|b| b.get("breakpoints"))
+            .and_then(JsonValue::as_array)
+            .and_then(|a| a.first())
+            .and_then(|bp| bp.get("verified"))
+            .and_then(JsonValue::as_bool),
+        Some(true)
+    );
+
+    // 4. configurationDone -> response + stopped event (breakpoint)
+    stdin
+        .write_all(frame(r#"{"seq":4,"type":"request","command":"configurationDone","arguments":{}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let cfg_resp = read_msg(&mut reader);
+    assert_eq!(cfg_resp.get("command").and_then(JsonValue::as_str), Some("configurationDone"));
+    assert_eq!(cfg_resp.get("success").and_then(JsonValue::as_bool), Some(true));
+    let (_pre_stop, stopped_evt) = read_until_event(&mut reader, "stopped");
+    assert_eq!(
+        stopped_evt
+            .get("body")
+            .and_then(|b| b.get("reason"))
+            .and_then(JsonValue::as_str),
+        Some("breakpoint")
+    );
+
+    // 5. threads -> stackTrace -> scopes -> variables
+    stdin
+        .write_all(frame(r#"{"seq":5,"type":"request","command":"threads","arguments":{}}"#).as_bytes())
+        .unwrap();
+    stdin
+        .write_all(frame(r#"{"seq":6,"type":"request","command":"stackTrace","arguments":{"threadId":1}}"#).as_bytes())
+        .unwrap();
+    stdin
+        .write_all(frame(r#"{"seq":7,"type":"request","command":"scopes","arguments":{"frameId":0}}"#).as_bytes())
+        .unwrap();
+    stdin
+        .write_all(frame(r#"{"seq":8,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+
+    let threads_resp = read_msg(&mut reader);
+    assert_eq!(threads_resp.get("command").and_then(JsonValue::as_str), Some("threads"));
+    let stack_resp = read_msg(&mut reader);
+    let top_frame = stack_resp
+        .get("body")
+        .and_then(|b| b.get("stackFrames"))
+        .and_then(JsonValue::as_array)
+        .and_then(|a| a.first())
+        .expect("top stack frame");
+    assert_eq!(top_frame.get("name").and_then(JsonValue::as_str), Some("main"));
+    assert_eq!(top_frame.get("line").and_then(JsonValue::as_i64), Some(243));
+    let scopes_resp = read_msg(&mut reader);
+    assert!(
+        scopes_resp
+            .get("body")
+            .and_then(|b| b.get("scopes"))
+            .and_then(JsonValue::as_array)
+            .is_some_and(|s| !s.is_empty())
+    );
+    let vars_resp = read_msg(&mut reader);
+    let vars = vars_resp
+        .get("body")
+        .and_then(|b| b.get("variables"))
+        .and_then(JsonValue::as_array)
+        .expect("variables array");
+    assert!(
+        vars.iter().any(|v| {
+            v.get("name").and_then(JsonValue::as_str) == Some("route")
+                && v.get("value").and_then(JsonValue::as_str) == Some("\"/v2/ingest/otel-metrics\"")
+        }),
+        "expected `route` local in variables: {vars:?}"
+    );
+
+    // 6. next -> stopped (step) at line 231, inspect variables again (`tenant` now bound)
+    stdin
+        .write_all(frame(r#"{"seq":9,"type":"request","command":"next","arguments":{"threadId":1}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let next_resp = read_msg(&mut reader);
+    assert_eq!(next_resp.get("command").and_then(JsonValue::as_str), Some("next"));
+    assert_eq!(next_resp.get("success").and_then(JsonValue::as_bool), Some(true));
+    let (_pre_step, step_evt) = read_until_event(&mut reader, "stopped");
+    assert_eq!(
+        step_evt
+            .get("body")
+            .and_then(|b| b.get("reason"))
+            .and_then(JsonValue::as_str),
+        Some("step")
+    );
+
+    stdin
+        .write_all(frame(r#"{"seq":10,"type":"request","command":"variables","arguments":{"variablesReference":1}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let vars2 = read_msg(&mut reader);
+    let vars2_arr = vars2
+        .get("body")
+        .and_then(|b| b.get("variables"))
+        .and_then(JsonValue::as_array)
+        .expect("variables2 array");
+    assert!(
+        vars2_arr.iter().any(|v| {
+            v.get("name").and_then(JsonValue::as_str) == Some("tenant")
+                && v.get("value").and_then(JsonValue::as_str) == Some("\"tenant-prod-01\"")
+        }),
+        "expected `tenant` local after step: {vars2_arr:?}"
+    );
+
+    // 7. continue -> output + terminated -> disconnect
+    stdin
+        .write_all(frame(r#"{"seq":11,"type":"request","command":"continue","arguments":{"threadId":1}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let cont_resp = read_msg(&mut reader);
+    assert_eq!(cont_resp.get("command").and_then(JsonValue::as_str), Some("continue"));
+    assert_eq!(cont_resp.get("success").and_then(JsonValue::as_bool), Some(true));
+    let (pre_term, term_evt) = read_until_event(&mut reader, "terminated");
+    assert_eq!(term_evt.get("event").and_then(JsonValue::as_str), Some("terminated"));
+    assert!(
+        pre_term.iter().any(|m| {
+            m.get("event").and_then(JsonValue::as_str) == Some("output")
+                && m.get("body")
+                    .and_then(|b| b.get("output"))
+                    .and_then(JsonValue::as_str)
+                    .is_some_and(|s| s.contains("cloud_gateway addr="))
+        }),
+        "expected stdout output event before terminated: {pre_term:?}"
+    );
+
+    stdin
+        .write_all(frame(r#"{"seq":12,"type":"request","command":"disconnect","arguments":{}}"#).as_bytes())
+        .unwrap();
+    stdin.flush().unwrap();
+    let disc_resp = read_msg(&mut reader);
+    assert_eq!(disc_resp.get("command").and_then(JsonValue::as_str), Some("disconnect"));
+    assert_eq!(disc_resp.get("success").and_then(JsonValue::as_bool), Some(true));
+    drop(stdin);
+
+    let status = child.wait().expect("wait vitro debug --dap");
+    assert!(status.success(), "vitro debug --dap exit status: {status}");
+}
+
+#[test]
+fn cli_cloud_gateway_e2e_and_prelude_cached_native_rebuild() {
+    let dir = unique_temp_dir("cloud_gateway_e2e");
+    let src_gateway = repo_root().join("examples").join("cloud_gateway.vt");
+    let work_gateway = dir.join("cloud_gateway.vt");
+    fs::copy(&src_gateway, &work_gateway).unwrap();
+
+    // 1. check --cache (miss -> hit)
+    let chk1 = Command::new(vitro_bin())
+        .args(["check", "--cache"])
+        .arg(&work_gateway)
+        .output()
+        .expect("check --cache 1");
+    assert!(chk1.status.success(), "{}", String::from_utf8_lossy(&chk1.stderr));
+    assert!(
+        String::from_utf8_lossy(&chk1.stdout).contains("(cache: miss)"),
+        "{}",
+        String::from_utf8_lossy(&chk1.stdout)
+    );
+
+    let chk2 = Command::new(vitro_bin())
+        .args(["check", "--cache"])
+        .arg(&work_gateway)
+        .output()
+        .expect("check --cache 2");
+    assert!(chk2.status.success());
+    assert!(
+        String::from_utf8_lossy(&chk2.stdout).contains("(cache: hit)"),
+        "{}",
+        String::from_utf8_lossy(&chk2.stdout)
+    );
+
+    // 2. test --json
+    let tst = Command::new(vitro_bin())
+        .args(["test", "--json"])
+        .arg(&work_gateway)
+        .output()
+        .expect("test --json");
+    assert!(tst.status.success(), "{}", String::from_utf8_lossy(&tst.stderr));
+    let tst_out = String::from_utf8_lossy(&tst.stdout);
+    assert!(tst_out.contains("\"passed\": 4"), "{tst_out}");
+    assert!(tst_out.contains("\"failed\": 0"), "{tst_out}");
+
+    // 3. audit --json
+    let aud = Command::new(vitro_bin())
+        .args(["audit", "--json"])
+        .arg(&work_gateway)
+        .output()
+        .expect("audit --json");
+    assert!(aud.status.success());
+    let aud_out = String::from_utf8_lossy(&aud.stdout);
+    assert!(aud_out.contains("\"privileged_count\": 3"), "{aud_out}");
+    assert!(aud_out.contains("\"net.tcp\""), "{aud_out}");
+    assert!(aud_out.contains("\"obs.trace\""), "{aud_out}");
+    assert!(aud_out.contains("\"sys.random\""), "{aud_out}");
+
+    // 4. profile --json
+    let prof = Command::new(vitro_bin())
+        .args(["profile", "--json"])
+        .arg(&work_gateway)
+        .output()
+        .expect("profile --json");
+    assert!(prof.status.success(), "{}", String::from_utf8_lossy(&prof.stderr));
+    let prof_out = String::from_utf8_lossy(&prof.stdout);
+    assert!(prof_out.contains("\"ok\": true"), "{prof_out}");
+
+    // 5. build --backend native (cold prelude) + execute native binary
+    let gw_bin = dir.join("cloud_gateway_native");
+    let b1 = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&gw_bin)
+        .arg(&work_gateway)
+        .current_dir(&dir)
+        .output()
+        .expect("native build 1");
+    assert!(b1.status.success(), "{}", String::from_utf8_lossy(&b1.stderr));
+    let b1_out = String::from_utf8_lossy(&b1.stdout);
+    assert!(b1_out.contains("native)"), "unexpected b1 output: {b1_out}");
+
+    let gw_exec = Command::new(&gw_bin).output().expect("exec cloud_gateway_native");
+    assert!(
+        gw_exec.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&gw_exec.stderr)
+    );
+    let gw_stdout = String::from_utf8_lossy(&gw_exec.stdout);
+    assert!(gw_stdout.contains("cloud_gateway addr="), "{gw_stdout}");
+    assert!(gw_stdout.contains("jwt_ok=true aead_ok=true"), "{gw_stdout}");
+    assert!(gw_stdout.contains("otel_ok=true"), "{gw_stdout}");
+
+    // 6. Build a DIFFERENT .vt file in the same working dir -> `prelude cached` hit!
+    let other_vt = dir.join("second_app.vt");
+    fs::write(
+        &other_vt,
+        "module demo::second\n\nfn main() -> Unit effects [io.write] {\n  io.println(\"prelude-hit=\" + to_string(compress.crc32(Bytes::from_string(\"vitro\"))))\n}\n",
+    )
+    .unwrap();
+    let other_bin = dir.join("second_app_native");
+    let b_other = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&other_bin)
+        .arg(&other_vt)
+        .current_dir(&dir)
+        .output()
+        .expect("native build second_app");
+    assert!(
+        b_other.status.success(),
+        "{}",
+        String::from_utf8_lossy(&b_other.stderr)
+    );
+    let b_other_out = String::from_utf8_lossy(&b_other.stdout);
+    assert!(
+        b_other_out.contains("native, prelude cached)"),
+        "expected `, prelude cached)` for distinct program in same workspace: {b_other_out}"
+    );
+    let other_exec = Command::new(&other_bin).output().expect("exec second_app");
+    assert!(other_exec.status.success());
+    assert!(String::from_utf8_lossy(&other_exec.stdout).contains("prelude-hit="));
+
+    // 7. Rebuild cloud_gateway.vt -> full binary `cached` hit!
+    let b2 = Command::new(vitro_bin())
+        .args(["build", "--backend", "native", "-o"])
+        .arg(&gw_bin)
+        .arg(&work_gateway)
+        .current_dir(&dir)
+        .output()
+        .expect("native build 2");
+    assert!(b2.status.success());
+    let b2_out = String::from_utf8_lossy(&b2.stdout);
+    assert!(b2_out.contains("native, cached)"), "expected cached build2: {b2_out}");
+
     let _ = fs::remove_dir_all(&dir);
 }

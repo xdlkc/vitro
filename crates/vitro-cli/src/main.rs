@@ -1,3 +1,4 @@
+mod dap;
 mod doc;
 mod lsp;
 mod pkg;
@@ -5,19 +6,24 @@ mod pkg;
 use std::collections::HashSet;
 use std::env;
 use std::fs;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use vitro_check::{
-    CheckReport, Diagnostic, LoadedProgram, Severity, check_program, load_program, query_impact,
-    query_module,
+    CheckReport, Diagnostic, LoadedProgram, Severity, audit_program_effects, check_program,
+    check_program_cached, query_impact, query_module,
 };
 use vitro_codegen::{build_native_binary, build_program_binary, emit_program_rust, emit_rust};
-use vitro_edit::{add_enum_variant, apply_add_effect, format_source, replace_fn_body};
+use vitro_edit::{
+    EditResult, add_enum_variant, apply_add_effect, apply_batch_edits, format_source,
+    parse_batch_ops_json, replace_fn_body,
+};
 use vitro_syntax::{Item, parse_module};
 use vitro_vm::{
     TraceDocument, Value, build_bundle_executable, exec_bundle_file, replay_program_trace,
-    run_program_main_with_args, run_program_tests,
+    run_program_main_with_args, run_program_profiled, run_program_profiled_with_args,
+    run_program_tests,
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -61,6 +67,8 @@ fn main() -> ExitCode {
         "add" => pkg::run_cmd_add(&args[1..]),
         "remove" => pkg::run_cmd_remove(&args[1..]),
         "check" => run_check(&args[1..]),
+        "audit" => run_cmd_audit(&args[1..]),
+        "profile" => run_cmd_profile(&args[1..]),
         "build" => run_cmd_build(&args[1..]),
         "run" => run_cmd_run(&args[1..]),
         "test" => run_cmd_test(&args[1..]),
@@ -75,6 +83,7 @@ fn main() -> ExitCode {
         "install" => run_cmd_install(&args[1..]),
         "uninstall" => run_cmd_uninstall(&args[1..]),
         "lsp" => lsp::run_cmd_lsp(&args[1..]),
+        "debug" => dap::run_cmd_debug(&args[1..]),
         "__exec" => run_cmd_exec_bundle(&args[1..]),
         other => {
             eprintln!("error: unknown subcommand `{other}`");
@@ -92,16 +101,18 @@ vitro {VERSION} — Vitro compiler, sandbox VM, bundle & AOT builder, and agent 
 USAGE:
   vitro new <dir>
   vitro init [dir]
-  vitro add <name> --path <dir>
+  vitro add <name> (--path <dir> | --url <url> | --registry <url> [--version <ver>]) [--sha256 <hash>]
   vitro remove <name>
-  vitro check [--json] [path...]
+  vitro check [--json] [--cache] [path...]
+  vitro audit [--json] [path]
+  vitro profile [--json] [--flamegraph] [path] [-- <args...>]
   vitro build [--release] [--backend bundle|native] [--emit-rust] [-o <output>] [path]
   vitro run [--release] [--json] [path] [-- <args...>]
   vitro test [--json] [--trace-dir <dir>] [path...]
   vitro replay [--json] [--source <path>] <trace.json>
   vitro fmt [--check] [path...]
   vitro query [--json] [--impact] [path] [symbol]
-  vitro edit [--json] <add-effect|replace-fn|add-variant> [--dry-run] <file.vt> <target> <value>
+  vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] <add-effect|replace-fn|add-variant|batch> ...
   vitro doc [-o <dir>] [path]
   vitro tree [--json] [path]
   vitro metadata [--json] [path]
@@ -109,48 +120,72 @@ USAGE:
   vitro install [--backend bundle|native] [--root <dir>] [path]
   vitro uninstall [--root <dir>] <name>
   vitro lsp [--stdio]
+  vitro debug --dap [path]
   vitro --help | --version
 
 SUBCOMMANDS:
   new        Scaffold a runnable multi-file Vitro project (`vitro.toml` + `src/`)
   init       Initialize a Vitro project in an existing directory
-  add        Add a local path dependency to `vitro.toml` and update `vitro.lock`
+  add        Add a path, URL, or registry dependency to `vitro.toml` and update `vitro.lock`
   remove     Remove a dependency from `vitro.toml` and update `vitro.lock`
   check      Type, effect, and exhaustiveness check .vt files, projects, or directories
+  audit      Audit functions directly or transitively touching privileged effects
+  profile    Execute `fn main()` under the VM profiler (table, JSON, or flamegraph)
   build      Build a Vitro project or .vt file to a bundle or native AOT executable
   run        Typecheck and execute `fn main()` inside the deterministic VM
   test       Run unit tests and seeded contract property tests across .vt files or projects
   replay     Deterministically replay a recorded capability trace JSON
   fmt        Format .vt files into canonical syntax (or check formatting)
   query      Inspect module symbols, signatures, effects, contracts, and impact
-  edit       Perform AST-backed semantic edits (`add-effect`, `replace-fn`, `add-variant`)
+  edit       Perform AST-backed semantic edits (`add-effect`, `replace-fn`, `add-variant`, `batch`)
   doc        Generate Markdown API reference docs for public items
   tree       Display dependency and module import tree
   metadata   Print package, dependency, resolved module, and entry metadata
   clean      Remove the `target/` build directory
   install    Build and install executable into `<root>/bin/<name>` (default `$HOME/.vitro`)
   uninstall  Remove an installed binary from `<root>/bin/<name>`
-  lsp        Start a Language Server Protocol (LSP) server over stdio"
+  lsp        Start a Language Server Protocol (LSP) server over stdio
+  debug      Start a Debug Adapter Protocol (DAP) server over stdio"
     );
 }
 
 fn run_check(args: &[String]) -> ExitCode {
     let mut json = false;
+    let mut use_cache = false;
+    let mut cache_dir_override: Option<PathBuf> = None;
     let mut inputs = Vec::new();
 
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            "-h" | "--help" => {
-                println!("USAGE: vitro check [--json] [path...]");
-                return ExitCode::SUCCESS;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--cache-dir=") {
+            use_cache = true;
+            cache_dir_override = Some(PathBuf::from(val));
+        } else {
+            match arg {
+                "--json" => json = true,
+                "--cache" => use_cache = true,
+                "--cache-dir" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--cache-dir` requires a directory path");
+                        return ExitCode::from(2);
+                    }
+                    use_cache = true;
+                    cache_dir_override = Some(PathBuf::from(&args[i]));
+                }
+                "-h" | "--help" => {
+                    println!("USAGE: vitro check [--json] [--cache] [--cache-dir <dir>] [path...]");
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro check`");
+                    return ExitCode::from(2);
+                }
+                path => inputs.push(PathBuf::from(path)),
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro check`");
-                return ExitCode::from(2);
-            }
-            path => inputs.push(PathBuf::from(path)),
         }
+        i += 1;
     }
 
     if inputs.is_empty() {
@@ -168,6 +203,8 @@ fn run_check(args: &[String]) -> ExitCode {
     let mut total_files = 0usize;
     let mut all_diagnostics = Vec::new();
     let mut covered_files: HashSet<PathBuf> = HashSet::new();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
 
     for target in targets {
         let target_path = target.path().to_path_buf();
@@ -177,7 +214,7 @@ fn run_check(args: &[String]) -> ExitCode {
             continue;
         }
 
-        match load_program(&target_path) {
+        match pkg::load_program_resolved(&target_path) {
             Ok(program) => {
                 let mut any_new = false;
                 for m in &program.modules {
@@ -188,13 +225,29 @@ fn run_check(args: &[String]) -> ExitCode {
                 if !any_new && matches!(target.kind(), TargetKind::StandaloneFile) {
                     continue;
                 }
-                let report = check_program(&program);
+                let report = if use_cache {
+                    let cdir = cache_dir_override
+                        .clone()
+                        .unwrap_or_else(|| program.root_dir.join(".vitro-cache"));
+                    let cached = check_program_cached(&program, &cdir);
+                    if cached.cache_hit {
+                        cache_hits += 1;
+                    } else {
+                        cache_misses += 1;
+                    }
+                    cached.report
+                } else {
+                    check_program(&program)
+                };
                 total_files += report.files_checked;
                 all_diagnostics.extend(report.diagnostics);
             }
             Err(diags) => {
                 covered_files.insert(canonical_or_raw(&target_path));
                 total_files += 1;
+                if use_cache {
+                    cache_misses += 1;
+                }
                 all_diagnostics.extend(diags);
             }
         }
@@ -205,7 +258,33 @@ fn run_check(args: &[String]) -> ExitCode {
         diagnostics: all_diagnostics,
     };
 
-    if json {
+    if use_cache {
+        let all_cached = cache_hits > 0 && cache_misses == 0;
+        if json {
+            let base = report.to_json();
+            let injected = base.replacen(
+                "\n  \"diagnostics\": [",
+                &format!(
+                    "\n  \"cached\": {all_cached},\n  \"cache_hits\": {cache_hits},\n  \"cache_misses\": {cache_misses},\n  \"diagnostics\": ["
+                ),
+                1,
+            );
+            println!("{injected}");
+        } else {
+            let status = if all_cached {
+                "cache: hit".to_string()
+            } else if cache_hits == 0 {
+                "cache: miss".to_string()
+            } else {
+                format!("cache: {cache_hits} hit, {cache_misses} miss")
+            };
+            if report.diagnostics.is_empty() {
+                println!("{} ({status})", report.to_human());
+            } else {
+                println!("{}\nCache: {status}", report.to_human());
+            }
+        }
+    } else if json {
         println!("{}", report.to_json());
     } else {
         println!("{}", report.to_human());
@@ -215,6 +294,121 @@ fn run_check(args: &[String]) -> ExitCode {
         ExitCode::SUCCESS
     } else {
         ExitCode::from(1)
+    }
+}
+
+fn run_cmd_audit(args: &[String]) -> ExitCode {
+    let mut json = false;
+    let mut positional = Vec::new();
+
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "-h" | "--help" => {
+                println!("USAGE: vitro audit [--json] [path]");
+                return ExitCode::SUCCESS;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{flag}` for `vitro audit`");
+                return ExitCode::from(2);
+            }
+            val => positional.push(val),
+        }
+    }
+
+    if positional.len() > 1 {
+        eprintln!("error: `vitro audit` expects at most one `<path>`");
+        return ExitCode::from(2);
+    }
+
+    let target_path = positional.first().copied().unwrap_or(".");
+    let program = match load_program_for_cmd(target_path, json) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+
+    let report = audit_program_effects(&program);
+    if json {
+        println!("{}", report.to_json());
+    } else {
+        println!("{}", report.to_human());
+    }
+    ExitCode::SUCCESS
+}
+
+fn run_cmd_profile(args: &[String]) -> ExitCode {
+    let (cli_args, prog_args) = match args.iter().position(|a| a == "--") {
+        Some(idx) => (&args[..idx], Some(args[idx + 1..].to_vec())),
+        None => (args, None),
+    };
+
+    let mut json = false;
+    let mut flamegraph = false;
+    let mut positional = Vec::new();
+
+    for arg in cli_args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--flamegraph" => flamegraph = true,
+            "-h" | "--help" => {
+                println!("USAGE: vitro profile [--json] [--flamegraph] [path] [-- <args...>]");
+                return ExitCode::SUCCESS;
+            }
+            flag if flag.starts_with('-') => {
+                eprintln!("error: unknown flag `{flag}` for `vitro profile`");
+                return ExitCode::from(2);
+            }
+            val => positional.push(val),
+        }
+    }
+
+    if json && flamegraph {
+        eprintln!("error: `--json` and `--flamegraph` cannot be combined for `vitro profile`");
+        return ExitCode::from(2);
+    }
+    if positional.len() > 1 {
+        eprintln!("error: `vitro profile` expects at most one `<path>`");
+        return ExitCode::from(2);
+    }
+
+    let target_path = positional.first().copied().unwrap_or(".");
+    let program = match load_program_for_cmd(target_path, json) {
+        Ok(p) => p,
+        Err(code) => return code,
+    };
+
+    if let Err(code) = static_check_program(&program, json) {
+        return code;
+    }
+
+    let res = match prog_args {
+        Some(a) => run_program_profiled_with_args(&program, Some(a)),
+        None => run_program_profiled(&program),
+    };
+
+    match res {
+        Ok(report) => {
+            if json {
+                println!("{}", report.to_json());
+            } else if flamegraph {
+                print!("{}", report.to_flamegraph());
+            } else {
+                println!("{}", report.to_human());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            if json {
+                println!(
+                    "{{\n  \"schema_version\": \"0.1\",\n  \"ok\": false,\n  \"file\": \"{}\",\n  \"error\": \"{}\"\n}}",
+                    vitro_check::diagnostic::json_escape(target_path),
+                    vitro_check::diagnostic::json_escape(&err.to_string())
+                );
+            } else {
+                eprintln!("runtime error: {err}");
+            }
+            ExitCode::from(1)
+        }
     }
 }
 
@@ -529,7 +723,7 @@ fn run_cmd_test(args: &[String]) -> ExitCode {
             continue;
         }
 
-        match load_program(&target_path) {
+        match pkg::load_program_resolved(&target_path) {
             Ok(program) => {
                 let mut any_new = false;
                 for m in &program.modules {
@@ -688,7 +882,7 @@ fn run_cmd_replay(args: &[String]) -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let program = match load_program(Path::new(&source_path)) {
+    let program = match pkg::load_program_resolved(Path::new(&source_path)) {
         Ok(p) => p,
         Err(diags) => {
             if json {
@@ -874,8 +1068,15 @@ fn build_artifact(
             };
             match res {
                 Ok(report) => {
+                    let cached_note = if report.cached {
+                        ", cached"
+                    } else if report.prelude_cached {
+                        ", prelude cached"
+                    } else {
+                        ""
+                    };
                     println!(
-                        "Built {} ({} bytes Rust, native)",
+                        "Built {} ({} bytes Rust, native{cached_note})",
                         report.output_path.display(),
                         report.emitted_rust_bytes
                     );
@@ -997,85 +1198,193 @@ fn run_cmd_fmt(args: &[String]) -> ExitCode {
 fn run_cmd_edit(args: &[String]) -> ExitCode {
     let mut json = false;
     let mut dry_run = false;
+    let mut include_source = false;
+    let mut strict_exit = false;
+    let mut ops_inline: Option<String> = None;
+    let mut ops_file: Option<String> = None;
     let mut positional = Vec::new();
 
-    for arg in args {
-        match arg.as_str() {
-            "--json" => json = true,
-            "--dry-run" => dry_run = true,
-            "-h" | "--help" => {
-                println!(
-                    "\
+    let mut i = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if let Some(val) = arg.strip_prefix("--ops=") {
+            ops_inline = Some(val.to_string());
+        } else if let Some(val) = arg.strip_prefix("--ops-file=") {
+            ops_file = Some(val.to_string());
+        } else {
+            match arg {
+                "--json" => json = true,
+                "--dry-run" => dry_run = true,
+                "--include-source" => include_source = true,
+                "--strict-exit" => strict_exit = true,
+                "--ops" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--ops` requires a JSON string argument");
+                        return ExitCode::from(2);
+                    }
+                    ops_inline = Some(args[i].clone());
+                }
+                "--ops-file" => {
+                    i += 1;
+                    if i >= args.len() {
+                        eprintln!("error: `--ops-file` requires a file path or `-`");
+                        return ExitCode::from(2);
+                    }
+                    ops_file = Some(args[i].clone());
+                }
+                "-h" | "--help" => {
+                    println!(
+                        "\
 USAGE:
-  vitro edit [--json] add-effect [--dry-run] <file.vt> <fn_name> <effect>
-  vitro edit [--json] replace-fn [--dry-run] <file.vt> <fn_name> <new_body>
-  vitro edit [--json] add-variant [--dry-run] <file.vt> <enum_name> <variant_decl>"
-                );
-                return ExitCode::SUCCESS;
+  vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] add-effect <file.vt> <fn_name> <effect>
+  vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] replace-fn <file.vt> <fn_name> <new_body>
+  vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] add-variant <file.vt> <enum_name> <variant_decl>
+  vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] batch <file.vt> [--ops <json> | --ops-file <path|->]"
+                    );
+                    return ExitCode::SUCCESS;
+                }
+                flag if flag.starts_with('-') => {
+                    eprintln!("error: unknown flag `{flag}` for `vitro edit`");
+                    return ExitCode::from(2);
+                }
+                val => positional.push(val),
             }
-            flag if flag.starts_with('-') => {
-                eprintln!("error: unknown flag `{flag}` for `vitro edit`");
-                return ExitCode::from(2);
-            }
-            val => positional.push(val),
         }
+        i += 1;
     }
 
     if positional.is_empty() {
         eprintln!(
-            "error: `vitro edit` requires an operation (`add-effect`, `replace-fn`, or `add-variant`)"
+            "error: `vitro edit` requires an operation (`add-effect`, `replace-fn`, `add-variant`, or `batch`)"
         );
+        return ExitCode::from(2);
+    }
+
+    if ops_inline.is_some() && ops_file.is_some() {
+        eprintln!("error: `--ops` and `--ops-file` cannot be passed together");
         return ExitCode::from(2);
     }
 
     let op = positional[0];
     let rest = &positional[1..];
-    if rest.len() != 3 {
-        eprintln!("error: `vitro edit {op}` expects 3 arguments");
-        return ExitCode::from(2);
-    }
 
-    let file_path = rest[0];
-    let target = rest[1];
-    let value = rest[2];
-
-    let source = match fs::read_to_string(file_path) {
-        Ok(s) => s,
-        Err(err) => {
-            eprintln!("error: failed to read `{file_path}`: {err}");
+    let res = if op == "batch" {
+        if rest.len() != 1 {
+            eprintln!("error: `vitro edit batch` expects 1 argument: `<file.vt>`");
             return ExitCode::from(2);
         }
-    };
+        let file_path = rest[0];
+        let raw_ops = if let Some(inline) = ops_inline {
+            inline
+        } else if let Some(path) = ops_file {
+            if path == "-" {
+                let mut buf = String::new();
+                if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                    eprintln!("error: failed to read batch ops from stdin: {err}");
+                    return ExitCode::from(2);
+                }
+                buf
+            } else {
+                match fs::read_to_string(&path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        eprintln!("error: failed to read ops file `{path}`: {err}");
+                        return ExitCode::from(2);
+                    }
+                }
+            }
+        } else {
+            let mut buf = String::new();
+            if let Err(err) = std::io::stdin().read_to_string(&mut buf) {
+                eprintln!("error: failed to read batch ops from stdin: {err}");
+                return ExitCode::from(2);
+            }
+            buf
+        };
 
-    let res = match op {
-        "add-effect" => apply_add_effect(file_path, &source, target, value),
-        "replace-fn" => replace_fn_body(file_path, &source, target, value),
-        "add-variant" => add_enum_variant(file_path, &source, target, value),
-        other => {
-            eprintln!("error: unknown edit operation `{other}`");
+        let ops = match parse_batch_ops_json(&raw_ops) {
+            Ok(parsed) => parsed,
+            Err(msg) => {
+                if json {
+                    let err_res = EditResult {
+                        ok: false,
+                        applied: false,
+                        file: file_path.to_string(),
+                        operation: "batch".to_string(),
+                        formatted_source: None,
+                        diagnostics: Vec::new(),
+                        error: Some(format!("invalid batch JSON: {msg}")),
+                    };
+                    println!("{}", err_res.to_json_with_options(include_source));
+                } else {
+                    eprintln!("error: invalid batch JSON: {msg}");
+                }
+                return ExitCode::from(2);
+            }
+        };
+
+        let source = match fs::read_to_string(file_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: failed to read `{file_path}`: {err}");
+                return ExitCode::from(2);
+            }
+        };
+
+        apply_batch_edits(file_path, &source, &ops)
+    } else {
+        if ops_inline.is_some() || ops_file.is_some() {
+            eprintln!("error: `--ops` and `--ops-file` are only supported for `vitro edit batch`");
             return ExitCode::from(2);
+        }
+        if rest.len() != 3 {
+            eprintln!("error: `vitro edit {op}` expects 3 arguments");
+            return ExitCode::from(2);
+        }
+
+        let file_path = rest[0];
+        let target = rest[1];
+        let value = rest[2];
+
+        let source = match fs::read_to_string(file_path) {
+            Ok(s) => s,
+            Err(err) => {
+                eprintln!("error: failed to read `{file_path}`: {err}");
+                return ExitCode::from(2);
+            }
+        };
+
+        match op {
+            "add-effect" => apply_add_effect(file_path, &source, target, value),
+            "replace-fn" => replace_fn_body(file_path, &source, target, value),
+            "add-variant" => add_enum_variant(file_path, &source, target, value),
+            other => {
+                eprintln!("error: unknown edit operation `{other}`");
+                return ExitCode::from(2);
+            }
         }
     };
 
     if res.applied
         && !dry_run
         && let Some(formatted) = &res.formatted_source
-        && let Err(err) = fs::write(file_path, formatted)
+        && let Err(err) = fs::write(&res.file, formatted)
     {
-        eprintln!("error: failed to write `{file_path}`: {err}");
+        eprintln!("error: failed to write `{}`: {err}", res.file);
         return ExitCode::from(1);
     }
 
     if json {
-        println!("{}", res.to_json());
+        println!("{}", res.to_json_with_options(include_source));
     } else {
         println!("{}", res.to_human());
     }
 
-    if res.ok {
-        ExitCode::SUCCESS
-    } else {
+    if !res.applied || (strict_exit && !res.ok) {
         ExitCode::from(1)
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -1355,7 +1664,7 @@ pub(crate) fn load_program_for_cmd(
         eprintln!("error: path does not exist: `{target_path}`");
         return Err(ExitCode::from(2));
     }
-    match load_program(path) {
+    match pkg::load_program_resolved(path) {
         Ok(p) => Ok(p),
         Err(diags) => {
             let report = CheckReport {

@@ -4,6 +4,10 @@ pub enum Ty {
     Float,
     Bool,
     String,
+    Bytes,
+    ByteBuf,
+    CancelToken,
+    AtomicInt,
     Unit,
     Named(String),
     Applied(String, Vec<Ty>),
@@ -20,6 +24,7 @@ pub enum Ty {
     Task(Box<Ty>),
     Channel(Box<Ty>),
     Future(Box<Ty>),
+    RwCell(Box<Ty>),
     Fn(Vec<Ty>, Box<Ty>),
     Range,
     Unknown,
@@ -32,6 +37,10 @@ impl Ty {
             Ty::Float => "Float".into(),
             Ty::Bool => "Bool".into(),
             Ty::String => "String".into(),
+            Ty::Bytes => "Bytes".into(),
+            Ty::ByteBuf => "ByteBuf".into(),
+            Ty::CancelToken => "CancelToken".into(),
+            Ty::AtomicInt => "AtomicInt".into(),
             Ty::Unit => "Unit".into(),
             Ty::Named(name) => name.clone(),
             Ty::Applied(name, args) => {
@@ -48,6 +57,7 @@ impl Ty {
             Ty::Task(inner) => format!("Task<{}>", inner.display()),
             Ty::Channel(inner) => format!("Channel<{}>", inner.display()),
             Ty::Future(inner) => format!("Future<{}>", inner.display()),
+            Ty::RwCell(inner) => format!("RwCell<{}>", inner.display()),
             Ty::Fn(params, ret) => {
                 let inner: Vec<String> = params.iter().map(Ty::display).collect();
                 format!("Fn({}) -> {}", inner.join(", "), ret.display())
@@ -64,6 +74,10 @@ impl Ty {
             | (Ty::Float, Ty::Float)
             | (Ty::Bool, Ty::Bool)
             | (Ty::String, Ty::String)
+            | (Ty::Bytes, Ty::Bytes)
+            | (Ty::ByteBuf, Ty::ByteBuf)
+            | (Ty::CancelToken, Ty::CancelToken)
+            | (Ty::AtomicInt, Ty::AtomicInt)
             | (Ty::Unit, Ty::Unit) => true,
             (Ty::Named(a), Ty::Named(b)) => a == b,
             (Ty::Applied(a, args1), Ty::Applied(b, args2)) => {
@@ -95,6 +109,7 @@ impl Ty {
             (Ty::Task(a), Ty::Task(b)) => a.is_compatible(b),
             (Ty::Channel(a), Ty::Channel(b)) => a.is_compatible(b),
             (Ty::Future(a), Ty::Future(b)) => a.is_compatible(b),
+            (Ty::RwCell(a), Ty::RwCell(b)) => a.is_compatible(b),
             (Ty::Fn(p1, r1), Ty::Fn(p2, r2)) => {
                 p1.len() == p2.len()
                     && p1.iter().zip(p2.iter()).all(|(a, b)| a.is_compatible(b))

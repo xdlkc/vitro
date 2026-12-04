@@ -240,4 +240,4 @@ vitro build --release --backend native examples/task_hub
 - **显式副作用与契约测试**：把权限边界和业务不变量直接刻在函数签名上，由工具链自动模糊验证；
 - ***In Vitro* 沙箱、轨迹回放与双后端构建**：开发期享受毫秒级确定性沙箱与离线回放，默认用零 `rustc` 的 `--backend bundle` 快速交付，需要极致性能时一键 `--backend native` 编译出零依赖原生机器码。
 
-返回 [书目总览](./README.md) 或深入阅读 [Vitro 0.0.1 语言规范](../spec-v2.md)。
+返回 [书目总览](./README.md) 或深入阅读 [Vitro 0.0.1 语言规范](../architecture/spec-v2.md)。

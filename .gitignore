@@ -15,3 +15,12 @@ dist/
 # Environment
 .env
 .env.*
+
+# Training data & artifacts
+training/data/
+training/data_v2/
+training/output/
+training/vitro_colab_bundle.tar.gz
+training/vitro_colab_v2_bundle.tar.gz
+__pycache__/
+*.pyc

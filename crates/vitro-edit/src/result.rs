@@ -71,6 +71,14 @@ impl EditResult {
     }
 
     pub fn to_json(&self) -> String {
+        self.to_json_with_options(true)
+    }
+
+    pub fn to_json_compact(&self) -> String {
+        self.to_json_with_options(false)
+    }
+
+    pub fn to_json_with_options(&self, include_source: bool) -> String {
         let mut out = String::from("{\n");
         out.push_str("  \"schema_version\": \"0.1\",\n");
         let _ = writeln!(out, "  \"ok\": {},", self.ok);
@@ -79,11 +87,13 @@ impl EditResult {
         let _ = writeln!(out, "  \"operation\": \"{}\",", json_escape(&self.operation));
         let _ = writeln!(out, "  \"error_count\": {},", self.error_count());
         let _ = writeln!(out, "  \"warning_count\": {},", self.warning_count());
-        match &self.formatted_source {
-            Some(src) => {
-                let _ = writeln!(out, "  \"formatted_source\": \"{}\",", json_escape(src));
+        if include_source {
+            match &self.formatted_source {
+                Some(src) => {
+                    let _ = writeln!(out, "  \"formatted_source\": \"{}\",", json_escape(src));
+                }
+                None => out.push_str("  \"formatted_source\": null,\n"),
             }
-            None => out.push_str("  \"formatted_source\": null,\n"),
         }
         out.push_str("  \"diagnostics\": [");
         if !self.diagnostics.is_empty() {

@@ -1,8 +1,12 @@
 pub mod bundle;
 pub mod bytecode;
+pub mod debug;
 pub mod error;
 pub mod fuzz;
 pub mod json;
+pub mod profile;
+pub mod reactor;
+pub mod regex_nfa;
 pub mod report;
 pub mod stdlib;
 pub mod value;
@@ -10,6 +14,7 @@ pub mod vm;
 
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Instant;
 
 pub use vitro_check;
 pub use vitro_syntax;
@@ -20,15 +25,19 @@ use vitro_syntax::{Module, parse_module};
 pub use bundle::{
     BUNDLE_MARKER, BundleBuildReport, build_bundle_executable, exec_bundle_file,
 };
+pub use debug::{
+    DebugAction, DebugEvent, DebugFrame, DebugSession, DebugSnapshot, DebugStopReason, DebugVar,
+};
 pub use error::{RuntimeError, RuntimeErrorKind};
 pub use fuzz::{DEFAULT_FUZZ_ITERATIONS, SplitMix64};
+pub use profile::{FnProfileEntry, ProfileReport};
 pub use report::{
     CapabilityTraceEvent, ReplayReport, RunReport, TestCaseResult, TestKind, TestReport,
     TraceDocument, sanitize_name,
 };
 pub use value::{
-    ChannelHandle, ChannelState, EnumVariantKind, FutureHandle, FutureState, LogEntry, TaskHandle,
-    Value, ValueKey,
+    AtomicIntHandle, CancelTokenHandle, ChannelHandle, ChannelState, EnumVariantKind,
+    FutureHandle, FutureState, LogEntry, RwCellHandle, TaskHandle, Value, ValueKey,
 };
 pub use vm::{Program, Vm};
 
@@ -98,6 +107,84 @@ pub fn run_program_main_with_args(
         stdout,
         logs,
         trace,
+    })
+}
+
+pub fn run_module_profiled(file: &str, module: &Module) -> Result<ProfileReport, RuntimeError> {
+    let program = Arc::new(Program::from_module(file, module));
+    if !program.functions.contains_key("main") {
+        return Err(RuntimeError::new(
+            RuntimeErrorKind::MissingMain,
+            format!("no `fn main()` found in `{file}`"),
+        ));
+    }
+
+    let mut vm = Vm::new_live(Arc::clone(&program)).with_profiler();
+    let start = Instant::now();
+    let raw_return = vm.call_function("main", Vec::new())?;
+    let return_value = match raw_return {
+        Value::Future(fut) => fut.await_val()?,
+        other => other,
+    };
+    let total_ns = start.elapsed().as_nanos() as u64;
+    let (entries, folded_stacks) = vm.take_profile();
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    Ok(ProfileReport {
+        file: file.to_string(),
+        module_name: program.module_name.clone(),
+        return_value,
+        total_ns,
+        entries,
+        folded_stacks,
+        stdout,
+        logs,
+    })
+}
+
+pub fn run_program_profiled(program: &LoadedProgram) -> Result<ProfileReport, RuntimeError> {
+    run_program_profiled_with_args(program, None)
+}
+
+pub fn run_program_profiled_with_args(
+    program: &LoadedProgram,
+    prog_args: Option<Vec<String>>,
+) -> Result<ProfileReport, RuntimeError> {
+    let vm_program = Arc::new(Program::from_loaded_program(program));
+    let entry_idx = vm_program.entry_module_idx;
+    if !vm_program
+        .modules
+        .get(entry_idx)
+        .is_some_and(|m| m.functions.contains_key("main"))
+    {
+        return Err(RuntimeError::new(
+            RuntimeErrorKind::MissingMain,
+            format!("no `fn main()` found in `{}`", vm_program.file),
+        ));
+    }
+
+    let mut vm = Vm::new_live_in_module(Arc::clone(&vm_program), entry_idx)
+        .with_prog_args(prog_args)
+        .with_profiler();
+    let start = Instant::now();
+    let raw_return = vm.invoke_module_fn(entry_idx, "main", Vec::new(), None)?;
+    let return_value = match raw_return {
+        Value::Future(fut) => fut.await_val()?,
+        other => other,
+    };
+    let total_ns = start.elapsed().as_nanos() as u64;
+    let (entries, folded_stacks) = vm.take_profile();
+    let stdout = vm.take_stdout();
+    let logs = vm.take_logs();
+    Ok(ProfileReport {
+        file: vm_program.file.clone(),
+        module_name: vm_program.module_name.clone(),
+        return_value,
+        total_ns,
+        entries,
+        folded_stacks,
+        stdout,
+        logs,
     })
 }
 

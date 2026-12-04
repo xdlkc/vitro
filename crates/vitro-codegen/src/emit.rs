@@ -12,10 +12,13 @@ use vitro_syntax::{
 
 use crate::CodegenError;
 use crate::prelude::{
-    BUILTIN_CAP_ASYNC_IO_BODY, BUILTIN_CAP_ENV_BODY, BUILTIN_CAP_FS_BODY, BUILTIN_CAP_HASH_BODY,
-    BUILTIN_CAP_HTTP_BODY, BUILTIN_CAP_IO_BODY, BUILTIN_CAP_JSON_BODY, BUILTIN_CAP_LOG_BODY,
-    BUILTIN_CAP_PG_BODY, BUILTIN_CAP_SQLITE_BODY, BUILTIN_CAP_SYS_CLOCK_BODY,
-    BUILTIN_CAP_TASK_BODY, PRELUDE_HEADER, builtin_capability_methods,
+    BUILTIN_CAP_ASYNC_IO_BODY, BUILTIN_CAP_BITS_BODY, BUILTIN_CAP_COMPRESS_BODY,
+    BUILTIN_CAP_CRYPTO_BODY, BUILTIN_CAP_ENV_BODY, BUILTIN_CAP_FFI_BODY, BUILTIN_CAP_FS_BODY,
+    BUILTIN_CAP_HASH_BODY, BUILTIN_CAP_HTTP_BODY, BUILTIN_CAP_IO_BODY, BUILTIN_CAP_JSON_BODY,
+    BUILTIN_CAP_LOG_BODY, BUILTIN_CAP_OTEL_BODY, BUILTIN_CAP_PG_BODY, BUILTIN_CAP_PROTO_BODY,
+    BUILTIN_CAP_REGEX_BODY, BUILTIN_CAP_SQLITE_BODY, BUILTIN_CAP_SYS_BODY,
+    BUILTIN_CAP_SYS_CLOCK_BODY, BUILTIN_CAP_TASK_BODY, BUILTIN_CAP_TCP_BODY, BUILTIN_CAP_TIME_BODY,
+    BUILTIN_CAP_TLS_BODY, PRELUDE_HEADER, builtin_capability_methods,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +27,8 @@ enum InferredTy {
     Float,
     Bool,
     String,
+    Bytes,
+    ByteBuf,
     Unit,
     List(Box<InferredTy>),
     Map(Box<InferredTy>, Box<InferredTy>),
@@ -32,6 +37,9 @@ enum InferredTy {
     Task(Box<InferredTy>),
     Channel(Box<InferredTy>),
     Future(Box<InferredTy>),
+    CancelToken,
+    AtomicInt,
+    RwCell(Box<InferredTy>),
     Fn(Vec<InferredTy>, Box<InferredTy>),
     DynTrait(String),
     Named(String),
@@ -49,6 +57,133 @@ pub fn emit_rust(module: &Module) -> Result<String, CodegenError> {
     let mut emitter = Emitter::new_single(module);
     emitter.emit_single_module(module)?;
     Ok(emitter.out)
+}
+
+pub struct EmittedProgramFiles {
+    pub prelude_rs: String,
+    pub main_rs: String,
+    pub modules: Vec<(String, String)>,
+}
+
+impl EmittedProgramFiles {
+    pub fn total_bytes(&self) -> usize {
+        self.prelude_rs.len()
+            + self.main_rs.len()
+            + self
+                .modules
+                .iter()
+                .map(|(_, content)| content.len())
+                .sum::<usize>()
+    }
+}
+
+pub fn emit_module_files(module: &Module) -> Result<EmittedProgramFiles, CodegenError> {
+    let synthetic = LoadedProgram {
+        manifest: None,
+        root_dir: PathBuf::new(),
+        entry_module: module.path.clone(),
+        modules: vec![vitro_check::LoadedModule {
+            path: module.path.clone(),
+            file: String::new(),
+            source: String::new(),
+            module: module.clone(),
+        }],
+        dependencies: Vec::new(),
+        import_edges: vec![Default::default()],
+    };
+    emit_program_files(&synthetic)
+}
+
+pub fn emit_program_files(program: &LoadedProgram) -> Result<EmittedProgramFiles, CodegenError> {
+    if program.modules.is_empty() {
+        return Err(CodegenError {
+            message: "cannot emit Rust for empty LoadedProgram".to_string(),
+        });
+    }
+
+    let entry_idx = program
+        .modules
+        .iter()
+        .position(|m| m.path == program.entry_module)
+        .unwrap_or(0);
+
+    let mod_names: Vec<String> = program
+        .modules
+        .iter()
+        .enumerate()
+        .map(|(idx, lm)| rust_file_mod_name(idx, &lm.path))
+        .collect();
+
+    let prelude_rs = emit_prelude_rust();
+
+    let mut modules = Vec::with_capacity(program.modules.len());
+    for (idx, lm) in program.modules.iter().enumerate() {
+        let mut mod_emitter =
+            Emitter::new_program_module_with_indent(program, idx, mod_names.clone(), 0)?;
+        mod_emitter.emit_program_module_file(&lm.module)?;
+        modules.push((format!("{}.rs", mod_names[idx]), mod_emitter.out));
+    }
+
+    let mut main_rs = String::new();
+    let _ = writeln!(
+        main_rs,
+        "// Vitro program (entry: {})",
+        program.entry_module.join("::")
+    );
+    main_rs.push_str(
+        "#![allow(\n    unused_variables,\n    dead_code,\n    unused_mut,\n    unused_parens,\n    unused_imports,\n    unused_assignments,\n    unreachable_code,\n    non_snake_case,\n    non_camel_case_types\n)]\n\n",
+    );
+    main_rs.push_str("extern crate vitro_prelude;\npub use vitro_prelude::*;\n\n");
+    for mod_name in &mod_names {
+        let _ = writeln!(main_rs, "pub mod {mod_name};");
+    }
+    main_rs.push('\n');
+
+    if let Some(main_fn) = program.modules[entry_idx].module.items.iter().find_map(|i| {
+        if let Item::Function(f) = i
+            && f.name == "main"
+        {
+            Some(f)
+        } else {
+            None
+        }
+    }) {
+        let entry_mod = mod_names[entry_idx].clone();
+        let entry_emitter =
+            Emitter::new_program_module_with_indent(program, entry_idx, mod_names, 0)?;
+        let await_suffix = if main_fn.is_async { ".__vt_await()" } else { "" };
+        match classify_main_return(main_fn) {
+            MainReturnKind::Unit => {
+                let _ = writeln!(
+                    main_rs,
+                    "fn main() {{\n    {entry_mod}::main(){await_suffix};\n}}"
+                );
+            }
+            MainReturnKind::ResultUnit => {
+                let ret_ty = main_fn
+                    .return_type
+                    .as_ref()
+                    .map(|t| entry_emitter.emit_type_expr(t))
+                    .unwrap_or_else(|| "Result<(), String>".to_string());
+                let _ = writeln!(
+                    main_rs,
+                    "fn main() -> {ret_ty} {{\n    {entry_mod}::main(){await_suffix}\n}}"
+                );
+            }
+            MainReturnKind::Other => {
+                let _ = writeln!(
+                    main_rs,
+                    "fn main() {{\n    let _ = {entry_mod}::main(){await_suffix};\n}}"
+                );
+            }
+        }
+    }
+
+    Ok(EmittedProgramFiles {
+        prelude_rs,
+        main_rs,
+        modules,
+    })
 }
 
 pub fn emit_program_rust(program: &LoadedProgram) -> Result<String, CodegenError> {
@@ -146,7 +281,7 @@ fn classify_main_return(func: &FnDecl) -> MainReturnKind {
     }
 }
 
-const BUILTIN_CAPS: [(&str, &str); 12] = [
+const BUILTIN_CAPS: [(&str, &str); 23] = [
     ("io", BUILTIN_CAP_IO_BODY),
     ("sys_clock", BUILTIN_CAP_SYS_CLOCK_BODY),
     ("fs", BUILTIN_CAP_FS_BODY),
@@ -159,7 +294,31 @@ const BUILTIN_CAPS: [(&str, &str); 12] = [
     ("async_io", BUILTIN_CAP_ASYNC_IO_BODY),
     ("sqlite", BUILTIN_CAP_SQLITE_BODY),
     ("pg", BUILTIN_CAP_PG_BODY),
+    ("bits", BUILTIN_CAP_BITS_BODY),
+    ("tcp", BUILTIN_CAP_TCP_BODY),
+    ("sys", BUILTIN_CAP_SYS_BODY),
+    ("ffi", BUILTIN_CAP_FFI_BODY),
+    ("crypto", BUILTIN_CAP_CRYPTO_BODY),
+    ("tls", BUILTIN_CAP_TLS_BODY),
+    ("proto", BUILTIN_CAP_PROTO_BODY),
+    ("compress", BUILTIN_CAP_COMPRESS_BODY),
+    ("regex", BUILTIN_CAP_REGEX_BODY),
+    ("time", BUILTIN_CAP_TIME_BODY),
+    ("otel", BUILTIN_CAP_OTEL_BODY),
 ];
+
+pub fn emit_prelude_rust() -> String {
+    let mut out = String::with_capacity(PRELUDE_HEADER.len() + 32768);
+    out.push_str(PRELUDE_HEADER);
+    out.push('\n');
+    for (cap_name, body) in BUILTIN_CAPS {
+        let _ = writeln!(out, "pub mod {} {{", safe_ident(cap_name));
+        let _ = writeln!(out, "    use super::*;");
+        out.push_str(body);
+        out.push_str("\n}\n\n");
+    }
+    out
+}
 
 fn emit_program_builtin_capabilities(
     out: &mut String,
@@ -283,10 +442,19 @@ impl Emitter {
         module_idx: usize,
         mod_names: Vec<String>,
     ) -> Result<Self, CodegenError> {
+        Self::new_program_module_with_indent(program, module_idx, mod_names, 1)
+    }
+
+    fn new_program_module_with_indent(
+        program: &LoadedProgram,
+        module_idx: usize,
+        mod_names: Vec<String>,
+        indent_offset: usize,
+    ) -> Result<Self, CodegenError> {
         let mut emitter = Self {
             out: String::new(),
             module_idx: Some(module_idx),
-            indent_offset: 1,
+            indent_offset,
             program_mod_names: mod_names,
             imported_modules: HashMap::new(),
             imported_uses: Vec::new(),
@@ -598,6 +766,19 @@ impl Emitter {
         Ok(())
     }
 
+    fn emit_program_module_file(&mut self, module: &Module) -> Result<(), CodegenError> {
+        let _ = writeln!(self.out, "// Vitro module: {}", module.path.join("::"));
+        let _ = writeln!(self.out, "use vitro_prelude::*;");
+        for use_stmt in &self.imported_uses {
+            let _ = writeln!(self.out, "{use_stmt}");
+        }
+        self.out.push('\n');
+
+        self.emit_custom_capability_modules(module);
+        self.emit_module_items(module)?;
+        Ok(())
+    }
+
     fn emit_module_items(&mut self, module: &Module) -> Result<(), CodegenError> {
         let pad = self.pad(0);
         for item in &module.items {
@@ -807,11 +988,12 @@ impl Emitter {
                 ..
             } => {
                 let r = self.emit_constraint_expr(receiver)?;
+                let recv_ty = self.infer_expr_ty(receiver);
                 let mut a_strs = Vec::with_capacity(args.len());
                 for a in args {
                     a_strs.push(self.emit_constraint_expr(a)?);
                 }
-                Ok(emit_value_method_call(&r, method, &a_strs))
+                Ok(emit_value_method_call(&r, &recv_ty, method, &a_strs))
             }
             _ => self.emit_expr(expr),
         }
@@ -1766,7 +1948,18 @@ impl Emitter {
                                 .map(|p| Some(self.infer_type_expr(&p.ty)))
                                 .collect()
                         })
-                        .unwrap_or_default(),
+                        .unwrap_or_else(|| {
+                            if segments.len() == 2
+                                && segments[0] == "RwCell"
+                                && segments[1] == "new"
+                                && !self.is_user_defined_type("RwCell")
+                                && let Some(InferredTy::RwCell(inner)) = expected
+                            {
+                                vec![Some((**inner).clone())]
+                            } else {
+                                Vec::new()
+                            }
+                        }),
                     _ => Vec::new(),
                 };
                 let mut arg_strs = Vec::with_capacity(args.len());
@@ -1803,6 +1996,43 @@ impl Emitter {
                             && !self.is_user_defined_type("Channel")
                         {
                             Ok("VitroChannel::new()".to_string())
+                        } else if segments.len() == 2
+                            && segments[0] == "Bytes"
+                            && !self.is_user_defined_type("Bytes")
+                            && matches!(
+                                segments[1].as_str(),
+                                "new" | "from_string" | "from_list" | "from_hex"
+                            )
+                        {
+                            Ok(format!("VitroBytes::{}({})", segments[1], arg_strs.join(", ")))
+                        } else if segments.len() == 2
+                            && segments[0] == "ByteBuf"
+                            && !self.is_user_defined_type("ByteBuf")
+                            && matches!(segments[1].as_str(), "new" | "with_capacity")
+                        {
+                            Ok(format!(
+                                "VitroByteBuf::{}({})",
+                                segments[1],
+                                arg_strs.join(", ")
+                            ))
+                        } else if segments.len() == 2
+                            && segments[0] == "CancelToken"
+                            && segments[1] == "new"
+                            && !self.is_user_defined_type("CancelToken")
+                        {
+                            Ok("VitroCancelToken::new()".to_string())
+                        } else if segments.len() == 2
+                            && segments[0] == "AtomicInt"
+                            && segments[1] == "new"
+                            && !self.is_user_defined_type("AtomicInt")
+                        {
+                            Ok(format!("VitroAtomicInt::new({})", arg_strs.join(", ")))
+                        } else if segments.len() == 2
+                            && segments[0] == "RwCell"
+                            && segments[1] == "new"
+                            && !self.is_user_defined_type("RwCell")
+                        {
+                            Ok(format!("VitroRwCell::new({})", arg_strs.join(", ")))
                         } else {
                             let path = self.resolve_qualified_path(segments);
                             Ok(format!("{path}({})", arg_strs.join(", ")))
@@ -1821,9 +2051,18 @@ impl Emitter {
                 args,
             } => {
                 let recv_ty = self.infer_expr_ty(receiver);
-                let push_expected = if method == "push" && args.len() == 1 {
+                let first_arg_expected = if method == "push" && args.len() == 1 {
                     match &recv_ty {
                         InferredTy::List(elem) => Some((**elem).clone()),
+                        InferredTy::Bytes => Some(InferredTy::Int),
+                        _ => None,
+                    }
+                } else if method == "update" && args.len() == 1 {
+                    match &recv_ty {
+                        InferredTy::RwCell(inner) => Some(InferredTy::Fn(
+                            vec![(**inner).clone()],
+                            inner.clone(),
+                        )),
                         _ => None,
                     }
                 } else {
@@ -1832,7 +2071,11 @@ impl Emitter {
                 let mut arg_strs = Vec::with_capacity(args.len());
                 for (idx, a) in args.iter().enumerate() {
                     if idx == 0 {
-                        arg_strs.push(self.emit_expr_expected(a, indent, push_expected.as_ref())?);
+                        arg_strs.push(self.emit_expr_expected(
+                            a,
+                            indent,
+                            first_arg_expected.as_ref(),
+                        )?);
                     } else {
                         arg_strs.push(self.emit_expr_with_indent(a, indent)?);
                     }
@@ -1886,7 +2129,12 @@ impl Emitter {
                         arg_strs.join(", ")
                     ))
                 } else {
-                    Ok(emit_value_method_call(&recv_str, method, &arg_strs))
+                    Ok(emit_value_method_call(
+                        &recv_str,
+                        &recv_ty,
+                        method,
+                        &arg_strs,
+                    ))
                 }
             }
             ExprKind::Field { object, field } => {
@@ -1961,11 +2209,16 @@ impl Emitter {
                     .collect();
 
                 self.push_scope();
-                for p in params {
+                let exp_params = match expected {
+                    Some(InferredTy::Fn(ps, _)) => Some(ps.as_slice()),
+                    _ => None,
+                };
+                for (idx, p) in params.iter().enumerate() {
                     let ty = p
                         .ty
                         .as_ref()
                         .map(|t| self.infer_type_expr(t))
+                        .or_else(|| exp_params.and_then(|ps| ps.get(idx).cloned()))
                         .unwrap_or(InferredTy::Unknown);
                     self.insert_local(&p.name, ty);
                 }
@@ -2509,6 +2762,21 @@ impl Emitter {
                         .unwrap_or_else(|| "()".to_string());
                     format!("VitroFuture<{inner}>")
                 }
+                "Bytes" if !self.is_user_defined_type("Bytes") => "VitroBytes".to_string(),
+                "ByteBuf" if !self.is_user_defined_type("ByteBuf") => "VitroByteBuf".to_string(),
+                "CancelToken" if !self.is_user_defined_type("CancelToken") => {
+                    "VitroCancelToken".to_string()
+                }
+                "AtomicInt" if !self.is_user_defined_type("AtomicInt") => {
+                    "VitroAtomicInt".to_string()
+                }
+                "RwCell" if !self.is_user_defined_type("RwCell") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.emit_type_expr(t))
+                        .unwrap_or_else(|| "()".to_string());
+                    format!("VitroRwCell<{inner}>")
+                }
                 "Self" => "Self".to_string(),
                 other => {
                     let base = if let Some((mod_key, item_name)) = other.rsplit_once("::") {
@@ -2628,6 +2896,19 @@ impl Emitter {
                         .unwrap_or(InferredTy::Unknown);
                     InferredTy::Future(Box::new(inner))
                 }
+                "Bytes" if !self.is_user_defined_type("Bytes") => InferredTy::Bytes,
+                "ByteBuf" if !self.is_user_defined_type("ByteBuf") => InferredTy::ByteBuf,
+                "CancelToken" if !self.is_user_defined_type("CancelToken") => {
+                    InferredTy::CancelToken
+                }
+                "AtomicInt" if !self.is_user_defined_type("AtomicInt") => InferredTy::AtomicInt,
+                "RwCell" if !self.is_user_defined_type("RwCell") => {
+                    let inner = args
+                        .first()
+                        .map(|t| self.infer_type_expr_inner(t, visiting))
+                        .unwrap_or(InferredTy::Unknown);
+                    InferredTy::RwCell(Box::new(inner))
+                }
                 other => {
                     if let Some(alias) = self.aliases.get(other)
                         && visiting.insert(other.to_string())
@@ -2670,7 +2951,7 @@ impl Emitter {
                 | BinOp::Or => InferredTy::Bool,
                 _ => self.infer_expr_ty(left),
             },
-            ExprKind::Call { callee, .. } => match &callee.kind {
+            ExprKind::Call { callee, args } => match &callee.kind {
                 ExprKind::Ident(name) => {
                     if !self.has_local(name) && !self.functions.contains_key(name) {
                         match name.as_str() {
@@ -2700,6 +2981,51 @@ impl Emitter {
                         && !self.is_user_defined_type("Channel")
                     {
                         return InferredTy::Channel(Box::new(InferredTy::Unknown));
+                    }
+                    if segments.len() == 2
+                        && segments[0] == "Bytes"
+                        && !self.is_user_defined_type("Bytes")
+                    {
+                        return match segments[1].as_str() {
+                            "new" | "from_string" | "from_list" => InferredTy::Bytes,
+                            "from_hex" => InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            ),
+                            _ => InferredTy::Unknown,
+                        };
+                    }
+                    if segments.len() == 2
+                        && segments[0] == "ByteBuf"
+                        && !self.is_user_defined_type("ByteBuf")
+                        && matches!(segments[1].as_str(), "new" | "with_capacity")
+                    {
+                        return InferredTy::ByteBuf;
+                    }
+                    if segments.len() == 2
+                        && segments[0] == "CancelToken"
+                        && segments[1] == "new"
+                        && !self.is_user_defined_type("CancelToken")
+                    {
+                        return InferredTy::CancelToken;
+                    }
+                    if segments.len() == 2
+                        && segments[0] == "AtomicInt"
+                        && segments[1] == "new"
+                        && !self.is_user_defined_type("AtomicInt")
+                    {
+                        return InferredTy::AtomicInt;
+                    }
+                    if segments.len() == 2
+                        && segments[0] == "RwCell"
+                        && segments[1] == "new"
+                        && !self.is_user_defined_type("RwCell")
+                    {
+                        let inner = args
+                            .first()
+                            .map(|a| self.infer_expr_ty(a))
+                            .unwrap_or(InferredTy::Unknown);
+                        return InferredTy::RwCell(Box::new(inner));
                     }
                     let key = segments.join("::");
                     if let Some(f) = self.functions.get(&key) {
@@ -2891,6 +3217,237 @@ impl Emitter {
                                 })
                                 .unwrap_or(InferredTy::Unknown);
                         }
+                        ("async_io", "with_timeout") => {
+                            let inner = args
+                                .first()
+                                .and_then(|a| match self.infer_expr_ty(a) {
+                                    InferredTy::Future(inner) => Some(*inner),
+                                    _ => None,
+                                })
+                                .unwrap_or(InferredTy::Unknown);
+                            return InferredTy::Future(Box::new(InferredTy::Result(
+                                Box::new(inner),
+                                Box::new(InferredTy::String),
+                            )));
+                        }
+                        ("async_io", "select_index") => {
+                            return InferredTy::Future(Box::new(InferredTy::Int));
+                        }
+                        ("bits", "and" | "or" | "xor" | "not" | "shl" | "shr") => {
+                            return InferredTy::Int;
+                        }
+                        ("bits", "u32_be") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("bits", "put_u32_be") => return InferredTy::Bytes,
+                        (
+                            "tcp",
+                            "listen"
+                            | "accept"
+                            | "connect"
+                            | "write"
+                            | "listen_unix"
+                            | "connect_unix",
+                        ) => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tcp", "local_addr") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::String),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tcp", "read") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tcp", "close") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Unit),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tcp", "accept_async" | "write_async") => {
+                            return InferredTy::Future(Box::new(InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            )));
+                        }
+                        ("tcp", "read_async") => {
+                            return InferredTy::Future(Box::new(InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            )));
+                        }
+                        ("fs", "read_bytes" | "read_range") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("fs", "write_bytes" | "append_bytes" | "sync") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Unit),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("sys", "pid") => return InferredTy::Int,
+                        ("sys", "install_signal_trap") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Unit),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("sys", "signal_triggered") => return InferredTy::Bool,
+                        ("ffi", "call_c") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("ffi", "exec_plugin" | "call_c_bytes") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("crypto", "hmac_sha256") => return InferredTy::Bytes,
+                        (
+                            "crypto",
+                            "hmac_sha256_hex" | "base64_encode" | "base64url_encode",
+                        ) => {
+                            return InferredTy::String;
+                        }
+                        ("crypto", "constant_time_eq") => return InferredTy::Bool,
+                        (
+                            "crypto",
+                            "base64_decode"
+                            | "base64url_decode"
+                            | "aead_encrypt"
+                            | "aead_decrypt"
+                            | "random_bytes",
+                        ) => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("crypto", "jwt_sign_hs256" | "jwt_verify_hs256") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::String),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tls", "connect" | "connect_mtls" | "write") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tls", "read") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("tls", "close") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Unit),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        (
+                            "proto",
+                            "encode_varint"
+                            | "encode_field_varint"
+                            | "encode_field_bytes"
+                            | "encode_field_string"
+                            | "grpc_frame"
+                            | "ws_encode_frame",
+                        ) => return InferredTy::Bytes,
+                        ("proto", "decode_varint") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::List(Box::new(InferredTy::Int))),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("proto", "decode_fields") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Map(
+                                    Box::new(InferredTy::String),
+                                    Box::new(InferredTy::List(Box::new(InferredTy::Bytes))),
+                                )),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("proto", "grpc_unframe") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("proto", "ws_decode_frame") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Map(
+                                    Box::new(InferredTy::String),
+                                    Box::new(InferredTy::String),
+                                )),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("compress", "lz4_compress") => return InferredTy::Bytes,
+                        ("compress", "lz4_decompress") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bytes),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("compress", "crc32") => return InferredTy::Int,
+                        ("regex", "is_match") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Bool),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("regex", "find") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Option(Box::new(InferredTy::String))),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("regex", "find_all") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::List(Box::new(InferredTy::String))),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("regex", "replace_all") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::String),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("time", "format_rfc3339") => return InferredTy::String,
+                        ("time", "parse_rfc3339") => {
+                            return InferredTy::Result(
+                                Box::new(InferredTy::Int),
+                                Box::new(InferredTy::String),
+                            );
+                        }
+                        ("time", "add_ms" | "diff_ms") => return InferredTy::Int,
+                        ("otel", "span_start") => return InferredTy::Int,
+                        ("otel", "span_end" | "metric_inc" | "metric_gauge") => {
+                            return InferredTy::Unit;
+                        }
+                        ("otel", "export_json") => return InferredTy::String,
                         _ => {}
                     }
                     if let Some(c) = self.capabilities.get(cap)
@@ -2904,7 +3461,7 @@ impl Emitter {
                     }
                 }
                 match method.as_str() {
-                    "trim" | "to_upper" | "to_lower" | "replace" => InferredTy::String,
+                    "trim" | "to_upper" | "to_lower" | "replace" | "to_hex" => InferredTy::String,
                     "join" if args.len() == 1 => InferredTy::String,
                     "join" if args.is_empty() => {
                         let inner = match self.infer_expr_ty(receiver) {
@@ -2917,20 +3474,48 @@ impl Emitter {
                         Box::new(InferredTy::Unit),
                         Box::new(InferredTy::String),
                     ),
-                    "recv" | "try_recv" => {
+                    "recv" | "try_recv" | "recv_timeout" => {
                         let inner = match self.infer_expr_ty(receiver) {
                             InferredTy::Channel(t) => *t,
                             _ => InferredTy::Unknown,
                         };
                         InferredTy::Option(Box::new(inner))
                     }
-                    "close" => InferredTy::Unit,
+                    "close" | "cancel" | "store" | "write" | "write_bytes" | "write_string"
+                    | "write_u8" | "write_u32_be" | "clear" => InferredTy::Unit,
                     "split" => InferredTy::List(Box::new(InferredTy::String)),
                     "filter" => self.infer_expr_ty(receiver),
-                    "len" => InferredTy::Int,
-                    "is_empty" | "contains" | "starts_with" | "contains_key" | "is_ready" => {
-                        InferredTy::Bool
-                    }
+                    "len" | "load" | "fetch_add" => InferredTy::Int,
+                    "is_empty"
+                    | "contains"
+                    | "starts_with"
+                    | "contains_key"
+                    | "is_ready"
+                    | "is_cancelled"
+                    | "compare_exchange" => InferredTy::Bool,
+                    "slice" | "concat" | "freeze" => InferredTy::Bytes,
+                    "push" => match self.infer_expr_ty(receiver) {
+                        InferredTy::Bytes => InferredTy::Bytes,
+                        other => other,
+                    },
+                    "to_string" => InferredTy::Result(
+                        Box::new(InferredTy::String),
+                        Box::new(InferredTy::String),
+                    ),
+                    "to_list" => InferredTy::List(Box::new(InferredTy::Int)),
+                    "find" => InferredTy::Option(Box::new(InferredTy::Int)),
+                    "child" => InferredTy::CancelToken,
+                    "read" | "update" => match self.infer_expr_ty(receiver) {
+                        InferredTy::RwCell(inner) => *inner,
+                        _ => InferredTy::Unknown,
+                    },
+                    "get" => match self.infer_expr_ty(receiver) {
+                        InferredTy::Bytes => InferredTy::Option(Box::new(InferredTy::Int)),
+                        InferredTy::List(inner) | InferredTy::Map(_, inner) => {
+                            InferredTy::Option(inner)
+                        }
+                        _ => InferredTy::Unknown,
+                    },
                     _ => InferredTy::Unknown,
                 }
             }
@@ -3286,6 +3871,18 @@ fn rust_mod_name(idx: usize, path: &[String]) -> String {
     format!("__vt_mod_{idx}_{slug}")
 }
 
+fn rust_file_mod_name(idx: usize, path: &[String]) -> String {
+    if path.is_empty() {
+        return format!("m_{idx}");
+    }
+    let slug: String = path
+        .join("__")
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    format!("m_{idx}_{slug}")
+}
+
 fn resolve_import_index(
     program: &LoadedProgram,
     importer_idx: usize,
@@ -3449,12 +4046,21 @@ fn emit_binary_op(op: BinOp, l: &str, r: &str) -> String {
     }
 }
 
-fn emit_value_method_call(recv: &str, method: &str, args: &[String]) -> String {
+fn emit_value_method_call(
+    recv: &str,
+    recv_ty: &InferredTy,
+    method: &str,
+    args: &[String],
+) -> String {
     match method {
         "len" => format!("VitroLen::__vt_len(&({recv}))"),
         "get" if args.len() == 1 => format!("VitroGet::__vt_get(&({recv}), {})", args[0]),
         "is_empty" if args.is_empty() => format!("({recv}).is_empty()"),
-        "push" if args.len() == 1 => format!("__vt_list_push(&({recv}), {})", args[0]),
+        "push" if args.len() == 1 => match recv_ty {
+            InferredTy::Bytes => format!("({recv}).push({})", args[0]),
+            InferredTy::List(_) => format!("__vt_list_push(&({recv}), {})", args[0]),
+            _ => format!("VitroPush::__vt_push(&({recv}), {})", args[0]),
+        },
         "map" if args.len() == 1 => format!("__vt_list_map(&({recv}), {})", args[0]),
         "filter" if args.len() == 1 => format!("__vt_list_filter(&({recv}), {})", args[0]),
         "fold" if args.len() == 2 => {
@@ -3471,9 +4077,11 @@ fn emit_value_method_call(recv: &str, method: &str, args: &[String]) -> String {
         "contains" if args.len() == 1 => {
             format!("({recv}).contains(({}).as_str())", args[0])
         }
-        "starts_with" if args.len() == 1 => {
-            format!("({recv}).starts_with(({}).as_str())", args[0])
-        }
+        "starts_with" if args.len() == 1 => match recv_ty {
+            InferredTy::Bytes => format!("({recv}).starts_with({})", args[0]),
+            InferredTy::String => format!("({recv}).starts_with(({}).as_str())", args[0]),
+            _ => format!("VitroStartsWith::__vt_starts_with(&({recv}), {})", args[0]),
+        },
         "trim" if args.is_empty() => format!("({recv}).trim().to_string()"),
         "to_upper" if args.is_empty() => format!("({recv}).to_uppercase()"),
         "to_lower" if args.is_empty() => format!("({recv}).to_lowercase()"),
@@ -3536,7 +4144,17 @@ fn type_expr_is_json_compatible(ty: &TypeExpr) -> bool {
     match ty {
         TypeExpr::Fn { .. } | TypeExpr::DynTrait { .. } => false,
         TypeExpr::Named { name, args, .. } => {
-            if matches!(name.as_str(), "Task" | "Channel" | "Future") {
+            if matches!(
+                name.as_str(),
+                "Task"
+                    | "Channel"
+                    | "Future"
+                    | "Bytes"
+                    | "ByteBuf"
+                    | "CancelToken"
+                    | "AtomicInt"
+                    | "RwCell"
+            ) {
                 return false;
             }
             if name == "Map" {

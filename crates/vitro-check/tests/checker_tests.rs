@@ -4,8 +4,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use vitro_check::query::{query_impact, query_module};
 use vitro_check::{
-    DependencySpec, Fix, LockedPackage, Lockfile, Manifest, Severity, check_files, check_program,
-    check_source, compute_package_checksum, load_program,
+    DependencySpec, Fix, LockedPackage, Lockfile, Manifest, PRIVILEGED_EFFECTS, Severity,
+    audit_program_effects, check_files, check_program, check_program_cached, check_source,
+    compute_package_checksum, load_program,
 };
 use vitro_syntax::parse_module;
 
@@ -1739,4 +1740,760 @@ fn bad_dyn_self(x: dyn UsesSelf) -> Int { 0 }
             .any(|d| d.code == "E2003" && d.message.contains("references `Self`")),
         "expected dyn Self object-safety E2003, got: {err_diags:?}"
     );
+}
+
+#[test]
+fn systems_bytes_and_bits_type_checking() {
+    let ok_src = r#"
+module test::bytes_bits_ok
+
+fn roundtrip(s: String, xs: List<Int>) -> Result<Bool, String>
+  requires bits.and(3, 1) == 1
+{
+  let empty = Bytes::new()
+  let from_s: Bytes = Bytes::from_string(s)
+  let from_l: Bytes = Bytes::from_list(xs)
+  let from_h: Bytes = Bytes::from_hex("deadbeef")?
+  let len_a: Int = from_s.len()
+  let is_emp: Bool = empty.is_empty()
+  let byte0: Option<Int> = from_h.get(0)
+  let sliced: Bytes = from_h.slice(0, 2)
+  let combined: Bytes = sliced.concat(from_l).push(len_a)
+  let as_str: String = from_s.to_string()?
+  let hex: String = combined.to_hex()
+  let list_ints: List<Int> = combined.to_list()
+  let starts: Bool = combined.starts_with(sliced)
+  let pos: Option<Int> = combined.find(sliced)
+
+  let masked: Int = bits.or(bits.and(255, 15), bits.xor(3, bits.not(0)))
+  let shifted: Int = bits.shr(bits.shl(masked, 4), 2)
+  let packed: Bytes = bits.put_u32_be(shifted)
+  let unpacked: Int = bits.u32_be(packed, 0)?
+
+  let _ = as_str
+  let _ = hex
+  let _ = list_ints
+  let _ = byte0
+  let _ = pos
+  let _ = unpacked
+  Ok(is_emp && starts && empty == Bytes::new())
+}
+"#;
+    let diags = check_source("bytes_bits_ok.vt", ok_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let err_src = r#"
+module test::bytes_bits_err
+
+fn bad_bytes() -> Unit {
+  let _a = Bytes::new(1)
+  let _b = Bytes::from_string(42)
+  let _c = Bytes::from_list(["nope"])
+  let _d = Bytes::from_hex(99)
+  let raw = Bytes::new()
+  let _e = raw.get("0")
+  let _f = raw.slice("a", "b")
+  let _g = raw.concat("not_bytes")
+  let _h = raw.push("not_int")
+  let _i = raw.starts_with(123)
+  let _j = raw.find(false)
+  let _k = bits.u32_be("bad", "off")
+  let _l = bits.put_u32_be("bad")
+  ()
+}
+"#;
+    let err_diags = check_source("bytes_bits_err.vt", err_src);
+    assert!(
+        err_diags.len() >= 12,
+        "expected >= 12 type/arity diagnostics, got {}: {err_diags:?}",
+        err_diags.len()
+    );
+    assert!(err_diags.iter().all(|d| d.code == "E2003"));
+}
+
+#[test]
+fn systems_tcp_fs_sys_ffi_effects_and_mocks() {
+    let ok_src = r#"
+module test::systems_caps_ok
+
+fn use_tcp(addr: String, sock: String, payload: Bytes) -> Result<Int, String>
+  effects [net.tcp]
+{
+  let lid = tcp.listen(addr)?
+  let bound = tcp.local_addr(lid)?
+  let _ = bound
+  let cid = tcp.accept(lid, 100)?
+  let cli = tcp.connect(addr, 100)?
+  let n = tcp.write(cli, payload)?
+  let data = tcp.read(cid, 1024)?
+  let _ = data.len()
+  tcp.close(cid)?
+  tcp.close(cli)?
+  tcp.close(lid)?
+
+  let ulid = tcp.listen_unix(sock)?
+  let ucli = tcp.connect_unix(sock, 50)?
+  tcp.close(ucli)?
+  tcp.close(ulid)?
+  Ok(n)
+}
+
+fn use_fs_bin(path: String, data: Bytes) -> Result<Bytes, String>
+  effects [fs.read, fs.write]
+{
+  fs.write_bytes(path, data)?
+  fs.append_bytes(path, data)?
+  fs.sync(path)?
+  let full = fs.read_bytes(path)?
+  let part = fs.read_range(path, 0, full.len())?
+  Ok(part)
+}
+
+fn use_sys_and_ffi(lib: String, bin: String, payload: Bytes) -> Result<Bytes, String>
+  effects [sys.info, sys.signal, ffi.unsafe]
+{
+  let _pid: Int = sys.pid()
+  sys.install_signal_trap("SIGTERM")?
+  let _sig: Bool = sys.signal_triggered("SIGTERM")
+  let _res: Int = ffi.call_c(lib, "abs", [-7])?
+  ffi.exec_plugin(bin, payload, 500)
+}
+
+test "mocked systems capabilities" {
+  mock tcp {
+    fn listen(addr: String) -> Result<Int, String> { Ok(1) }
+    fn local_addr(listener_id: Int) -> Result<String, String> { Ok("127.0.0.1:9000") }
+    fn accept(listener_id: Int, timeout_ms: Int) -> Result<Int, String> { Ok(2) }
+    fn connect(addr: String, timeout_ms: Int) -> Result<Int, String> { Ok(3) }
+    fn read(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> { Ok(Bytes::new()) }
+    fn write(conn_id: Int, data: Bytes) -> Result<Int, String> { Ok(data.len()) }
+    fn close(handle_id: Int) -> Result<Unit, String> { Ok(()) }
+    fn listen_unix(path: String) -> Result<Int, String> { Ok(4) }
+    fn connect_unix(path: String, timeout_ms: Int) -> Result<Int, String> { Ok(5) }
+  }
+  mock fs {
+    fn read_bytes(path: String) -> Result<Bytes, String> { Ok(Bytes::from_string("hi")) }
+    fn read_range(path: String, offset: Int, len: Int) -> Result<Bytes, String> { Ok(Bytes::new()) }
+    fn write_bytes(path: String, data: Bytes) -> Result<Unit, String> { Ok(()) }
+    fn append_bytes(path: String, data: Bytes) -> Result<Unit, String> { Ok(()) }
+    fn sync(path: String) -> Result<Unit, String> { Ok(()) }
+  }
+  mock sys {
+    fn pid() -> Int { 1234 }
+    fn install_signal_trap(name: String) -> Result<Unit, String> { Ok(()) }
+    fn signal_triggered(name: String) -> Bool { true }
+  }
+  mock ffi {
+    fn call_c(lib_path: String, symbol: String, args: List<Int>) -> Result<Int, String> { Ok(7) }
+    fn exec_plugin(binary: String, stdin_bytes: Bytes, timeout_ms: Int) -> Result<Bytes, String> {
+      Ok(stdin_bytes)
+    }
+  }
+  let _ = use_tcp("127.0.0.1:0", "/tmp/x.sock", Bytes::from_string("ok"))
+  let _ = use_fs_bin("/tmp/a.bin", Bytes::from_string("ok"))
+  let _ = use_sys_and_ffi("libc", "cat", Bytes::from_string("ok"))
+}
+"#;
+    let diags = check_source("systems_caps_ok.vt", ok_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let err_src = r#"
+module test::systems_caps_err
+
+fn missing_tcp() -> Result<Int, String> { tcp.listen("127.0.0.1:0") }
+fn missing_fs_r() -> Result<Bytes, String> { fs.read_bytes("a.bin") }
+fn missing_fs_w() -> Result<Unit, String> { fs.sync("a.bin") }
+fn missing_sys_info() -> Int { sys.pid() }
+fn missing_sys_sig() -> Bool { sys.signal_triggered("SIGINT") }
+fn missing_ffi() -> Result<Int, String> { ffi.call_c("lib", "f", [1]) }
+
+mock tcp {
+  fn listen(addr: Int) -> String { "bad" }
+}
+mock ffi {
+  fn nonexistent() -> Int { 0 }
+}
+"#;
+    let err_diags = check_source("systems_caps_err.vt", err_src);
+    for (fn_name, eff) in [
+        ("missing_tcp", "net.tcp"),
+        ("missing_fs_r", "fs.read"),
+        ("missing_fs_w", "fs.write"),
+        ("missing_sys_info", "sys.info"),
+        ("missing_sys_sig", "sys.signal"),
+        ("missing_ffi", "ffi.unsafe"),
+    ] {
+        assert!(
+            err_diags.iter().any(|d| {
+                d.code == "E2001"
+                    && d.fix == Some(Fix::AddEffect {
+                        target_fn: fn_name.to_string(),
+                        effect: eff.to_string(),
+                    })
+            }),
+            "expected E2001 with Fix::AddEffect({fn_name}, {eff}), got: {err_diags:?}"
+        );
+    }
+    assert!(err_diags.iter().any(|d| d.code == "E2003"));
+    assert!(err_diags.iter().any(|d| d.code == "E1001" && d.message.contains("nonexistent")));
+}
+
+#[test]
+fn systems_concurrency_primitives_and_async_io_extensions() {
+    let ok_src = r#"
+module test::conc_ok
+
+fn read_generic<T>(cell: RwCell<T>) -> T {
+  cell.read()
+}
+
+async fn run_conc() -> Result<Int, String>
+  effects [async.io]
+{
+  let root = CancelToken::new()
+  let child: CancelToken = root.child()
+  root.cancel()
+  let cancelled: Bool = child.is_cancelled()
+  let _ = cancelled
+
+  let counter: AtomicInt = AtomicInt::new(10)
+  let prev = counter.fetch_add(5)
+  counter.store(prev + 1)
+  let swapped: Bool = counter.compare_exchange(11, 20)
+  let val: Int = counter.load()
+
+  let cell: RwCell<Int> = RwCell::new(1)
+  cell.write(2)
+  let updated: Int = cell.update(|x| x + 3)
+  let generic_val: Int = read_generic(cell)
+
+  let ch: Channel<Int> = Channel::new()
+  let _ = ch.send(val + updated + generic_val)
+  let got: Option<Int> = ch.recv_timeout(50)
+
+  let f1: Future<Unit> = async_io.sleep_ms(1)
+  let f2: Future<Unit> = async_io.yield_now()
+  let timed: Result<Unit, String> = async_io.with_timeout(f1, 100).await
+  let _ = timed
+  let idx: Int = async_io.select_index([async_io.sleep_ms(5), f2]).await
+
+  match got {
+    Some(v) => if swapped { Ok(v + idx) } else { Ok(idx) },
+    None => Ok(idx),
+  }
+}
+
+test "mock async_io extensions" {
+  mock async_io {
+    fn with_timeout(fut: Future<Unit>, timeout_ms: Int) -> Future<Result<Unit, String>> effects [async.io] {
+      async_io.race([fut])
+    }
+    fn select_index(futs: List<Future<Unit>>) -> Future<Int> effects [async.io] {
+      async_io.select_index(futs)
+    }
+  }
+  let _ = 1
+}
+"#;
+    let diags = check_source("conc_ok.vt", ok_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+
+    let err_src = r#"
+module test::conc_err
+
+fn bad_conc() -> Unit {
+  let _t = CancelToken::new(1)
+  let a = AtomicInt::new("bad")
+  let _ = a.store("bad")
+  let _ = a.fetch_add(false)
+  let _ = a.compare_exchange("x", 1)
+
+  let cell: RwCell<Int> = RwCell::new(1)
+  cell.write("bad")
+  let _ = cell.update(|x| "bad")
+
+  let ch: Channel<Int> = Channel::new()
+  let _ = ch.recv_timeout("bad")
+  let _ = async_io.with_timeout(123, "ms")
+  let _ = async_io.select_index([123])
+  ()
+}
+"#;
+    let err_diags = check_source("conc_err.vt", err_src);
+    assert!(
+        err_diags.iter().any(|d| d.code == "E2001" && d.message.contains("async.io")),
+        "expected E2001 for async.io, got: {err_diags:?}"
+    );
+    assert!(
+        err_diags.iter().filter(|d| d.code == "E2003").count() >= 9,
+        "expected >= 9 E2003 errors, got: {err_diags:?}"
+    );
+}
+
+#[test]
+fn incremental_check_program_cached_hits_and_invalidates() {
+    let tmp = TempDir::new("check_cache");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).expect("create src");
+
+    let manifest_path = root.join("vitro.toml");
+    let main_path = root.join("src/main.vt");
+    let helper_path = root.join("src/helper.vt");
+    let cache_dir = root.join(".vitro-cache");
+
+    fs::write(
+        &manifest_path,
+        "[package]\nname = \"cached_app\"\nversion = \"0.1.0\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        &helper_path,
+        "module helper\npub fn port() -> Result<Int, String> { tcp.listen(\"127.0.0.1:0\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "module main\nimport helper\nfn main() -> Unit {\n  let _ = helper::port()\n}\n",
+    )
+    .unwrap();
+
+    let prog1 = load_program(root).expect("load prog1");
+    let direct = check_program(&prog1);
+    let res1 = check_program_cached(&prog1, &cache_dir);
+    assert!(!res1.cache_hit);
+    assert_eq!(res1.report, direct);
+    assert!(!res1.report.is_ok());
+
+    let res2 = check_program_cached(&prog1, &cache_dir);
+    assert!(res2.cache_hit);
+    assert_eq!(res2.digest, res1.digest);
+    assert_eq!(res2.report, res1.report);
+
+    // Modify module source -> cache miss and updated diagnostics
+    fs::write(
+        &helper_path,
+        "module helper\npub fn port() -> Result<Int, String> effects [net.tcp] { tcp.listen(\"127.0.0.1:0\") }\n",
+    )
+    .unwrap();
+    fs::write(
+        &main_path,
+        "module main\nimport helper\nfn main() -> Unit effects [net.tcp] {\n  let _ = helper::port()\n}\n",
+    )
+    .unwrap();
+
+    let prog2 = load_program(root).expect("load prog2");
+    let res3 = check_program_cached(&prog2, &cache_dir);
+    assert!(!res3.cache_hit);
+    assert_ne!(res3.digest, res1.digest);
+    assert!(res3.report.is_ok(), "got diagnostics: {:?}", res3.report);
+
+    let res4 = check_program_cached(&prog2, &cache_dir);
+    assert!(res4.cache_hit);
+    assert_eq!(res4.digest, res3.digest);
+
+    // Modify vitro.toml -> cache invalidation
+    fs::write(
+        &manifest_path,
+        "[package]\nname = \"cached_app\"\nversion = \"0.2.0\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    let prog3 = load_program(root).expect("load prog3");
+    let res5 = check_program_cached(&prog3, &cache_dir);
+    assert!(!res5.cache_hit);
+    assert_ne!(res5.digest, res3.digest);
+    assert!(res5.report.is_ok());
+}
+
+#[test]
+fn audit_program_effects_reports_direct_and_transitive_privileged_calls() {
+    let tmp = TempDir::new("effect_audit");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).expect("create src");
+
+    fs::write(
+        root.join("vitro.toml"),
+        "[package]\nname = \"audit_app\"\nversion = \"0.1.0\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/net_ops.vt"),
+        r#"module net_ops
+
+pub struct Endpoint { addr: String }
+
+impl Endpoint {
+  pub fn bind(self) -> Result<Int, String> effects [net.tcp] {
+    tcp.listen(self.addr)
+  }
+}
+
+pub fn fetch_cfg(url: String) -> Result<String, String> effects [net.http] {
+  http.get(url)
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/sys_ops.vt"),
+        r#"module sys_ops
+
+pub fn pure_mask(a: Int, b: Int) -> Int {
+  bits.and(a, b)
+}
+
+pub fn read_only_info(path: String) -> Result<Bytes, String> effects [fs.read, sys.info] {
+  let _p = sys.pid()
+  fs.read_bytes(path)
+}
+
+pub fn run_all(path: String) -> Result<Unit, String>
+  effects [fs.write, db.write, sys.signal, ffi.unsafe]
+{
+  fs.write_bytes(path, Bytes::from_string("x"))?
+  let _ = sqlite.exec("app.db", "CREATE TABLE IF NOT EXISTS t(x INT)")?
+  sys.install_signal_trap("SIGTERM")?
+  let _ = ffi.call_c("libc", "abs", [-1])?
+  Ok(())
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.vt"),
+        r#"module main
+import net_ops
+import sys_ops
+
+fn start_net(ep: net_ops::Endpoint) -> Result<Int, String> effects [net.tcp, net.http] {
+  let _ = net_ops::fetch_cfg("http://127.0.0.1")?
+  ep.bind()
+}
+
+fn main() -> Unit
+  effects [net.tcp, net.http, fs.write, db.write, sys.signal, ffi.unsafe, fs.read, sys.info]
+{
+  let _m = sys_ops::pure_mask(7, 3)
+  let _ro = sys_ops::read_only_info("cfg.bin")
+  let ep = net_ops::Endpoint { addr: "127.0.0.1:0" }
+  let _ = start_net(ep)
+  let _ = sys_ops::run_all("out.bin")
+}
+"#,
+    )
+    .unwrap();
+
+    let prog = load_program(root).expect("load audit program");
+    let check = check_program(&prog);
+    assert!(check.is_ok(), "unexpected check errors: {:?}", check.diagnostics);
+
+    let audit = audit_program_effects(&prog);
+    assert!(!audit.is_clean());
+    assert_eq!(audit.modules_audited, 3);
+    assert_eq!(audit.functions_audited, 7);
+
+    for priv_eff in PRIVILEGED_EFFECTS {
+        assert!(
+            audit.privileged_effects.contains(&(*priv_eff).to_string()),
+            "missing {priv_eff} in {:?}",
+            audit.privileged_effects
+        );
+    }
+
+    // Pure and read-only functions must be excluded.
+    assert!(!audit.entries.iter().any(|e| e.function == "pure_mask"));
+    assert!(!audit.entries.iter().any(|e| e.function == "read_only_info"));
+
+    // Verify `main` sees all 6 privileged effects transitively via direct/transitive calls.
+    let main_entry = audit
+        .entries
+        .iter()
+        .find(|e| e.module == "main" && e.function == "main")
+        .expect("main entry");
+    assert!(main_entry.direct_effects.is_empty());
+    assert_eq!(main_entry.privileged_effects.len(), 6);
+    assert!(
+        main_entry
+            .direct_calls
+            .iter()
+            .any(|c| c.module == "main" && c.function == "start_net")
+    );
+    assert!(
+        main_entry
+            .direct_calls
+            .iter()
+            .any(|c| c.module == "sys_ops" && c.function == "run_all")
+    );
+    assert!(
+        main_entry
+            .transitive_calls
+            .iter()
+            .any(|c| c.module == "net_ops" && c.function == "Endpoint.bind")
+    );
+    assert!(
+        main_entry
+            .transitive_calls
+            .iter()
+            .any(|c| c.module == "net_ops" && c.function == "fetch_cfg")
+    );
+
+    let json = audit.to_json();
+    assert!(json.contains("\"schema_version\": \"0.1\""));
+    assert!(json.contains("\"privileged_count\": 5"));
+    assert!(json.contains("\"Endpoint.bind\""));
+    let human = audit.to_human();
+    assert!(human.contains("main::main"));
+    assert!(human.contains("transitive_calls:"));
+}
+
+#[test]
+fn beyond_bytebuf_and_all_stdlib_capabilities_type_and_mock_check() {
+    let ok_src = r#"
+module test::beyond_ok
+
+fn test_bytebuf_and_pure_stdlib() -> Result<Bytes, String> {
+  let buf: ByteBuf = ByteBuf::new()
+  let cap_buf = ByteBuf::with_capacity(64)
+  cap_buf.write_bytes(Bytes::from_string("hdr"))
+  cap_buf.write_string("ok")
+  cap_buf.write_u8(255)
+  cap_buf.write_u32_be(1024)
+  let _n: Int = cap_buf.len()
+  let frozen: Bytes = cap_buf.freeze()
+  cap_buf.clear()
+  buf.write_bytes(frozen)
+
+  let key = Bytes::from_string("secret-key-32-bytes-long-padding")
+  let nonce = Bytes::from_string("nonce-12byte")
+  let aad = Bytes::from_string("aad")
+  let mac: Bytes = crypto.hmac_sha256(key, frozen)
+  let mac_hex: String = crypto.hmac_sha256_hex(key, frozen)
+  let eq: Bool = crypto.constant_time_eq(mac, mac)
+  let b64: String = crypto.base64_encode(mac)
+  let _b64d: Bytes = crypto.base64_decode(b64)?
+  let b64u: String = crypto.base64url_encode(mac)
+  let _b64ud: Bytes = crypto.base64url_decode(b64u)?
+  let tok: String = crypto.jwt_sign_hs256("{\"sub\":\"1\"}", mac_hex)?
+  let _claims: String = crypto.jwt_verify_hs256(tok, mac_hex)?
+  let ct: Bytes = crypto.aead_encrypt(key, nonce, aad, frozen)?
+  let pt: Bytes = crypto.aead_decrypt(key, nonce, aad, ct)?
+
+  let v: Bytes = proto.encode_varint(300)
+  let decoded_v: List<Int> = proto.decode_varint(v, 0)?
+  let _ = decoded_v
+  let fv: Bytes = proto.encode_field_varint(1, 42)
+  let fb: Bytes = proto.encode_field_bytes(2, pt)
+  let fs_b: Bytes = proto.encode_field_string(3, "hi")
+  let combined: Bytes = fv.concat(fb).concat(fs_b)
+  let _fields: Map<String, List<Bytes>> = proto.decode_fields(combined)?
+  let gf: Bytes = proto.grpc_frame(combined)
+  let _gu: Bytes = proto.grpc_unframe(gf)?
+  let ws: Bytes = proto.ws_encode_frame(1, pt, false)
+  let _wsm: Map<String, String> = proto.ws_decode_frame(ws)?
+
+  let comp: Bytes = compress.lz4_compress(pt)
+  let decomp: Bytes = compress.lz4_decompress(comp, 4096)?
+  let _crc: Int = compress.crc32(decomp)
+
+  let _matched: Bool = regex.is_match("^v[0-9]+$", "v42")?
+  let _found: Option<String> = regex.find("[0-9]+", "abc123")?
+  let _all: List<String> = regex.find_all("\\w+", "a b")?
+  let _rep: String = regex.replace_all("[0-9]+", "v1", "2")?
+
+  let ts_s: String = time.format_rfc3339(1700000000000)
+  let ts_ms: Int = time.parse_rfc3339(ts_s)?
+  let ts2: Int = time.add_ms(ts_ms, 500)
+  let _diff: Int = time.diff_ms(ts2, ts_ms)
+
+  if eq {
+    Ok(buf.freeze())
+  } else {
+    Ok(decomp)
+  }
+}
+
+async fn test_effectful_stdlib(lid: Int) -> Result<Bytes, String>
+  effects [net.tcp, async.io, sys.random, obs.trace, ffi.unsafe]
+{
+  let rand: Bytes = crypto.random_bytes(16)?
+  let attrs: Map<String, String> = Map::new().set("service", "gw")
+  let sid: Int = otel.span_start("req", attrs)
+  otel.metric_inc("req.count", 1, attrs)
+  otel.metric_gauge("req.latency", 1.5, attrs)
+
+  let cid: Int = tcp.accept_async(lid).await?
+  let req: Bytes = tcp.read_async(cid, 1024).await?
+  let _wrote: Int = tcp.write_async(cid, req).await?
+
+  let t1: Int = tls.connect("example.com", 443, "/etc/ca.pem")?
+  let t2: Int = tls.connect_mtls("example.com", 443, "ca", "cert", "key")?
+  let _tw: Int = tls.write(t1, rand)?
+  let tr: Bytes = tls.read(t1, 128)?
+  tls.close(t1)?
+  tls.close(t2)?
+
+  let c_out: Bytes = ffi.call_c_bytes("libnative.dylib", "echo_bytes", tr, 256)?
+  otel.span_end(sid, "ok")
+  let _exp: String = otel.export_json()
+  Ok(c_out)
+}
+
+test "mock all beyond capabilities" {
+  mock tcp {
+    async fn accept_async(listener_id: Int) -> Result<Int, String> { Ok(listener_id + 1) }
+    async fn read_async(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> { Ok(Bytes::new()) }
+    async fn write_async(conn_id: Int, data: Bytes) -> Result<Int, String> { Ok(data.len()) }
+  }
+  mock crypto {
+    fn random_bytes(len: Int) -> Result<Bytes, String> { Ok(Bytes::new()) }
+    fn hmac_sha256_hex(key: Bytes, data: Bytes) -> String { "deadbeef" }
+  }
+  mock tls {
+    fn connect(host: String, port: Int, ca_cert_path: String) -> Result<Int, String> { Ok(1) }
+    fn connect_mtls(host: String, port: Int, ca_cert: String, client_cert: String, client_key: String) -> Result<Int, String> { Ok(2) }
+    fn read(conn_id: Int, max_bytes: Int) -> Result<Bytes, String> { Ok(Bytes::new()) }
+    fn write(conn_id: Int, data: Bytes) -> Result<Int, String> { Ok(data.len()) }
+    fn close(conn_id: Int) -> Result<Unit, String> { Ok(()) }
+  }
+  mock otel {
+    fn span_start(name: String, attrs: Map<String, String>) -> Int { 1 }
+    fn span_end(span_id: Int, status: String) -> Unit { () }
+    fn metric_inc(name: String, delta: Int, labels: Map<String, String>) -> Unit { () }
+    fn metric_gauge(name: String, value: Float, labels: Map<String, String>) -> Unit { () }
+    fn export_json() -> String { "{}" }
+  }
+  mock ffi {
+    fn call_c_bytes(lib_path: String, symbol: String, input: Bytes, out_cap: Int) -> Result<Bytes, String> {
+      Ok(input)
+    }
+  }
+  let _ = test_bytebuf_and_pure_stdlib()
+}
+"#;
+    let diags = check_source("beyond_ok.vt", ok_src);
+    assert!(diags.is_empty(), "expected 0 diagnostics, got: {diags:?}");
+}
+
+#[test]
+fn beyond_bytebuf_errors_missing_effects_and_bad_mocks() {
+    let err_src = r#"
+module test::beyond_err
+
+fn bad_bytebuf() -> Unit {
+  let _b1 = ByteBuf::new(1)
+  let _b2 = ByteBuf::with_capacity("nope")
+  let b = ByteBuf::new()
+  b.write_bytes("not_bytes")
+  b.write_string(123)
+  b.write_u8("bad")
+  b.write_u32_be(false)
+  let _l: String = b.len()
+  b.clear(1)
+  let _f: Int = b.freeze()
+  ()
+}
+
+async fn missing_async_tcp(lid: Int) -> Result<Int, String> {
+  tcp.accept_async(lid).await
+}
+fn missing_random() -> Result<Bytes, String> { crypto.random_bytes(8) }
+fn missing_tls() -> Result<Int, String> { tls.connect("a", 443, "ca") }
+fn missing_otel() -> String { otel.export_json() }
+fn missing_ffi_bytes() -> Result<Bytes, String> {
+  ffi.call_c_bytes("lib", "fn_b", Bytes::new(), 64)
+}
+
+mock crypto {
+  fn random_bytes(len: String) -> Int { 0 }
+}
+mock otel {
+  fn unknown_metric() -> Unit { () }
+}
+mock tls {
+  fn connect(host: String, port: String, ca: String) -> Int { 1 }
+}
+"#;
+    let diags = check_source("beyond_err.vt", err_src);
+    for (fn_name, eff) in [
+        ("missing_async_tcp", "net.tcp"),
+        ("missing_async_tcp", "async.io"),
+        ("missing_random", "sys.random"),
+        ("missing_tls", "net.tcp"),
+        ("missing_otel", "obs.trace"),
+        ("missing_ffi_bytes", "ffi.unsafe"),
+    ] {
+        assert!(
+            diags.iter().any(|d| {
+                d.code == "E2001"
+                    && d.fix == Some(Fix::AddEffect {
+                        target_fn: fn_name.to_string(),
+                        effect: eff.to_string(),
+                    })
+            }),
+            "expected E2001 with Fix::AddEffect({fn_name}, {eff}), got: {diags:?}"
+        );
+    }
+    assert!(
+        diags.iter().filter(|d| d.code == "E2003").count() >= 10,
+        "expected >= 10 E2003 errors, got: {diags:?}"
+    );
+    assert!(
+        diags
+            .iter()
+            .any(|d| d.code == "E1001" && d.message.contains("unknown_metric")),
+        "expected E1001 for unknown mock method, got: {diags:?}"
+    );
+}
+
+#[test]
+fn audit_program_tracks_sys_random_and_obs_trace_without_false_privileged() {
+    let tmp = TempDir::new("audit_beyond");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).expect("create src");
+    fs::write(
+        root.join("vitro.toml"),
+        "[package]\nname = \"audit_beyond\"\nversion = \"0.1.0\"\nentry = \"src/main.vt\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("src/main.vt"),
+        r#"module main
+
+fn gen_nonce() -> Result<Bytes, String> effects [sys.random, obs.trace] {
+  let sid = otel.span_start("nonce", Map::new())
+  let b = crypto.random_bytes(16)?
+  otel.span_end(sid, "ok")
+  Ok(b)
+}
+
+fn connect_with_nonce() -> Result<Int, String> effects [net.tcp, sys.random, obs.trace] {
+  let _n = gen_nonce()?
+  tls.connect("example.com", 443, "/etc/ca.pem")
+}
+
+fn main() -> Unit effects [net.tcp, sys.random, obs.trace] {
+  let _ = connect_with_nonce()
+}
+"#,
+    )
+    .unwrap();
+
+    let prog = load_program(root).expect("load program");
+    let check = check_program(&prog);
+    assert!(check.is_ok(), "unexpected errors: {:?}", check.diagnostics);
+
+    assert!(!vitro_check::is_privileged_effect("sys.random"));
+    assert!(!vitro_check::is_privileged_effect("obs.trace"));
+    assert_eq!(PRIVILEGED_EFFECTS.len(), 6);
+
+    let audit = audit_program_effects(&prog);
+    assert!(!audit.is_clean());
+    assert!(!audit.entries.iter().any(|e| e.function == "gen_nonce"));
+    let conn_entry = audit
+        .entries
+        .iter()
+        .find(|e| e.function == "connect_with_nonce")
+        .expect("connect_with_nonce entry");
+    assert_eq!(conn_entry.privileged_effects, vec!["net.tcp"]);
+    assert!(conn_entry.transitive_effects.contains(&"sys.random".to_string()));
+    assert!(conn_entry.transitive_effects.contains(&"obs.trace".to_string()));
 }

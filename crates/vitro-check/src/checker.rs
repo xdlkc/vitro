@@ -1,9 +1,21 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use vitro_syntax::*;
 
 use crate::diagnostic::{CheckReport, Diagnostic, Fix, Severity};
 use crate::project::LoadedProgram;
 use crate::types::Ty;
+
+#[derive(Debug, Clone)]
+pub(crate) struct RawFnAudit {
+    pub mod_idx: usize,
+    pub module_name: String,
+    pub file: String,
+    pub function: String,
+    pub line: usize,
+    pub declared_effects: BTreeSet<String>,
+    pub direct_effects: BTreeSet<String>,
+    pub direct_callees: BTreeSet<(usize, String)>,
+}
 
 #[derive(Debug, Clone)]
 struct CapMethodInfo {
@@ -45,6 +57,8 @@ struct FnInfo {
     params: Vec<(String, Ty)>,
     return_type: Ty,
     effects: Vec<(String, Span)>,
+    origin_module: usize,
+    origin_name: String,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +85,8 @@ struct ImplMethodInfo {
     params: Vec<(String, Ty)>,
     return_type: Ty,
     effects: Vec<String>,
+    origin_module: usize,
+    origin_label: String,
 }
 
 #[derive(Debug, Clone)]
@@ -125,13 +141,17 @@ struct ModuleExports {
 }
 
 pub fn check_module(file: &str, module: &Module) -> Vec<Diagnostic> {
-    let mut checker = Checker::new(file);
+    let mut checker = Checker::new(file, 0, module.path.join("::"));
     checker.collect_symbols(module, None, None);
     checker.check_all_items(module);
     checker.diagnostics
 }
 
 pub(crate) fn check_loaded_program(program: &LoadedProgram) -> CheckReport {
+    check_loaded_program_with_audit(program).0
+}
+
+pub(crate) fn check_loaded_program_with_audit(program: &LoadedProgram) -> (CheckReport, Vec<RawFnAudit>) {
     let n = program.modules.len();
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     for (idx, lm) in program.modules.iter().enumerate() {
@@ -152,25 +172,28 @@ pub(crate) fn check_loaded_program(program: &LoadedProgram) -> CheckReport {
     let mut checkers: Vec<Option<Checker<'_>>> = (0..n).map(|_| None).collect();
     for &idx in &order {
         let lm = &program.modules[idx];
-        let mut checker = Checker::new(&lm.file);
+        let mut checker = Checker::new(&lm.file, idx, lm.path.join("::"));
         checker.collect_symbols(&lm.module, Some((program, idx)), Some(&exports));
         exports[idx] = Some(checker.export_summary());
         checkers[idx] = Some(checker);
     }
 
     // Phase 2: Check all bodies in original module order
+    let mut all_audits = Vec::new();
     for (idx, lm) in program.modules.iter().enumerate() {
         if let Some(mut checker) = checkers[idx].take() {
             checker.check_all_items(&lm.module);
             diagnostics_by_mod[idx] = checker.diagnostics;
+            all_audits.extend(checker.fn_audits);
         }
     }
 
     let diagnostics = diagnostics_by_mod.into_iter().flatten().collect();
-    CheckReport {
+    let report = CheckReport {
         files_checked: program.modules.len(),
         diagnostics,
-    }
+    };
+    (report, all_audits)
 }
 
 fn topo_order(n: usize, deps: &[Vec<usize>]) -> Vec<usize> {
@@ -194,7 +217,10 @@ fn topo_order(n: usize, deps: &[Vec<usize>]) -> Vec<usize> {
 
 struct Checker<'a> {
     file: &'a str,
+    mod_idx: usize,
+    module_name: String,
     diagnostics: Vec<Diagnostic>,
+    fn_audits: Vec<RawFnAudit>,
 
     top_symbols: HashMap<String, TopSymbolEntry>,
     local_symbols: HashSet<String>,
@@ -217,10 +243,13 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(file: &'a str) -> Self {
+    fn new(file: &'a str, mod_idx: usize, module_name: String) -> Self {
         let mut checker = Self {
             file,
+            mod_idx,
+            module_name,
             diagnostics: Vec::new(),
+            fn_audits: Vec::new(),
             top_symbols: HashMap::new(),
             local_symbols: HashSet::new(),
             raw_aliases: HashMap::new(),
@@ -319,6 +348,46 @@ impl<'a> Checker<'a> {
         fs_methods.insert(
             "exists".to_string(),
             cap_method(vec![("path", Ty::String)], Ty::Bool, vec!["fs.read"]),
+        );
+        fs_methods.insert(
+            "read_bytes".to_string(),
+            cap_method(
+                vec![("path", Ty::String)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["fs.read"],
+            ),
+        );
+        fs_methods.insert(
+            "read_range".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("offset", Ty::Int), ("len", Ty::Int)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["fs.read"],
+            ),
+        );
+        fs_methods.insert(
+            "write_bytes".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("data", Ty::Bytes)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["fs.write"],
+            ),
+        );
+        fs_methods.insert(
+            "append_bytes".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("data", Ty::Bytes)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["fs.write"],
+            ),
+        );
+        fs_methods.insert(
+            "sync".to_string(),
+            cap_method(
+                vec![("path", Ty::String)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["fs.write"],
+            ),
         );
         self.capabilities.insert(
             "fs".to_string(),
@@ -723,6 +792,28 @@ impl<'a> Checker<'a> {
                 vec!["async.io"],
             ),
         );
+        async_io_methods.insert(
+            "with_timeout".to_string(),
+            cap_method(
+                vec![
+                    ("fut", Ty::Future(Box::new(Ty::Unknown))),
+                    ("timeout_ms", Ty::Int),
+                ],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Unknown),
+                    Box::new(Ty::String),
+                ))),
+                vec!["async.io"],
+            ),
+        );
+        async_io_methods.insert(
+            "select_index".to_string(),
+            cap_method(
+                vec![("futs", Ty::List(Box::new(Ty::Future(Box::new(Ty::Unknown)))))],
+                Ty::Future(Box::new(Ty::Int)),
+                vec!["async.io"],
+            ),
+        );
         self.capabilities.insert(
             "async_io".to_string(),
             CapabilityInfo {
@@ -847,6 +938,659 @@ impl<'a> Checker<'a> {
             "pg".to_string(),
             CapabilityInfo {
                 methods: pg_methods,
+            },
+        );
+
+        let mut bits_methods = HashMap::new();
+        bits_methods.insert(
+            "and".to_string(),
+            cap_method(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "or".to_string(),
+            cap_method(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "xor".to_string(),
+            cap_method(vec![("a", Ty::Int), ("b", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "not".to_string(),
+            cap_method(vec![("a", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "shl".to_string(),
+            cap_method(vec![("a", Ty::Int), ("n", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "shr".to_string(),
+            cap_method(vec![("a", Ty::Int), ("n", Ty::Int)], Ty::Int, vec![]),
+        );
+        bits_methods.insert(
+            "u32_be".to_string(),
+            cap_method(
+                vec![("b", Ty::Bytes), ("offset", Ty::Int)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        bits_methods.insert(
+            "put_u32_be".to_string(),
+            cap_method(vec![("n", Ty::Int)], Ty::Bytes, vec![]),
+        );
+        self.capabilities.insert(
+            "bits".to_string(),
+            CapabilityInfo {
+                methods: bits_methods,
+            },
+        );
+
+        let mut tcp_methods = HashMap::new();
+        tcp_methods.insert(
+            "listen".to_string(),
+            cap_method(
+                vec![("addr", Ty::String)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "local_addr".to_string(),
+            cap_method(
+                vec![("listener_id", Ty::Int)],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "accept".to_string(),
+            cap_method(
+                vec![("listener_id", Ty::Int), ("timeout_ms", Ty::Int)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "connect".to_string(),
+            cap_method(
+                vec![("addr", Ty::String), ("timeout_ms", Ty::Int)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "read".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("max_bytes", Ty::Int)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "write".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("data", Ty::Bytes)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "close".to_string(),
+            cap_method(
+                vec![("handle_id", Ty::Int)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "listen_unix".to_string(),
+            cap_method(
+                vec![("path", Ty::String)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "connect_unix".to_string(),
+            cap_method(
+                vec![("path", Ty::String), ("timeout_ms", Ty::Int)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tcp_methods.insert(
+            "accept_async".to_string(),
+            cap_method(
+                vec![("listener_id", Ty::Int)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Int),
+                    Box::new(Ty::String),
+                ))),
+                vec!["net.tcp", "async.io"],
+            ),
+        );
+        tcp_methods.insert(
+            "read_async".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("max_bytes", Ty::Int)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Bytes),
+                    Box::new(Ty::String),
+                ))),
+                vec!["net.tcp", "async.io"],
+            ),
+        );
+        tcp_methods.insert(
+            "write_async".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("data", Ty::Bytes)],
+                Ty::Future(Box::new(Ty::Result(
+                    Box::new(Ty::Int),
+                    Box::new(Ty::String),
+                ))),
+                vec!["net.tcp", "async.io"],
+            ),
+        );
+        self.capabilities.insert(
+            "tcp".to_string(),
+            CapabilityInfo {
+                methods: tcp_methods,
+            },
+        );
+
+        let mut sys_methods = HashMap::new();
+        sys_methods.insert(
+            "pid".to_string(),
+            cap_method(vec![], Ty::Int, vec!["sys.info"]),
+        );
+        sys_methods.insert(
+            "install_signal_trap".to_string(),
+            cap_method(
+                vec![("name", Ty::String)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["sys.signal"],
+            ),
+        );
+        sys_methods.insert(
+            "signal_triggered".to_string(),
+            cap_method(vec![("name", Ty::String)], Ty::Bool, vec!["sys.signal"]),
+        );
+        self.capabilities.insert(
+            "sys".to_string(),
+            CapabilityInfo {
+                methods: sys_methods,
+            },
+        );
+
+        let mut ffi_methods = HashMap::new();
+        ffi_methods.insert(
+            "call_c".to_string(),
+            cap_method(
+                vec![
+                    ("lib_path", Ty::String),
+                    ("symbol", Ty::String),
+                    ("args", Ty::List(Box::new(Ty::Int))),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["ffi.unsafe"],
+            ),
+        );
+        ffi_methods.insert(
+            "call_c_bytes".to_string(),
+            cap_method(
+                vec![
+                    ("lib_path", Ty::String),
+                    ("symbol", Ty::String),
+                    ("input", Ty::Bytes),
+                    ("out_cap", Ty::Int),
+                ],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["ffi.unsafe"],
+            ),
+        );
+        ffi_methods.insert(
+            "exec_plugin".to_string(),
+            cap_method(
+                vec![
+                    ("binary", Ty::String),
+                    ("stdin_bytes", Ty::Bytes),
+                    ("timeout_ms", Ty::Int),
+                ],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["ffi.unsafe"],
+            ),
+        );
+        self.capabilities.insert(
+            "ffi".to_string(),
+            CapabilityInfo {
+                methods: ffi_methods,
+            },
+        );
+
+        let mut crypto_methods = HashMap::new();
+        crypto_methods.insert(
+            "hmac_sha256".to_string(),
+            cap_method(
+                vec![("key", Ty::Bytes), ("data", Ty::Bytes)],
+                Ty::Bytes,
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "hmac_sha256_hex".to_string(),
+            cap_method(
+                vec![("key", Ty::Bytes), ("data", Ty::Bytes)],
+                Ty::String,
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "constant_time_eq".to_string(),
+            cap_method(
+                vec![("a", Ty::Bytes), ("b", Ty::Bytes)],
+                Ty::Bool,
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "base64_encode".to_string(),
+            cap_method(vec![("data", Ty::Bytes)], Ty::String, vec![]),
+        );
+        crypto_methods.insert(
+            "base64_decode".to_string(),
+            cap_method(
+                vec![("s", Ty::String)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "base64url_encode".to_string(),
+            cap_method(vec![("data", Ty::Bytes)], Ty::String, vec![]),
+        );
+        crypto_methods.insert(
+            "base64url_decode".to_string(),
+            cap_method(
+                vec![("s", Ty::String)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "jwt_sign_hs256".to_string(),
+            cap_method(
+                vec![("payload_json", Ty::String), ("secret", Ty::String)],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "jwt_verify_hs256".to_string(),
+            cap_method(
+                vec![("token", Ty::String), ("secret", Ty::String)],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "aead_encrypt".to_string(),
+            cap_method(
+                vec![
+                    ("key32", Ty::Bytes),
+                    ("nonce12", Ty::Bytes),
+                    ("aad", Ty::Bytes),
+                    ("plaintext", Ty::Bytes),
+                ],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "aead_decrypt".to_string(),
+            cap_method(
+                vec![
+                    ("key32", Ty::Bytes),
+                    ("nonce12", Ty::Bytes),
+                    ("aad", Ty::Bytes),
+                    ("ciphertext", Ty::Bytes),
+                ],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        crypto_methods.insert(
+            "random_bytes".to_string(),
+            cap_method(
+                vec![("len", Ty::Int)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["sys.random"],
+            ),
+        );
+        self.capabilities.insert(
+            "crypto".to_string(),
+            CapabilityInfo {
+                methods: crypto_methods,
+            },
+        );
+
+        let mut tls_methods = HashMap::new();
+        tls_methods.insert(
+            "connect".to_string(),
+            cap_method(
+                vec![
+                    ("host", Ty::String),
+                    ("port", Ty::Int),
+                    ("ca_cert_path", Ty::String),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tls_methods.insert(
+            "connect_mtls".to_string(),
+            cap_method(
+                vec![
+                    ("host", Ty::String),
+                    ("port", Ty::Int),
+                    ("ca_cert", Ty::String),
+                    ("client_cert", Ty::String),
+                    ("client_key", Ty::String),
+                ],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tls_methods.insert(
+            "read".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("max_bytes", Ty::Int)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tls_methods.insert(
+            "write".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int), ("data", Ty::Bytes)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        tls_methods.insert(
+            "close".to_string(),
+            cap_method(
+                vec![("conn_id", Ty::Int)],
+                Ty::Result(Box::new(Ty::Unit), Box::new(Ty::String)),
+                vec!["net.tcp"],
+            ),
+        );
+        self.capabilities.insert(
+            "tls".to_string(),
+            CapabilityInfo {
+                methods: tls_methods,
+            },
+        );
+
+        let mut proto_methods = HashMap::new();
+        proto_methods.insert(
+            "encode_varint".to_string(),
+            cap_method(vec![("n", Ty::Int)], Ty::Bytes, vec![]),
+        );
+        proto_methods.insert(
+            "decode_varint".to_string(),
+            cap_method(
+                vec![("b", Ty::Bytes), ("offset", Ty::Int)],
+                Ty::Result(Box::new(Ty::List(Box::new(Ty::Int))), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "encode_field_varint".to_string(),
+            cap_method(
+                vec![("field_num", Ty::Int), ("val", Ty::Int)],
+                Ty::Bytes,
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "encode_field_bytes".to_string(),
+            cap_method(
+                vec![("field_num", Ty::Int), ("data", Ty::Bytes)],
+                Ty::Bytes,
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "encode_field_string".to_string(),
+            cap_method(
+                vec![("field_num", Ty::Int), ("s", Ty::String)],
+                Ty::Bytes,
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "decode_fields".to_string(),
+            cap_method(
+                vec![("b", Ty::Bytes)],
+                Ty::Result(
+                    Box::new(Ty::Map(
+                        Box::new(Ty::String),
+                        Box::new(Ty::List(Box::new(Ty::Bytes))),
+                    )),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "grpc_frame".to_string(),
+            cap_method(vec![("payload", Ty::Bytes)], Ty::Bytes, vec![]),
+        );
+        proto_methods.insert(
+            "grpc_unframe".to_string(),
+            cap_method(
+                vec![("frame", Ty::Bytes)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "ws_encode_frame".to_string(),
+            cap_method(
+                vec![
+                    ("opcode", Ty::Int),
+                    ("payload", Ty::Bytes),
+                    ("masked", Ty::Bool),
+                ],
+                Ty::Bytes,
+                vec![],
+            ),
+        );
+        proto_methods.insert(
+            "ws_decode_frame".to_string(),
+            cap_method(
+                vec![("frame", Ty::Bytes)],
+                Ty::Result(
+                    Box::new(Ty::Map(Box::new(Ty::String), Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        self.capabilities.insert(
+            "proto".to_string(),
+            CapabilityInfo {
+                methods: proto_methods,
+            },
+        );
+
+        let mut compress_methods = HashMap::new();
+        compress_methods.insert(
+            "lz4_compress".to_string(),
+            cap_method(vec![("data", Ty::Bytes)], Ty::Bytes, vec![]),
+        );
+        compress_methods.insert(
+            "lz4_decompress".to_string(),
+            cap_method(
+                vec![("data", Ty::Bytes), ("max_size", Ty::Int)],
+                Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        compress_methods.insert(
+            "crc32".to_string(),
+            cap_method(vec![("data", Ty::Bytes)], Ty::Int, vec![]),
+        );
+        self.capabilities.insert(
+            "compress".to_string(),
+            CapabilityInfo {
+                methods: compress_methods,
+            },
+        );
+
+        let mut regex_methods = HashMap::new();
+        regex_methods.insert(
+            "is_match".to_string(),
+            cap_method(
+                vec![("pattern", Ty::String), ("text", Ty::String)],
+                Ty::Result(Box::new(Ty::Bool), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        regex_methods.insert(
+            "find".to_string(),
+            cap_method(
+                vec![("pattern", Ty::String), ("text", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::Option(Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        regex_methods.insert(
+            "find_all".to_string(),
+            cap_method(
+                vec![("pattern", Ty::String), ("text", Ty::String)],
+                Ty::Result(
+                    Box::new(Ty::List(Box::new(Ty::String))),
+                    Box::new(Ty::String),
+                ),
+                vec![],
+            ),
+        );
+        regex_methods.insert(
+            "replace_all".to_string(),
+            cap_method(
+                vec![
+                    ("pattern", Ty::String),
+                    ("text", Ty::String),
+                    ("replacement", Ty::String),
+                ],
+                Ty::Result(Box::new(Ty::String), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        self.capabilities.insert(
+            "regex".to_string(),
+            CapabilityInfo {
+                methods: regex_methods,
+            },
+        );
+
+        let mut time_methods = HashMap::new();
+        time_methods.insert(
+            "format_rfc3339".to_string(),
+            cap_method(vec![("epoch_ms", Ty::Int)], Ty::String, vec![]),
+        );
+        time_methods.insert(
+            "parse_rfc3339".to_string(),
+            cap_method(
+                vec![("s", Ty::String)],
+                Ty::Result(Box::new(Ty::Int), Box::new(Ty::String)),
+                vec![],
+            ),
+        );
+        time_methods.insert(
+            "add_ms".to_string(),
+            cap_method(
+                vec![("epoch_ms", Ty::Int), ("delta_ms", Ty::Int)],
+                Ty::Int,
+                vec![],
+            ),
+        );
+        time_methods.insert(
+            "diff_ms".to_string(),
+            cap_method(vec![("a_ms", Ty::Int), ("b_ms", Ty::Int)], Ty::Int, vec![]),
+        );
+        self.capabilities.insert(
+            "time".to_string(),
+            CapabilityInfo {
+                methods: time_methods,
+            },
+        );
+
+        let mut otel_methods = HashMap::new();
+        otel_methods.insert(
+            "span_start".to_string(),
+            cap_method(
+                vec![
+                    ("name", Ty::String),
+                    (
+                        "attrs",
+                        Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                    ),
+                ],
+                Ty::Int,
+                vec!["obs.trace"],
+            ),
+        );
+        otel_methods.insert(
+            "span_end".to_string(),
+            cap_method(
+                vec![("span_id", Ty::Int), ("status", Ty::String)],
+                Ty::Unit,
+                vec!["obs.trace"],
+            ),
+        );
+        otel_methods.insert(
+            "metric_inc".to_string(),
+            cap_method(
+                vec![
+                    ("name", Ty::String),
+                    ("delta", Ty::Int),
+                    (
+                        "labels",
+                        Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                    ),
+                ],
+                Ty::Unit,
+                vec!["obs.trace"],
+            ),
+        );
+        otel_methods.insert(
+            "metric_gauge".to_string(),
+            cap_method(
+                vec![
+                    ("name", Ty::String),
+                    ("value", Ty::Float),
+                    (
+                        "labels",
+                        Ty::Map(Box::new(Ty::String), Box::new(Ty::String)),
+                    ),
+                ],
+                Ty::Unit,
+                vec!["obs.trace"],
+            ),
+        );
+        otel_methods.insert(
+            "export_json".to_string(),
+            cap_method(vec![], Ty::String, vec!["obs.trace"]),
+        );
+        self.capabilities.insert(
+            "otel".to_string(),
+            CapabilityInfo {
+                methods: otel_methods,
             },
         );
     }
@@ -1396,6 +2140,8 @@ impl<'a> Checker<'a> {
                             params,
                             return_type,
                             effects,
+                            origin_module: self.mod_idx,
+                            origin_name: f.name.clone(),
                         },
                     );
                 }
@@ -1746,6 +2492,7 @@ impl<'a> Checker<'a> {
             }
 
             let _ = &self_tp;
+            let origin_label = format!("{target_key}.{}", m.name);
             methods.insert(
                 m.name.clone(),
                 ImplMethodInfo {
@@ -1754,6 +2501,8 @@ impl<'a> Checker<'a> {
                     params,
                     return_type: inner_ret,
                     effects,
+                    origin_module: self.mod_idx,
+                    origin_label,
                 },
             );
         }
@@ -1778,6 +2527,8 @@ impl<'a> Checker<'a> {
                                 params: def_params,
                                 return_type: def_ret,
                                 effects: def_m.effects.clone(),
+                                origin_module: self.mod_idx,
+                                origin_label: format!("{target_key}.{req_name}"),
                             },
                         );
                     } else {
@@ -1912,6 +2663,34 @@ impl<'a> Checker<'a> {
                         self.check_type_arg_count(name, args, 0, *span);
                         Ty::String
                     }
+                    "Bytes"
+                        if !self.top_symbols.contains_key("Bytes")
+                            && !self.raw_aliases.contains_key("Bytes") =>
+                    {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::Bytes
+                    }
+                    "ByteBuf"
+                        if !self.top_symbols.contains_key("ByteBuf")
+                            && !self.raw_aliases.contains_key("ByteBuf") =>
+                    {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::ByteBuf
+                    }
+                    "CancelToken"
+                        if !self.top_symbols.contains_key("CancelToken")
+                            && !self.raw_aliases.contains_key("CancelToken") =>
+                    {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::CancelToken
+                    }
+                    "AtomicInt"
+                        if !self.top_symbols.contains_key("AtomicInt")
+                            && !self.raw_aliases.contains_key("AtomicInt") =>
+                    {
+                        self.check_type_arg_count(name, args, 0, *span);
+                        Ty::AtomicInt
+                    }
                     "Unit" => {
                         self.check_type_arg_count(name, args, 0, *span);
                         Ty::Unit
@@ -2031,6 +2810,24 @@ impl<'a> Checker<'a> {
                         }
                         let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
                         Ty::Future(Box::new(inner))
+                    }
+                    "RwCell"
+                        if !self.top_symbols.contains_key("RwCell")
+                            && !self.raw_aliases.contains_key("RwCell") =>
+                    {
+                        if args.len() != 1 {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                *span,
+                                format!("`RwCell` expects 1 type argument, found {}", args.len()),
+                                None,
+                                None,
+                            );
+                            return Ty::RwCell(Box::new(Ty::Unknown));
+                        }
+                        let inner = self.resolve_type_expr_inner(&args[0], type_params, visiting);
+                        Ty::RwCell(Box::new(inner))
                     }
                     other => {
                         if args.is_empty()
@@ -2322,6 +3119,8 @@ impl<'a> Checker<'a> {
                 allow_await: m.is_async,
                 declared_effects,
                 used_effects: HashSet::new(),
+                direct_effects: BTreeSet::new(),
+                direct_callees: BTreeSet::new(),
                 allow_all_effects: false,
                 loop_depth: 0,
                 scopes: vec![HashMap::new()],
@@ -2395,6 +3194,8 @@ impl<'a> Checker<'a> {
                 .map(|(name, _)| name.clone())
                 .collect(),
             used_effects: HashSet::new(),
+            direct_effects: BTreeSet::new(),
+            direct_callees: BTreeSet::new(),
             allow_all_effects: false,
             loop_depth: 0,
             scopes: vec![HashMap::new()],
@@ -2447,6 +3248,17 @@ impl<'a> Checker<'a> {
                 );
             }
         }
+
+        self.fn_audits.push(RawFnAudit {
+            mod_idx: self.mod_idx,
+            module_name: self.module_name.clone(),
+            file: self.file.to_string(),
+            function: func.name.clone(),
+            line: func.span.line,
+            declared_effects: ctx.declared_effects.into_iter().collect(),
+            direct_effects: ctx.direct_effects,
+            direct_callees: ctx.direct_callees,
+        });
     }
 
     fn check_impl(&mut self, im: &ImplDecl) {
@@ -2508,6 +3320,8 @@ impl<'a> Checker<'a> {
                 allow_await: m.is_async,
                 declared_effects,
                 used_effects: HashSet::new(),
+                direct_effects: BTreeSet::new(),
+                direct_callees: BTreeSet::new(),
                 allow_all_effects: false,
                 loop_depth: 0,
                 scopes: vec![HashMap::new()],
@@ -2555,6 +3369,17 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+
+            self.fn_audits.push(RawFnAudit {
+                mod_idx: self.mod_idx,
+                module_name: self.module_name.clone(),
+                file: self.file.to_string(),
+                function: method_label,
+                line: m.span.line,
+                declared_effects: ctx.declared_effects.into_iter().collect(),
+                direct_effects: ctx.direct_effects,
+                direct_callees: ctx.direct_callees,
+            });
         }
     }
 
@@ -2568,6 +3393,8 @@ impl<'a> Checker<'a> {
             allow_await: true,
             declared_effects: HashSet::new(),
             used_effects: HashSet::new(),
+            direct_effects: BTreeSet::new(),
+            direct_callees: BTreeSet::new(),
             allow_all_effects: true,
             loop_depth: 0,
             scopes: vec![HashMap::new()],
@@ -2711,6 +3538,8 @@ impl<'a> Checker<'a> {
                 allow_await: method.is_async,
                 declared_effects: method.effects.iter().map(EffectRef::as_dotted).collect(),
                 used_effects: HashSet::new(),
+                direct_effects: BTreeSet::new(),
+                direct_callees: BTreeSet::new(),
                 allow_all_effects: false,
                 loop_depth: 0,
                 scopes: vec![HashMap::new()],
@@ -3850,6 +4679,147 @@ impl<'a> Checker<'a> {
                         _ => Ty::Channel(Box::new(Ty::Unknown)),
                     };
                 }
+                if segments.len() == 2
+                    && segments[0] == "Bytes"
+                    && !self.top_symbols.contains_key("Bytes")
+                {
+                    match segments[1].as_str() {
+                        "new" => {
+                            for a in args {
+                                self.check_expr(a, ctx, in_contract, None);
+                            }
+                            self.check_arity("Bytes::new", 0, args.len(), call_span);
+                            return Ty::Bytes;
+                        }
+                        "from_string" => {
+                            let params = [("s".to_string(), Ty::String)];
+                            let arg_tys = self.check_args_with_expected(
+                                args,
+                                &[Some(&Ty::String)],
+                                ctx,
+                                in_contract,
+                            );
+                            self.check_call_args(
+                                "Bytes::from_string",
+                                &params,
+                                &arg_tys,
+                                args,
+                                call_span,
+                            );
+                            return Ty::Bytes;
+                        }
+                        "from_list" => {
+                            let list_int = Ty::List(Box::new(Ty::Int));
+                            let params = [("xs".to_string(), list_int.clone())];
+                            let arg_tys = self.check_args_with_expected(
+                                args,
+                                &[Some(&list_int)],
+                                ctx,
+                                in_contract,
+                            );
+                            self.check_call_args(
+                                "Bytes::from_list",
+                                &params,
+                                &arg_tys,
+                                args,
+                                call_span,
+                            );
+                            return Ty::Bytes;
+                        }
+                        "from_hex" => {
+                            let params = [("hex".to_string(), Ty::String)];
+                            let arg_tys = self.check_args_with_expected(
+                                args,
+                                &[Some(&Ty::String)],
+                                ctx,
+                                in_contract,
+                            );
+                            self.check_call_args(
+                                "Bytes::from_hex",
+                                &params,
+                                &arg_tys,
+                                args,
+                                call_span,
+                            );
+                            return Ty::Result(Box::new(Ty::Bytes), Box::new(Ty::String));
+                        }
+                        _ => {}
+                    }
+                }
+                if segments.len() == 2
+                    && segments[0] == "ByteBuf"
+                    && !self.top_symbols.contains_key("ByteBuf")
+                {
+                    match segments[1].as_str() {
+                        "new" => {
+                            for a in args {
+                                self.check_expr(a, ctx, in_contract, None);
+                            }
+                            self.check_arity("ByteBuf::new", 0, args.len(), call_span);
+                            return Ty::ByteBuf;
+                        }
+                        "with_capacity" => {
+                            let params = [("cap".to_string(), Ty::Int)];
+                            let arg_tys = self.check_args_with_expected(
+                                args,
+                                &[Some(&Ty::Int)],
+                                ctx,
+                                in_contract,
+                            );
+                            self.check_call_args(
+                                "ByteBuf::with_capacity",
+                                &params,
+                                &arg_tys,
+                                args,
+                                call_span,
+                            );
+                            return Ty::ByteBuf;
+                        }
+                        _ => {}
+                    }
+                }
+                if segments.len() == 2
+                    && segments[0] == "CancelToken"
+                    && segments[1] == "new"
+                    && !self.top_symbols.contains_key("CancelToken")
+                {
+                    for a in args {
+                        self.check_expr(a, ctx, in_contract, None);
+                    }
+                    self.check_arity("CancelToken::new", 0, args.len(), call_span);
+                    return Ty::CancelToken;
+                }
+                if segments.len() == 2
+                    && segments[0] == "AtomicInt"
+                    && segments[1] == "new"
+                    && !self.top_symbols.contains_key("AtomicInt")
+                {
+                    let params = [("val".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("AtomicInt::new", &params, &arg_tys, args, call_span);
+                    return Ty::AtomicInt;
+                }
+                if segments.len() == 2
+                    && segments[0] == "RwCell"
+                    && segments[1] == "new"
+                    && !self.top_symbols.contains_key("RwCell")
+                {
+                    let exp_inner = match expected {
+                        Some(Ty::RwCell(inner)) => Some(inner.as_ref()),
+                        _ => None,
+                    };
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[exp_inner], ctx, in_contract);
+                    self.check_arity("RwCell::new", 1, args.len(), call_span);
+                    let inner_ty = arg_tys
+                        .into_iter()
+                        .next()
+                        .filter(|t| *t != Ty::Unknown)
+                        .or_else(|| exp_inner.cloned())
+                        .unwrap_or(Ty::Unknown);
+                    return Ty::RwCell(Box::new(inner_ty));
+                }
 
                 // Check module-qualified function call `mod::fn(...)`
                 if segments.len() >= 2 {
@@ -4081,7 +5051,9 @@ impl<'a> Checker<'a> {
         }
 
         let effects: Vec<String> = fn_info.effects.iter().map(|(e, _)| e.clone()).collect();
-        self.record_and_check_effects(&effects, call_span, ctx, in_contract);
+        self.record_and_check_effects(&effects, call_span, ctx, in_contract, false);
+        ctx.direct_callees
+            .insert((fn_info.origin_module, fn_info.origin_name.clone()));
 
         let ret_sub = self.substitute_ty_with_assocs(&fn_info.return_type, &subst, &fn_info.type_bounds);
         replace_type_vars_with_unknown(&ret_sub, &fn_info.type_params)
@@ -4331,7 +5303,7 @@ impl<'a> Checker<'a> {
                         args,
                         call_span,
                     );
-                    self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                    self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                     let ret = substitute_ty(&m_info.return_type, &self_subst);
                     return Some(if m_info.is_async {
                         Ty::Future(Box::new(ret))
@@ -4376,7 +5348,7 @@ impl<'a> Checker<'a> {
                     args,
                     call_span,
                 );
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 let ret = m_info.return_type.clone();
                 return Some(if m_info.is_async {
                     Ty::Future(Box::new(ret))
@@ -4418,7 +5390,9 @@ impl<'a> Checker<'a> {
                 args,
                 call_span,
             );
-            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, false);
+            ctx.direct_callees
+                .insert((m_info.origin_module, m_info.origin_label));
             return Some(if m_info.is_async {
                 Ty::Future(Box::new(m_info.return_type))
             } else {
@@ -4481,7 +5455,7 @@ impl<'a> Checker<'a> {
                     );
                     Ty::Unknown
                 };
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return Ty::Result(Box::new(target_ty), Box::new(Ty::String));
             }
             if !type_args.is_empty() {
@@ -4536,7 +5510,7 @@ impl<'a> Checker<'a> {
                         Ty::Unknown
                     }
                 };
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return Ty::Task(Box::new(inner_ty));
             }
             if cap_name == "task" && method == "parallel_map" {
@@ -4612,7 +5586,7 @@ impl<'a> Checker<'a> {
                 for extra in args.iter().skip(2) {
                     self.check_expr(extra, ctx, in_contract, None);
                 }
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return Ty::List(Box::new(out_elem));
             }
             if cap_name == "async_io" && method == "join_all" {
@@ -4667,7 +5641,7 @@ impl<'a> Checker<'a> {
                 for extra in args.iter().skip(1) {
                     self.check_expr(extra, ctx, in_contract, None);
                 }
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return Ty::Future(Box::new(Ty::List(Box::new(inner_ty))));
             }
             if cap_name == "async_io" && method == "race" {
@@ -4722,7 +5696,7 @@ impl<'a> Checker<'a> {
                 for extra in args.iter().skip(1) {
                     self.check_expr(extra, ctx, in_contract, None);
                 }
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return Ty::Future(Box::new(Ty::Result(
                     Box::new(inner_ty),
                     Box::new(Ty::String),
@@ -4757,14 +5731,114 @@ impl<'a> Checker<'a> {
                 for extra in args.iter().skip(1) {
                     self.check_expr(extra, ctx, in_contract, None);
                 }
-                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
                 return inner_ty;
+            }
+            if cap_name == "async_io" && method == "with_timeout" {
+                self.check_arity("async_io.with_timeout", 2, args.len(), call_span);
+                let exp_fut = match expected {
+                    Some(Ty::Future(inner)) => match inner.as_ref() {
+                        Ty::Result(ok, _) => Some(Ty::Future(ok.clone())),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let inner_ty = if let Some(arg0) = args.first() {
+                    let arg0_ty = self.check_expr(arg0, ctx, in_contract, exp_fut.as_ref());
+                    match arg0_ty {
+                        Ty::Future(inner) => *inner,
+                        Ty::Unknown => Ty::Unknown,
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                arg0.span,
+                                format!(
+                                    "argument `fut` of `async_io.with_timeout` expects `Future<_>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                            Ty::Unknown
+                        }
+                    }
+                } else {
+                    Ty::Unknown
+                };
+                if let Some(arg1) = args.get(1) {
+                    let arg1_ty = self.check_expr(arg1, ctx, in_contract, Some(&Ty::Int));
+                    if !arg1_ty.is_compatible(&Ty::Int) {
+                        self.emit(
+                            "E2003",
+                            Severity::Error,
+                            arg1.span,
+                            format!(
+                                "argument `timeout_ms` of `async_io.with_timeout` expects `Int`, found `{}`",
+                                arg1_ty.display()
+                            ),
+                            None,
+                            None,
+                        );
+                    }
+                }
+                for extra in args.iter().skip(2) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
+                return Ty::Future(Box::new(Ty::Result(
+                    Box::new(inner_ty),
+                    Box::new(Ty::String),
+                )));
+            }
+            if cap_name == "async_io" && method == "select_index" {
+                self.check_arity("async_io.select_index", 1, args.len(), call_span);
+                if let Some(arg) = args.first() {
+                    let arg_ty = self.check_expr(arg, ctx, in_contract, None);
+                    match arg_ty {
+                        Ty::List(item_ty) => match *item_ty {
+                            Ty::Future(_) | Ty::Unknown => {}
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    arg.span,
+                                    format!(
+                                        "argument `futs` of `async_io.select_index` expects `List<Future<_>>`, found `List<{}>`",
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                        },
+                        Ty::Unknown => {}
+                        other => {
+                            self.emit(
+                                "E2003",
+                                Severity::Error,
+                                arg.span,
+                                format!(
+                                    "argument `futs` of `async_io.select_index` expects `List<Future<_>>`, found `{}`",
+                                    other.display()
+                                ),
+                                None,
+                                None,
+                            );
+                        }
+                    }
+                }
+                for extra in args.iter().skip(1) {
+                    self.check_expr(extra, ctx, in_contract, None);
+                }
+                self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
+                return Ty::Future(Box::new(Ty::Int));
             }
             let full_name = format!("{cap_name}.{method}");
             let exp_opts: Vec<Option<&Ty>> = m_info.params.iter().map(|(_, t)| Some(t)).collect();
             let arg_tys = self.check_args_with_expected(args, &exp_opts, ctx, in_contract);
             self.check_call_args(&full_name, &m_info.params, &arg_tys, args, call_span);
-            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract);
+            self.record_and_check_effects(&m_info.effects, call_span, ctx, in_contract, true);
             return m_info.return_type.clone();
         }
         for a in args {
@@ -6227,6 +7301,13 @@ impl<'a> Checker<'a> {
                     self.check_arity("Channel.recv", 0, args.len(), call_span);
                     Some(Ty::Option(inner.clone()))
                 }
+                "recv_timeout" => {
+                    let params = [("timeout_ms".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("Channel.recv_timeout", &params, &arg_tys, args, call_span);
+                    Some(Ty::Option(inner.clone()))
+                }
                 "try_recv" => {
                     let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("Channel.try_recv", 0, args.len(), call_span);
@@ -6244,6 +7325,284 @@ impl<'a> Checker<'a> {
                     let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
                     self.check_arity("Future.is_ready", 0, args.len(), call_span);
                     Some(Ty::Bool)
+                }
+                _ => None,
+            },
+            Ty::Bytes => match method {
+                "len" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Bytes.len", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                "is_empty" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Bytes.is_empty", 0, args.len(), call_span);
+                    Some(Ty::Bool)
+                }
+                "get" => {
+                    let params = [("i".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("Bytes.get", &params, &arg_tys, args, call_span);
+                    Some(Ty::Option(Box::new(Ty::Int)))
+                }
+                "slice" => {
+                    let params = [
+                        ("start".to_string(), Ty::Int),
+                        ("end".to_string(), Ty::Int),
+                    ];
+                    let arg_tys = self.check_args_with_expected(
+                        args,
+                        &[Some(&Ty::Int), Some(&Ty::Int)],
+                        ctx,
+                        in_contract,
+                    );
+                    self.check_call_args("Bytes.slice", &params, &arg_tys, args, call_span);
+                    Some(Ty::Bytes)
+                }
+                "concat" => {
+                    let params = [("other".to_string(), Ty::Bytes)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Bytes)], ctx, in_contract);
+                    self.check_call_args("Bytes.concat", &params, &arg_tys, args, call_span);
+                    Some(Ty::Bytes)
+                }
+                "push" => {
+                    let params = [("b".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("Bytes.push", &params, &arg_tys, args, call_span);
+                    Some(Ty::Bytes)
+                }
+                "to_string" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Bytes.to_string", 0, args.len(), call_span);
+                    Some(Ty::Result(Box::new(Ty::String), Box::new(Ty::String)))
+                }
+                "to_hex" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Bytes.to_hex", 0, args.len(), call_span);
+                    Some(Ty::String)
+                }
+                "to_list" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("Bytes.to_list", 0, args.len(), call_span);
+                    Some(Ty::List(Box::new(Ty::Int)))
+                }
+                "starts_with" => {
+                    let params = [("prefix".to_string(), Ty::Bytes)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Bytes)], ctx, in_contract);
+                    self.check_call_args("Bytes.starts_with", &params, &arg_tys, args, call_span);
+                    Some(Ty::Bool)
+                }
+                "find" => {
+                    let params = [("needle".to_string(), Ty::Bytes)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Bytes)], ctx, in_contract);
+                    self.check_call_args("Bytes.find", &params, &arg_tys, args, call_span);
+                    Some(Ty::Option(Box::new(Ty::Int)))
+                }
+                _ => None,
+            },
+            Ty::ByteBuf => match method {
+                "write_bytes" => {
+                    let params = [("b".to_string(), Ty::Bytes)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Bytes)], ctx, in_contract);
+                    self.check_call_args("ByteBuf.write_bytes", &params, &arg_tys, args, call_span);
+                    Some(Ty::Unit)
+                }
+                "write_string" => {
+                    let params = [("s".to_string(), Ty::String)];
+                    let arg_tys = self.check_args_with_expected(
+                        args,
+                        &[Some(&Ty::String)],
+                        ctx,
+                        in_contract,
+                    );
+                    self.check_call_args(
+                        "ByteBuf.write_string",
+                        &params,
+                        &arg_tys,
+                        args,
+                        call_span,
+                    );
+                    Some(Ty::Unit)
+                }
+                "write_u8" => {
+                    let params = [("v".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("ByteBuf.write_u8", &params, &arg_tys, args, call_span);
+                    Some(Ty::Unit)
+                }
+                "write_u32_be" => {
+                    let params = [("v".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args(
+                        "ByteBuf.write_u32_be",
+                        &params,
+                        &arg_tys,
+                        args,
+                        call_span,
+                    );
+                    Some(Ty::Unit)
+                }
+                "len" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("ByteBuf.len", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                "clear" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("ByteBuf.clear", 0, args.len(), call_span);
+                    Some(Ty::Unit)
+                }
+                "freeze" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("ByteBuf.freeze", 0, args.len(), call_span);
+                    Some(Ty::Bytes)
+                }
+                _ => None,
+            },
+            Ty::CancelToken => match method {
+                "cancel" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("CancelToken.cancel", 0, args.len(), call_span);
+                    Some(Ty::Unit)
+                }
+                "is_cancelled" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("CancelToken.is_cancelled", 0, args.len(), call_span);
+                    Some(Ty::Bool)
+                }
+                "child" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("CancelToken.child", 0, args.len(), call_span);
+                    Some(Ty::CancelToken)
+                }
+                _ => None,
+            },
+            Ty::AtomicInt => match method {
+                "load" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("AtomicInt.load", 0, args.len(), call_span);
+                    Some(Ty::Int)
+                }
+                "store" => {
+                    let params = [("val".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("AtomicInt.store", &params, &arg_tys, args, call_span);
+                    Some(Ty::Unit)
+                }
+                "fetch_add" => {
+                    let params = [("delta".to_string(), Ty::Int)];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&Ty::Int)], ctx, in_contract);
+                    self.check_call_args("AtomicInt.fetch_add", &params, &arg_tys, args, call_span);
+                    Some(Ty::Int)
+                }
+                "compare_exchange" => {
+                    let params = [
+                        ("expected".to_string(), Ty::Int),
+                        ("new_val".to_string(), Ty::Int),
+                    ];
+                    let arg_tys = self.check_args_with_expected(
+                        args,
+                        &[Some(&Ty::Int), Some(&Ty::Int)],
+                        ctx,
+                        in_contract,
+                    );
+                    self.check_call_args(
+                        "AtomicInt.compare_exchange",
+                        &params,
+                        &arg_tys,
+                        args,
+                        call_span,
+                    );
+                    Some(Ty::Bool)
+                }
+                _ => None,
+            },
+            Ty::RwCell(inner) => match method {
+                "read" => {
+                    let _ = self.check_args_with_expected(args, &[], ctx, in_contract);
+                    self.check_arity("RwCell.read", 0, args.len(), call_span);
+                    Some((**inner).clone())
+                }
+                "write" => {
+                    let params = [("val".to_string(), (**inner).clone())];
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(inner)], ctx, in_contract);
+                    self.check_call_args("RwCell.write", &params, &arg_tys, args, call_span);
+                    if **inner == Ty::Unknown
+                        && args.len() == 1
+                        && let Some(val_ty) = arg_tys.first()
+                        && *val_ty != Ty::Unknown
+                        && let ExprKind::Ident(var_name) = &receiver.kind
+                    {
+                        ctx.update_binding_ty(var_name, Ty::RwCell(Box::new(val_ty.clone())));
+                    }
+                    Some(Ty::Unit)
+                }
+                "update" => {
+                    self.check_arity("RwCell.update", 1, args.len(), call_span);
+                    let exp_ret = if **inner == Ty::Unknown {
+                        expected.cloned().unwrap_or(Ty::Unknown)
+                    } else {
+                        (**inner).clone()
+                    };
+                    let exp_fn = Ty::Fn(vec![(**inner).clone()], Box::new(exp_ret));
+                    let arg_tys =
+                        self.check_args_with_expected(args, &[Some(&exp_fn)], ctx, in_contract);
+                    let mut final_ty = (**inner).clone();
+                    if let Some(arg_ty) = arg_tys.first() {
+                        match arg_ty {
+                            Ty::Fn(p_tys, r_ty) => {
+                                if p_tys.len() != 1
+                                    || !self.ty_is_compatible(&p_tys[0], inner)
+                                    || !self.ty_is_compatible(r_ty, inner)
+                                {
+                                    self.emit(
+                                        "E2003",
+                                        Severity::Error,
+                                        args[0].span,
+                                        format!(
+                                            "`RwCell.update` callback expects `Fn({}) -> {}`, found `{}`",
+                                            inner.display(),
+                                            inner.display(),
+                                            arg_ty.display()
+                                        ),
+                                        None,
+                                        None,
+                                    );
+                                }
+                                if final_ty == Ty::Unknown && **r_ty != Ty::Unknown {
+                                    final_ty = (**r_ty).clone();
+                                }
+                            }
+                            Ty::Unknown => {}
+                            other => {
+                                self.emit(
+                                    "E2003",
+                                    Severity::Error,
+                                    args[0].span,
+                                    format!(
+                                        "`RwCell.update` expects a function `Fn({}) -> {}`, found `{}`",
+                                        inner.display(),
+                                        inner.display(),
+                                        other.display()
+                                    ),
+                                    None,
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    Some(final_ty)
                 }
                 _ => None,
             },
@@ -6310,6 +7669,7 @@ impl<'a> Checker<'a> {
             (Ty::Task(a), Ty::Task(b)) => self.ty_is_compatible(a, b),
             (Ty::Channel(a), Ty::Channel(b)) => self.ty_is_compatible(a, b),
             (Ty::Future(a), Ty::Future(b)) => self.ty_is_compatible(a, b),
+            (Ty::RwCell(a), Ty::RwCell(b)) => self.ty_is_compatible(a, b),
             _ => false,
         }
     }
@@ -6433,6 +7793,9 @@ impl<'a> Checker<'a> {
             Ty::Future(inner) => Ty::Future(Box::new(
                 self.substitute_ty_with_assocs(inner, subst, bounds),
             )),
+            Ty::RwCell(inner) => Ty::RwCell(Box::new(
+                self.substitute_ty_with_assocs(inner, subst, bounds),
+            )),
             Ty::Fn(params, ret) => Ty::Fn(
                 params
                     .iter()
@@ -6450,9 +7813,13 @@ impl<'a> Checker<'a> {
         span: Span,
         ctx: &mut FnCtx,
         in_contract: bool,
+        is_direct: bool,
     ) {
         for eff in effects {
             ctx.used_effects.insert(eff.clone());
+            if is_direct {
+                ctx.direct_effects.insert(eff.clone());
+            }
             if in_contract {
                 self.emit(
                     "E2001",
@@ -6494,6 +7861,8 @@ struct FnCtx {
     allow_await: bool,
     declared_effects: HashSet<String>,
     used_effects: HashSet<String>,
+    direct_effects: BTreeSet<String>,
+    direct_callees: BTreeSet<(usize, String)>,
     allow_all_effects: bool,
     loop_depth: usize,
     scopes: Vec<HashMap<String, Binding>>,
@@ -6505,6 +7874,10 @@ fn type_key_for_ty(ty: &Ty) -> Option<String> {
         Ty::Float => Some("Float".to_string()),
         Ty::Bool => Some("Bool".to_string()),
         Ty::String => Some("String".to_string()),
+        Ty::Bytes => Some("Bytes".to_string()),
+        Ty::ByteBuf => Some("ByteBuf".to_string()),
+        Ty::CancelToken => Some("CancelToken".to_string()),
+        Ty::AtomicInt => Some("AtomicInt".to_string()),
         Ty::Unit => Some("Unit".to_string()),
         Ty::Named(name) | Ty::Applied(name, _) => Some(name.clone()),
         Ty::List(_) => Some("List".to_string()),
@@ -6514,6 +7887,7 @@ fn type_key_for_ty(ty: &Ty) -> Option<String> {
         Ty::Task(_) => Some("Task".to_string()),
         Ty::Channel(_) => Some("Channel".to_string()),
         Ty::Future(_) => Some("Future".to_string()),
+        Ty::RwCell(_) => Some("RwCell".to_string()),
         _ => None,
     }
 }
@@ -6590,6 +7964,7 @@ fn substitute_ty(ty: &Ty, subst: &HashMap<String, Ty>) -> Ty {
         Ty::Task(inner) => Ty::Task(Box::new(substitute_ty(inner, subst))),
         Ty::Channel(inner) => Ty::Channel(Box::new(substitute_ty(inner, subst))),
         Ty::Future(inner) => Ty::Future(Box::new(substitute_ty(inner, subst))),
+        Ty::RwCell(inner) => Ty::RwCell(Box::new(substitute_ty(inner, subst))),
         Ty::Fn(params, ret) => Ty::Fn(
             params.iter().map(|p| substitute_ty(p, subst)).collect(),
             Box::new(substitute_ty(ret, subst)),
@@ -6630,6 +8005,9 @@ fn replace_type_vars_with_unknown(ty: &Ty, type_params: &[String]) -> Ty {
         Ty::Future(inner) => {
             Ty::Future(Box::new(replace_type_vars_with_unknown(inner, type_params)))
         }
+        Ty::RwCell(inner) => {
+            Ty::RwCell(Box::new(replace_type_vars_with_unknown(inner, type_params)))
+        }
         Ty::Fn(params, ret) => Ty::Fn(
             params
                 .iter()
@@ -6646,7 +8024,12 @@ fn ty_mentions_var(ty: &Ty, var_name: &str) -> bool {
         Ty::TypeVar(name) => name == var_name,
         Ty::AssocProj { base, .. } => base == var_name,
         Ty::Applied(_, args) => args.iter().any(|a| ty_mentions_var(a, var_name)),
-        Ty::Option(inner) | Ty::List(inner) | Ty::Task(inner) | Ty::Channel(inner) | Ty::Future(inner) => {
+        Ty::Option(inner)
+        | Ty::List(inner)
+        | Ty::Task(inner)
+        | Ty::Channel(inner)
+        | Ty::Future(inner)
+        | Ty::RwCell(inner) => {
             ty_mentions_var(inner, var_name)
         }
         Ty::Result(ok, err) => ty_mentions_var(ok, var_name) || ty_mentions_var(err, var_name),
@@ -6693,6 +8076,7 @@ fn unify_ty(
         (Ty::Task(f), Ty::Task(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Channel(f), Ty::Channel(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Future(f), Ty::Future(a)) => unify_ty(f, a, quantified, subst),
+        (Ty::RwCell(f), Ty::RwCell(a)) => unify_ty(f, a, quantified, subst),
         (Ty::Applied(fn1, fa), Ty::Applied(an1, aa)) if fn1 == an1 && fa.len() == aa.len() => {
             for (f, a) in fa.iter().zip(aa.iter()) {
                 unify_ty(f, a, quantified, subst);
@@ -6724,6 +8108,7 @@ fn merge_more_specific(a: &Ty, b: &Ty) -> Ty {
         (Ty::Task(x), Ty::Task(y)) => Ty::Task(Box::new(merge_more_specific(x, y))),
         (Ty::Channel(x), Ty::Channel(y)) => Ty::Channel(Box::new(merge_more_specific(x, y))),
         (Ty::Future(x), Ty::Future(y)) => Ty::Future(Box::new(merge_more_specific(x, y))),
+        (Ty::RwCell(x), Ty::RwCell(y)) => Ty::RwCell(Box::new(merge_more_specific(x, y))),
         (Ty::Applied(na, xa), Ty::Applied(nb, ya)) if na == nb && xa.len() == ya.len() => {
             Ty::Applied(
                 na.clone(),

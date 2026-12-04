@@ -2,7 +2,7 @@
 
 欢迎阅读 **《Vitro 实战指南》**！这是一本面向后端工程师、系统开发者以及 AI Coding Agent 协作工作流的实用中文教材，带你从零掌握 **Vitro 0.0.1** 的核心语法、代数类型、泛型与闭包、显式副作用、精化契约、确定性 *In Vitro* 沙箱测试、多文件工程、零 `rustc` 打包与原生 AOT 编译，以及与主流后端语言的深度横评实测。
 
-> 配套语言规范请参考 [Vitro 0.0.1 语言规范](../spec-v2.md) 与 [Vitro v1.0 语言规范](../spec-v1.md)。
+> 配套语言规范请参考 [Vitro 0.0.1 语言规范](../architecture/spec-v2.md) 与 [Vitro v1.0 语言规范](../architecture/spec-v1.md)。
 
 ---
 

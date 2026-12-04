@@ -1,0 +1,367 @@
+module demo::k8s_reconciler
+
+// Mini Kubernetes pod controller & reconciler loop.
+// Demonstrates desired/observed PodPhase & ReconcileAction enums, Channel workqueue
+// with recv_timeout, CancelToken shutdown, async_io.select_index / with_timeout
+// event multiplexing, AtomicInt counters, http + json API sync, and contracts.
+enum PodPhase {
+  Pending,
+  Running,
+  Succeeded,
+  Failed,
+  Terminating,
+}
+
+enum ReconcileAction {
+  NoOp,
+  CreatePod(String),
+  UpdateStatus { name: String, phase: PodPhase },
+  DeletePod(String),
+  RequeueAfterMs { name: String, delay_ms: Int },
+}
+
+struct PodState {
+  name: String,
+  desired_replicas: Int,
+  ready_replicas: Int,
+  observed: PodPhase,
+  deleting: Bool,
+}
+
+struct ReconcileMetrics {
+  reconciled: AtomicInt,
+  created: AtomicInt,
+  updated: AtomicInt,
+  deleted: AtomicInt,
+  requeued: AtomicInt,
+}
+
+fn new_metrics() -> ReconcileMetrics {
+  ReconcileMetrics {
+    reconciled: AtomicInt::new(0),
+    created: AtomicInt::new(0),
+    updated: AtomicInt::new(0),
+    deleted: AtomicInt::new(0),
+    requeued: AtomicInt::new(0),
+  }
+}
+
+pub fn phase_name(p: PodPhase) -> String {
+  match p {
+    PodPhase::Pending => "Pending",
+    PodPhase::Running => "Running",
+    PodPhase::Succeeded => "Succeeded",
+    PodPhase::Failed => "Failed",
+    PodPhase::Terminating => "Terminating",
+  }
+}
+
+pub fn parse_phase(raw: String) -> PodPhase {
+  if raw == "Running" {
+    PodPhase::Running
+  } else if raw == "Succeeded" {
+    PodPhase::Succeeded
+  } else if raw == "Failed" {
+    PodPhase::Failed
+  } else if raw == "Terminating" {
+    PodPhase::Terminating
+  } else {
+    PodPhase::Pending
+  }
+}
+
+pub fn plan_reconcile(
+  desired_replicas: Int,
+  ready_replicas: Int,
+  observed: PodPhase,
+  deleting: Bool,
+  pod_name: String,
+) -> ReconcileAction
+  requires desired_replicas >= 0
+  requires ready_replicas >= 0
+  ensures |act| match act {
+    ReconcileAction::NoOp => !deleting && ready_replicas == desired_replicas,
+    ReconcileAction::CreatePod(_) => !deleting && desired_replicas > ready_replicas,
+    ReconcileAction::UpdateStatus { .. } => !deleting,
+    ReconcileAction::DeletePod(_) => deleting,
+    ReconcileAction::RequeueAfterMs { .. } => true,
+  }
+{
+  if deleting {
+    return ReconcileAction::DeletePod(pod_name)
+  }
+  match observed {
+    PodPhase::Failed => ReconcileAction::RequeueAfterMs {
+      name: pod_name,
+      delay_ms: 50,
+    },
+    _ => {
+      if ready_replicas < desired_replicas {
+        ReconcileAction::CreatePod(pod_name)
+      } else if ready_replicas > desired_replicas {
+        ReconcileAction::UpdateStatus {
+          name: pod_name,
+          phase: PodPhase::Terminating,
+        }
+      } else {
+        match observed {
+          PodPhase::Running => ReconcileAction::NoOp,
+          _ => ReconcileAction::UpdateStatus {
+            name: pod_name,
+            phase: PodPhase::Running,
+          },
+        }
+      }
+    },
+  }
+}
+
+fn fetch_pod_from_apiserver(
+  api_base: String,
+  pod_name: String,
+) -> Result<PodState, String>
+  effects [net.http]
+{
+  let body = http.get(api_base + "/api/v1/pods/" + pod_name)?
+  let obj = json.parse_object(body)?
+  let phase_str = match obj["phase"] {
+    Some(s) => s,
+    None => "Pending",
+  }
+  let desired_str = match obj["desired"] {
+    Some(s) => s,
+    None => "1",
+  }
+  let ready_str = match obj["ready"] {
+    Some(s) => s,
+    None => "0",
+  }
+  let deleting_str = match obj["deleting"] {
+    Some(s) => s,
+    None => "false",
+  }
+  let desired = parse_int(desired_str)?
+  let ready = parse_int(ready_str)?
+  Ok(PodState {
+    name: pod_name,
+    desired_replicas: desired,
+    ready_replicas: ready,
+    observed: parse_phase(phase_str),
+    deleting: deleting_str == "true",
+  })
+}
+
+fn apply_action(
+  api_base: String,
+  act: ReconcileAction,
+  metrics: ReconcileMetrics,
+) -> Result<String, String>
+  effects [net.http]
+{
+  let _ = metrics.reconciled.fetch_add(1)
+  match act {
+    ReconcileAction::NoOp => Ok("noop"),
+    ReconcileAction::CreatePod(name) => {
+      let _ = metrics.created.fetch_add(1)
+      let payload = "{\"action\":\"create\",\"pod\":\"" + name + "\"}"
+      let resp = http.post(api_base + "/api/v1/pods/" + name + "/apply", payload, "application/json")?
+      Ok("created:" + resp)
+    },
+    ReconcileAction::UpdateStatus { name, phase } => {
+      let _ = metrics.updated.fetch_add(1)
+      let payload = "{\"action\":\"status\",\"phase\":\"" + phase_name(phase) + "\"}"
+      let resp = http.post(api_base + "/api/v1/pods/" + name + "/status", payload, "application/json")?
+      Ok("updated:" + resp)
+    },
+    ReconcileAction::DeletePod(name) => {
+      let _ = metrics.deleted.fetch_add(1)
+      let payload = "{\"action\":\"delete\",\"pod\":\"" + name + "\"}"
+      let resp = http.post(api_base + "/api/v1/pods/" + name + "/delete", payload, "application/json")?
+      Ok("deleted:" + resp)
+    },
+    ReconcileAction::RequeueAfterMs { name, delay_ms } => {
+      let _ = metrics.requeued.fetch_add(1)
+      Ok("requeued:" + name + ":" + to_string(delay_ms) + "ms")
+    },
+  }
+}
+
+fn reconcile_worker(
+  queue: Channel<String>,
+  api_base: String,
+  cancel: CancelToken,
+  metrics: ReconcileMetrics,
+) -> Result<Int, String>
+  effects [net.http]
+{
+  let mut processed = 0
+  while !cancel.is_cancelled() {
+    match queue.recv_timeout(25) {
+      Some(pod_name) => {
+        let pod = fetch_pod_from_apiserver(api_base, pod_name)?
+        let act = plan_reconcile(pod.desired_replicas, pod.ready_replicas, pod.observed, pod.deleting, pod.name)
+        let _ = apply_action(api_base, act, metrics)?
+        processed = processed + 1
+      },
+      None => {
+        // Periodic idle wakeup lets loop observe cancellation cleanly.
+      },
+    }
+  }
+  Ok(processed)
+}
+
+async fn poll_event_source(delay_ms: Int) -> Int effects [async.io] {
+  async_io.sleep_ms(delay_ms).await
+  1
+}
+
+async fn watch_apiserver_events(
+  cancel: CancelToken,
+) -> Result<Int, String>
+  effects [async.io]
+{
+  // Multiplex watch stream vs shutdown pulse via async_io.select_index + with_timeout
+  let winner = async_io.select_index([poll_event_source(200), poll_event_source(5)]).await
+  let bounded = async_io.with_timeout(async_io.sleep_ms(5), 1000).await
+  match bounded {
+    Ok(_) => {
+      if cancel.is_cancelled() {
+        Ok(-1)
+      } else {
+        Ok(winner)
+      }
+    },
+    Err(msg) => Err(msg),
+  }
+}
+
+fn alloc_ephemeral_port() -> Result<Int, String> effects [net.tcp] {
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+  let _ = tcp.close(lid)?
+  let parts = addr.split(":")
+  if parts.len() < 2 {
+    return Err("unexpected local_addr: " + addr)
+  }
+  parse_int(parts[parts.len() - 1])
+}
+
+async fn main() -> Result<Unit, String>
+  effects [net.tcp, net.http, async.io, task.spawn, io.write] {
+  let port = alloc_ephemeral_port()?
+  let api_base = "http://127.0.0.1:" + to_string(port)
+  // Serve 6 API calls (3 pod GETs + 3 action POSTs)
+  let apiserver = async_io.http_serve(port, 6, |method, path| {
+    if method == "GET" && path == "/api/v1/pods/web-0" {
+      "{\"phase\":\"Pending\",\"desired\":\"1\",\"ready\":\"0\",\"deleting\":\"false\"}"
+    } else if method == "GET" && path == "/api/v1/pods/api-0" {
+      "{\"phase\":\"Pending\",\"desired\":\"1\",\"ready\":\"1\",\"deleting\":\"false\"}"
+    } else if method == "GET" && path == "/api/v1/pods/job-0" {
+      "{\"phase\":\"Running\",\"desired\":\"1\",\"ready\":\"1\",\"deleting\":\"true\"}"
+    } else {
+      "{\"ok\":true,\"path\":\"" + path + "\"}"
+    }
+  })
+  let root_cancel = CancelToken::new()
+  let watch_cancel = root_cancel.child()
+  let worker_cancel = root_cancel.child()
+  let watch_idx = watch_apiserver_events(watch_cancel).await?
+  let queue: Channel<String> = Channel::new()
+  let metrics = new_metrics()
+  let worker = task.spawn(|| {
+    reconcile_worker(queue, api_base, worker_cancel, metrics)
+  })
+  queue.send("web-0")?
+  queue.send("api-0")?
+  queue.send("job-0")?
+  let served = apiserver.await?
+  root_cancel.cancel()
+  queue.close()
+  let processed = worker.join()??
+  io.println("k8s_reconciler watch_idx=" + to_string(watch_idx) + " served=" + to_string(served) + " processed=" + to_string(processed) + " reconciled=" + to_string(metrics.reconciled.load()) + " created=" + to_string(metrics.created.load()) + " updated=" + to_string(metrics.updated.load()) + " deleted=" + to_string(metrics.deleted.load()))
+  Ok(())
+}
+
+test "plan_reconcile covers CreatePod, UpdateStatus, DeletePod, Requeue, and NoOp" {
+  assert(plan_reconcile(2, 1, PodPhase::Running, false, "web-0") == ReconcileAction::CreatePod("web-0"), "scales up when ready < desired")
+  assert(plan_reconcile(1, 1, PodPhase::Pending, false, "web-0") == ReconcileAction::UpdateStatus {
+    name: "web-0",
+    phase: PodPhase::Running,
+  }, "promotes Pending to Running when replica count matches")
+  assert(plan_reconcile(1, 1, PodPhase::Running, false, "web-0") == ReconcileAction::NoOp, "steady state is NoOp")
+  assert(plan_reconcile(1, 1, PodPhase::Running, true, "web-0") == ReconcileAction::DeletePod("web-0"), "deleting flag triggers DeletePod")
+  assert(plan_reconcile(1, 0, PodPhase::Failed, false, "web-0") == ReconcileAction::RequeueAfterMs {
+    name: "web-0",
+    delay_ms: 50,
+  }, "Failed pod requeues with backoff")
+}
+
+test "async_io select_index, with_timeout, and CancelToken tree shutdown" {
+  let root = CancelToken::new()
+  let child = root.child()
+  let idx = async_io.select_index([async_io.sleep_ms(300), async_io.sleep_ms(5)]).await
+  assert(idx == 1, "select_index picks fastest event source")
+  let slow_res = async_io.with_timeout(async_io.sleep_ms(300), 15).await
+  let timed_out = match slow_res {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(timed_out, "with_timeout fires on slow future")
+  root.cancel()
+  assert(child.is_cancelled(), "root cancellation propagates to child controller")
+}
+
+test "mock http and Channel workqueue with recv_timeout reconcile pods offline" {
+  mock http {
+    fn get(url: String) -> Result<String, String> {
+      if url.contains("web-0") {
+        Ok("{\"phase\":\"Pending\",\"desired\":\"2\",\"ready\":\"1\",\"deleting\":\"false\"}")
+      } else {
+        Ok("{\"phase\":\"Running\",\"desired\":\"1\",\"ready\":\"1\",\"deleting\":\"true\"}")
+      }
+    }
+    fn post(
+      url: String,
+      body: String,
+      content_type: String,
+    ) -> Result<String, String> {
+      Ok("200:" + url)
+    }
+  }
+  let queue: Channel<String> = Channel::new()
+  assert(queue.recv_timeout(10) == None, "empty workqueue recv_timeout returns None")
+  let _ = queue.send("web-0")
+  let _ = queue.send("job-0")
+  let cancel = CancelToken::new()
+  let metrics = new_metrics()
+  let mut count = 0
+  let mut running = true
+  while running {
+    match queue.recv_timeout(10) {
+      Some(name) => {
+        let pod = match fetch_pod_from_apiserver("http://mock-k8s", name) {
+          Ok(p) => p,
+          Err(_) => PodState {
+            name: name,
+            desired_replicas: 1,
+            ready_replicas: 1,
+            observed: PodPhase::Running,
+            deleting: false,
+          },
+        }
+        let act = plan_reconcile(pod.desired_replicas, pod.ready_replicas, pod.observed, pod.deleting, pod.name)
+        let _ = apply_action("http://mock-k8s", act, metrics)
+        count = count + 1
+      },
+      None => {
+        cancel.cancel()
+        running = false
+      },
+    }
+  }
+  assert(count == 2, "drained 2 queued pods")
+  assert(metrics.reconciled.load() == 2, "reconciled counter == 2")
+  assert(metrics.created.load() == 1, "created counter == 1")
+  assert(metrics.deleted.load() == 1, "deleted counter == 1")
+}

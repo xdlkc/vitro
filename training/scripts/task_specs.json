@@ -1,0 +1,752 @@
+[
+  {
+    "id": "sm_01_deploy_pipeline",
+    "category": "state_machines",
+    "title": "CI/CD Deployment Pipeline State Machine",
+    "prompt": "Implement a Vitro module `deploy::pipeline` modeling a CI/CD deployment state machine (`Queued`, `Building`, `Staging`, `Canary`, `Live`, `RolledBack`, `Failed`) with exhaustive `match` transitions, validation rules preventing invalid jumps (e.g. skipping `Canary` for production), and `requires`/`ensures` contracts on transition helpers. Include at least 2 unit tests covering valid promotion and invalid transition rejection."
+  },
+  {
+    "id": "sm_02_payment_capture",
+    "category": "state_machines",
+    "title": "Payment Authorization & Settlement FSM",
+    "prompt": "Implement a Vitro module `billing::capture_fsm` modeling a payment authorization and settlement workflow (`Authorized`, `Captured`, `Settled`, `Voided`, `Expired`) with exhaustive `match`, amount invariants (`requires`/`ensures`), and partial-vs-full capture guards. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_03_incident_triage",
+    "category": "state_machines",
+    "title": "On-Call Incident Triage Workflow",
+    "prompt": "Implement a Vitro module `ops::incident_fsm` modeling an on-call incident lifecycle (`Triggered`, `Acknowledged`, `Investigating`, `Mitigated`, `Resolved`) with severity levels (`Sev1`, `Sev2`, `Sev3`), assignee tracking, escalation events, and exhaustive `match` transition logic. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_04_loan_underwriting",
+    "category": "state_machines",
+    "title": "Loan Underwriting State Engine",
+    "prompt": "Implement a Vitro module `fintech::underwriting` modeling loan application transitions (`Submitted`, `CreditCheck`, `ManualReview`, `Approved`, `Declined`, `Disbursed`) with credit-score thresholds, `requires` preconditions, and exhaustive `match` handlers. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_05_customs_clearance",
+    "category": "state_machines",
+    "title": "Freight Customs Clearance Workflow",
+    "prompt": "Implement a Vitro module `logistics::customs` modeling international freight clearance (`Manifested`, `Inspected`, `DutyAssessed`, `Cleared`, `Held`) with inspection flags, duty calculation contracts, and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_06_pod_lifecycle",
+    "category": "state_machines",
+    "title": "Container Pod Scheduling Phase Engine",
+    "prompt": "Implement a Vitro module `orchestrator::pod_fsm` modeling container pod lifecycle phases (`Pending`, `Scheduled`, `Pulling`, `Running`, `Draining`, `Terminated`, `CrashLoop`) with restart budget checks and exhaustive `match` transitions. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_07_ticket_sla",
+    "category": "state_machines",
+    "title": "Support Ticket SLA State Machine",
+    "prompt": "Implement a Vitro module `support::sla_fsm` modeling support ticket states (`Open`, `WaitingOnAgent`, `WaitingOnCustomer`, `Escalated`, `Closed`) with SLA elapsed-minute tracking and exhaustive `match` transitions. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_08_subscription_cycle",
+    "category": "state_machines",
+    "title": "SaaS Subscription Lifecycle FSM",
+    "prompt": "Implement a Vitro module `saas::subscription` modeling subscription states (`Trialing`, `Active`, `PastDue`, `Suspended`, `Canceled`) with grace-period day bounds and exhaustive `match` event handlers. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_09_doc_signing",
+    "category": "state_machines",
+    "title": "Multi-Signer Document Approval Workflow",
+    "prompt": "Implement a Vitro module `legal::signing_fsm` modeling contract approval states (`Draft`, `PendingLegal`, `PendingExec`, `Executed`, `Withdrawn`) with signer role validation and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_10_saga_orchestrator",
+    "category": "state_machines",
+    "title": "Distributed Saga Step Orchestrator",
+    "prompt": "Implement a Vitro module `workflow::saga` modeling a 3-step distributed saga (`Init`, `StepOneDone`, `StepTwoDone`, `Completed`, `Compensating`, `Aborted`) with forward/compensation transitions via exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_11_circuit_breaker",
+    "category": "state_machines",
+    "title": "Service Circuit Breaker State Machine",
+    "prompt": "Implement a Vitro module `resilience::breaker` modeling a circuit breaker (`Closed`, `Open`, `HalfOpen`) tracking consecutive failures, cooldown timestamps, and half-open probe successes using exhaustive `match` and pure transition functions. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_12_job_dead_letter",
+    "category": "state_machines",
+    "title": "Background Job Retry & Dead-Letter FSM",
+    "prompt": "Implement a Vitro module `queue::job_fsm` modeling background job states (`Enqueued`, `Running`, `RetryWait`, `Succeeded`, `DeadLetter`) with `max_attempts` enforcement (`requires`/`ensures`) and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "sm_13_inventory_reservation",
+    "category": "state_machines",
+    "title": "Warehouse Inventory Reservation FSM",
+    "prompt": "Implement a Vitro module `warehouse::reservation` modeling stock reservations (`Requested`, `Reserved`, `Picked`, `Shipped`, `Released`) with quantity conservation contracts and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "rl_01_token_bucket",
+    "category": "rate_limiters",
+    "title": "Token Bucket API Gateway Limiter",
+    "prompt": "Implement a Vitro module `ratelimit::token_bucket` with `capability clock` and `capability store`, refilling tokens proportionally to elapsed milliseconds up to capacity, returning `Allow { tokens_left }` or `Throttle { retry_after_ms }`, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_02_sliding_window",
+    "category": "rate_limiters",
+    "title": "Sliding Window Log Rate Limiter",
+    "prompt": "Implement a Vitro module `ratelimit::sliding_window` using `capability clock` and `capability log_store` to prune expired request timestamps outside `window_ms` and enforce `max_requests`, complete with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_03_tenant_quota",
+    "category": "rate_limiters",
+    "title": "Multi-Tenant Daily Quota Enforcer",
+    "prompt": "Implement a Vitro module `quota::tenant_daily` using `capability clock` and `capability quota_db` to enforce daily request budgets per tenant tier (`Free`, `Pro`, `Enterprise`), resetting on day rollover, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_04_leaky_bucket",
+    "category": "rate_limiters",
+    "title": "Leaky Bucket Traffic Shaper",
+    "prompt": "Implement a Vitro module `ratelimit::leaky_bucket` with `capability clock` and `capability bucket_kv`, draining queued water at a constant rate and admitting or rejecting incoming bursts, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_05_concurrency_semaphore",
+    "category": "rate_limiters",
+    "title": "In-Flight Concurrency Lease Guard",
+    "prompt": "Implement a Vitro module `quota::inflight_guard` with `capability lease_store` and `capability clock` to acquire and release bounded concurrency slots with TTL expiration, using `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_06_burst_sustained",
+    "category": "rate_limiters",
+    "title": "Dual Burst + Sustained Rate Guard",
+    "prompt": "Implement a Vitro module `ratelimit::dual_guard` using `capability clock` and `capability kv` to enforce both a short 1-second burst cap and a 60-second sustained cap, returning explicit `Allow`/`Deny` decisions, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_07_credit_meter",
+    "category": "rate_limiters",
+    "title": "SaaS API Compute Credit Meter",
+    "prompt": "Implement a Vitro module `quota::credit_meter` using `capability meter_store` and `capability audit_log` to deduct weighted operation costs from a tenant's monthly credit balance with overage warnings, using `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_08_error_budget",
+    "category": "rate_limiters",
+    "title": "Adaptive Error-Budget Throttler",
+    "prompt": "Implement a Vitro module `ratelimit::error_budget` using `capability telemetry_kv` and `capability clock` to shed low-priority traffic when the 5xx error ratio breaches an SLO budget, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_09_bandwidth_quota",
+    "category": "rate_limiters",
+    "title": "Tenant Egress Bandwidth Cap",
+    "prompt": "Implement a Vitro module `quota::egress_cap` using `capability usage_kv` and `capability clock` to track byte consumption across hourly windows and reject payloads exceeding remaining allowance, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_10_webhook_throttler",
+    "category": "rate_limiters",
+    "title": "Outbound Webhook Delivery Throttler",
+    "prompt": "Implement a Vitro module `ratelimit::webhook_throttle` using `capability endpoint_kv` and `capability clock` to cap outbound deliveries per destination host and return backoff delays when saturated, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_11_auth_cooldown",
+    "category": "rate_limiters",
+    "title": "Login Brute-Force Cooldown Limiter",
+    "prompt": "Implement a Vitro module `security::login_cooldown` using `capability attempt_kv` and `capability clock` to apply exponential lockout windows after consecutive failed logins and clear on success, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "rl_12_query_cost_quota",
+    "category": "rate_limiters",
+    "title": "GraphQL Complexity Cost Limiter",
+    "prompt": "Implement a Vitro module `ratelimit::query_cost` using `capability cost_kv` and `capability clock` to charge estimated AST complexity points against a client's per-minute cost budget, with `mock` blocks and >= 2 unit tests."
+  },
+  {
+    "id": "lc_01_double_entry",
+    "category": "ledgers_contracts",
+    "title": "Double-Entry Ledger Posting Validator",
+    "prompt": "Implement a Vitro module `accounting::double_entry` with refinement types (`AccountCode`, `Cents = Int(1..)`), balanced debit/credit line-item checks (`requires`/`ensures` ensuring sum of debits equals sum of credits), and `Result` error reporting. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_02_escrow_milestone",
+    "category": "ledgers_contracts",
+    "title": "Multi-Milestone Escrow Release Engine",
+    "prompt": "Implement a Vitro module `escrow::milestone` modeling funded escrow accounts releasing milestone tranches to a payee with `requires`/`ensures` conservation invariants (`released <= funded`, `remaining == funded - released`). Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_03_progressive_tax",
+    "category": "ledgers_contracts",
+    "title": "Progressive Income Tax Bracket Calculator",
+    "prompt": "Implement a Vitro module `tax::progressive` computing tiered marginal income tax in integer cents with refinement types and `requires`/`ensures` contracts guaranteeing `tax >= 0` and `tax <= income`. Include >= 2 unit tests covering multiple brackets."
+  },
+  {
+    "id": "lc_04_prorated_upgrade",
+    "category": "ledgers_contracts",
+    "title": "SaaS Prorated Plan Upgrade Calculator",
+    "prompt": "Implement a Vitro module `billing::proration` calculating mid-cycle seat/tier upgrade charges based on `days_remaining` and `cycle_days` with `requires`/`ensures` contracts and refinement types (`Days = Int(1..=366)`). Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_05_marketplace_payout",
+    "category": "ledgers_contracts",
+    "title": "Marketplace Seller Payout Split",
+    "prompt": "Implement a Vitro module `payouts::split` computing platform fee and seller net payout in basis points (`FeeBps = Int(0..=3000)`) with `requires`/`ensures` asserting `fee + seller_net == gross_amount`. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_06_prepaid_wallet",
+    "category": "ledgers_contracts",
+    "title": "Prepaid Wallet Top-Up & Debit Guard",
+    "prompt": "Implement a Vitro module `wallet::prepaid` managing wallet balance updates (`top_up`, `debit`, `reserve`) with refinement types and `requires`/`ensures` preventing negative balances or overflow. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_07_fx_settlement",
+    "category": "ledgers_contracts",
+    "title": "FX Conversion Settlement with Spread Bounds",
+    "prompt": "Implement a Vitro module `treasury::fx_settle` converting minor currency units using scaled integer rates (`RateMicros = Int(1..)`) and bounded spread basis points with `requires`/`ensures` contracts. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_08_royalty_split",
+    "category": "ledgers_contracts",
+    "title": "Contributor Royalty Split Distributor",
+    "prompt": "Implement a Vitro module `royalty::splitter` distributing net revenue across contributor shares summing to 10000 basis points, assigning integer rounding remainder to the primary author, verified by `requires`/`ensures` conservation checks. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_09_vat_invoice",
+    "category": "ledgers_contracts",
+    "title": "Multi-Line VAT Invoice Totaler",
+    "prompt": "Implement a Vitro module `invoicing::vat` computing subtotal, per-category VAT (standard/reduced/exempt), and grand total for invoice line items with `requires`/`ensures` contracts guaranteeing `total >= subtotal`. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_10_margin_health",
+    "category": "ledgers_contracts",
+    "title": "Collateral Margin Health Ratio Calculator",
+    "prompt": "Implement a Vitro module `risk::margin_health` computing loan-to-value and maintenance margin status (`Healthy`, `MarginCall`, `Liquidate`) using integer basis points and `requires`/`ensures` contracts. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_11_utility_tiers",
+    "category": "ledgers_contracts",
+    "title": "Tiered Utility Metering Bill Calculator",
+    "prompt": "Implement a Vitro module `metering::utility_bill` calculating electricity/compute usage across tiered consumption blocks with minimum base fee and `requires`/`ensures` monotonicity contracts. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_12_loyalty_points",
+    "category": "ledgers_contracts",
+    "title": "Loyalty Points Accrual & Redemption Ledger",
+    "prompt": "Implement a Vitro module `rewards::points` handling point accrual, tier multipliers, and redemption with `requires`/`ensures` bounds preventing negative point balances. Include >= 2 unit tests."
+  },
+  {
+    "id": "lc_13_treasury_sweep",
+    "category": "ledgers_contracts",
+    "title": "Automated Treasury Sweep Allocator",
+    "prompt": "Implement a Vitro module `treasury::sweep` sweeping excess operating cash above a target reserve into a yield account while preserving minimum liquidity via `requires`/`ensures` contracts. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_01_rbac_hierarchy",
+    "category": "acl_policy",
+    "title": "Hierarchical RBAC Permission Evaluator",
+    "prompt": "Implement a Vitro module `authz::rbac` supporting role inheritance (`Viewer` < `Editor` < `Admin` < `Owner`), resource actions (`Read`, `Write`, `Delete`, `ManageMembers`), and explicit deny overrides. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_02_abac_engine",
+    "category": "acl_policy",
+    "title": "Attribute-Based Access Control (ABAC) Engine",
+    "prompt": "Implement a Vitro module `authz::abac` evaluating subject attributes (`dept`, `clearance`), resource sensitivity, and environment conditions (e.g. `mfa_verified`) returning `Permit` or `Deny(reason)`. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_03_feature_flags",
+    "category": "acl_policy",
+    "title": "Feature Flag Percentage & Segment Evaluator",
+    "prompt": "Implement a Vitro module `flags::evaluator` evaluating feature flags using allowlisted tenant IDs, beta group membership, and deterministic `hash.sha256` bucket percentage rollouts. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_04_bucket_policy",
+    "category": "acl_policy",
+    "title": "Object Storage Bucket Policy Evaluator",
+    "prompt": "Implement a Vitro module `storage::bucket_policy` evaluating ordered `Allow`/`Deny` policy statements with prefix matching and action matching where explicit `Deny` always overrides `Allow`. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_05_workspace_scope",
+    "category": "acl_policy",
+    "title": "Multi-Tenant Workspace Scope Guard",
+    "prompt": "Implement a Vitro module `tenant::scope_guard` verifying that a caller's JWT claims (`tenant_id`, `scopes`) match the target workspace and required operation scope without cross-tenant leakage. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_06_apikey_guard",
+    "category": "acl_policy",
+    "title": "API Key Scope & IP Allowlist Verifier",
+    "prompt": "Implement a Vitro module `security::apikey_guard` checking API key revocation status, expiration timestamp, required scopes, and source IP prefix allowlists. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_07_firewall_rules",
+    "category": "acl_policy",
+    "title": "Ordered Network Firewall Rule Matcher",
+    "prompt": "Implement a Vitro module `net::firewall` matching `(protocol, port, src_prefix)` packets against prioritized rules (`Accept`, `Drop`, `Reject`) with default-deny fallback. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_08_doc_acl_inheritance",
+    "category": "acl_policy",
+    "title": "Folder-to-Document ACL Inheritance Resolver",
+    "prompt": "Implement a Vitro module `drive::acl_inherit` resolving effective access (`None`, `Comment`, `Edit`, `Owner`) across parent folder grants and document-level overrides. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_09_oauth_consent",
+    "category": "acl_policy",
+    "title": "OAuth2 Scope Intersection & Consent Checker",
+    "prompt": "Implement a Vitro module `oauth::scope_check` computing granted scopes by intersecting client-allowed, user-consented, and policy-permitted scopes, rejecting missing mandatory scopes. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_10_admission_policy",
+    "category": "acl_policy",
+    "title": "Workload Admission Policy Validator",
+    "prompt": "Implement a Vitro module `cluster::admission` checking container deployment specs against security policies (non-root user, read-only rootfs, resource limits, trusted registry prefix) and returning violations. Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_11_tier_entitlements",
+    "category": "acl_policy",
+    "title": "Plan Tier Feature Entitlement Checker",
+    "prompt": "Implement a Vitro module `entitlements::checker` mapping plan tiers and add-on flags to enabled capabilities and numeric limits (seats, retention days, SSO). Include >= 2 unit tests."
+  },
+  {
+    "id": "acl_12_vault_path_policy",
+    "category": "acl_policy",
+    "title": "Secret Vault Path-Prefix Policy Engine",
+    "prompt": "Implement a Vitro module `vault::path_policy` evaluating hierarchical secret paths (`prod/payments/key`) against capability grants (`read`, `list`, `write`, `rotate`) with longest-prefix precedence. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_01_telemetry_batch",
+    "category": "json_codecs",
+    "title": "Telemetry Batch JSON Envelope Codec",
+    "prompt": "Implement a Vitro module `codec::telemetry` defining nested structs (`MetricPoint`, `TelemetryBatch`) and encoding/decoding them with `json.encode`, `json.encode_pretty`, and `json.decode::<TelemetryBatch>` plus summary validation. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_02_error_envelope",
+    "category": "json_codecs",
+    "title": "RFC-Style API Error JSON Normalizer",
+    "prompt": "Implement a Vitro module `codec::api_error` converting domain error enums into structured `ProblemDetail` structs, serializing via `json.encode` / `json.encode_pretty`, and roundtripping via `json.decode::<ProblemDetail>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_03_audit_event_codec",
+    "category": "json_codecs",
+    "title": "Audit Trail Event JSON Pipeline",
+    "prompt": "Implement a Vitro module `codec::audit_event` encoding and decoding audit records containing `Option<String>` trace IDs, `List<String>` tags, and `Map<String, String>` attributes using `json.encode` and `json.decode`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_04_health_report",
+    "category": "json_codecs",
+    "title": "Microservice Health Report JSON Serializer",
+    "prompt": "Implement a Vitro module `codec::health_report` aggregating component check structs into a `ClusterHealth` report, formatting with `json.encode_pretty`, and extracting fields via `json.decode` and `json.get_path`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_05_webhook_transform",
+    "category": "json_codecs",
+    "title": "Webhook Payload Normalizer & JSON Codec",
+    "prompt": "Implement a Vitro module `codec::webhook_norm` decoding raw incoming event JSON (`json.decode::<IncomingHook>`), transforming it into an internal `NormalizedEvent`, and encoding compact + pretty JSON outputs. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_06_deploy_manifest",
+    "category": "json_codecs",
+    "title": "Deployment Manifest JSON Roundtripper",
+    "prompt": "Implement a Vitro module `codec::deploy_manifest` modeling a service deployment manifest (`ServiceSpec`, `EnvEntry`, `ScaleConfig`), validating constraints after `json.decode::<ServiceSpec>`, and re-encoding canonically. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_07_profile_sanitizer",
+    "category": "json_codecs",
+    "title": "User Profile Export & Redaction Codec",
+    "prompt": "Implement a Vitro module `codec::profile_export` decoding a `UserRecord` from JSON, redacting sensitive fields, hashing email via `hash.sha256`, and encoding an `ExportedProfile` JSON payload. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_08_timeseries_codec",
+    "category": "json_codecs",
+    "title": "Metrics Timeseries JSON Compactor",
+    "prompt": "Implement a Vitro module `codec::timeseries` decoding a `SeriesPayload` JSON document, filtering out invalid samples, computing aggregate min/max/sum, and encoding a `SeriesDigest` via `json.encode`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_09_query_ast_codec",
+    "category": "json_codecs",
+    "title": "Search Filter AST JSON Codec",
+    "prompt": "Implement a Vitro module `codec::search_ast` modeling typed search filters (`FilterClause`, `SortOrder`, `SearchRequest`) with `enum` variants, encoding with `json.encode_pretty`, and decoding with `json.decode::<SearchRequest>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_10_billing_lineitems",
+    "category": "json_codecs",
+    "title": "Billing Statement JSON Aggregator",
+    "prompt": "Implement a Vitro module `codec::statement` decoding an `InvoicePayload` JSON containing `List<LineItem>`, validating line totals, and encoding a summarized `StatementSummary` JSON. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_11_notification_payload",
+    "category": "json_codecs",
+    "title": "Notification Template Payload Decoder",
+    "prompt": "Implement a Vitro module `codec::notify_template` decoding `NotificationJob` JSON payloads with channel enums (`Email`, `Sms`, `Push`), rendering message text, and encoding a dispatch receipt. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_12_trace_span_codec",
+    "category": "json_codecs",
+    "title": "Distributed Trace Span JSON Serializer",
+    "prompt": "Implement a Vitro module `codec::trace_span` modeling `SpanRecord` structs with optional `parent_span_id`, duration invariants, `json.decode::<SpanRecord>`, and `json.encode_pretty`. Include >= 2 unit tests."
+  },
+  {
+    "id": "js_13_config_snapshot",
+    "category": "json_codecs",
+    "title": "Runtime Config Snapshot JSON Codec",
+    "prompt": "Implement a Vitro module `codec::config_snap` decoding `RuntimeConfig` JSON, extracting nested overrides via `json.get_path` / `json.decode`, and outputting normalized JSON. Include >= 2 unit tests."
+  },
+  {
+    "id": "sq_01_session_store",
+    "category": "sqlite_services",
+    "title": "SQLite User Session Repository",
+    "prompt": "Implement a Vitro module `store::sessions` using `sqlite.exec_params` and `sqlite.query_params` (`effects [db.write]` / `effects [db.read]`) to initialize a sessions table, insert/lookup/revoke sessions, and prune expired entries, tested offline with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_02_flag_repo",
+    "category": "sqlite_services",
+    "title": "SQLite Feature Flag Repository",
+    "prompt": "Implement a Vitro module `store::flags_db` backed by `sqlite` (`exec_params` / `query_params`) to upsert flag rules, toggle enabled state, and fetch flags by key, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_03_job_queue_db",
+    "category": "sqlite_services",
+    "title": "SQLite Persistent Job Queue Service",
+    "prompt": "Implement a Vitro module `store::job_queue` using `sqlite` (`exec_params`, `query_params`) to enqueue jobs, claim pending jobs, and mark completion/failure counts, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_04_apikey_registry",
+    "category": "sqlite_services",
+    "title": "SQLite API Key Hash Registry",
+    "prompt": "Implement a Vitro module `store::apikeys` hashing raw keys with `hash.sha256` before storing/querying via `sqlite.exec_params` and `sqlite.query_params`, verified offline with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_05_short_url_db",
+    "category": "sqlite_services",
+    "title": "SQLite Short-URL Mapping & Counter Service",
+    "prompt": "Implement a Vitro module `store::short_urls` using `sqlite.exec_params` and `sqlite.query_params` to create short codes, resolve destination URLs, and increment click counts, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_06_audit_log_db",
+    "category": "sqlite_services",
+    "title": "SQLite Audit Trail Repository",
+    "prompt": "Implement a Vitro module `store::audit_db` using `sqlite` to append JSON-encoded audit details (`json.encode`) and query recent events by actor, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_07_schema_migrations",
+    "category": "sqlite_services",
+    "title": "SQLite Schema Migration Version Tracker",
+    "prompt": "Implement a Vitro module `store::migrations` using `sqlite.exec` and `sqlite.query` to create `schema_migrations`, check whether a version is applied, and record newly applied migrations, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_08_idempotency_store",
+    "category": "sqlite_services",
+    "title": "SQLite Idempotency Key Store",
+    "prompt": "Implement a Vitro module `store::idempotency` using `sqlite.query_params` and `sqlite.exec_params` to detect duplicate request keys, verify request payload SHA-256 hashes, and store cached JSON responses, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_09_tenant_settings",
+    "category": "sqlite_services",
+    "title": "SQLite Tenant Settings KV Repository",
+    "prompt": "Implement a Vitro module `store::tenant_kv` using `sqlite.exec_params` and `sqlite.query_params` to get, set, and delete per-tenant configuration keys safely, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_10_outbox_pattern",
+    "category": "sqlite_services",
+    "title": "SQLite Transactional Outbox Repository",
+    "prompt": "Implement a Vitro module `store::outbox` using `sqlite` to enqueue domain events (`json.encode`), fetch unpublished batches, and mark events published, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_11_webhook_subs",
+    "category": "sqlite_services",
+    "title": "SQLite Webhook Subscription Registry",
+    "prompt": "Implement a Vitro module `store::webhook_subs` using `sqlite.exec_params` and `sqlite.query_params` to register target URLs per event topic, list active subscribers, and disable failing endpoints, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "sq_12_banlist_db",
+    "category": "sqlite_services",
+    "title": "SQLite Rate-Violation IP Banlist Store",
+    "prompt": "Implement a Vitro module `store::banlist` using `sqlite` + `sys_clock.now_ms` (`effects [db.read, db.write, clock.now]`) to record temporary IP bans and check active bans, verified with `mock sqlite` and `mock sys_clock` in >= 2 unit tests."
+  },
+  {
+    "id": "sq_13_sku_inventory_db",
+    "category": "sqlite_services",
+    "title": "SQLite SKU Stock Ledger Service",
+    "prompt": "Implement a Vitro module `store::sku_stock` using `sqlite.query_params` and `sqlite.exec_params` to query available inventory and commit atomic stock decrements, verified with `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_01_signed_webhook",
+    "category": "http_webhooks",
+    "title": "SHA-256 Signed Webhook Verifier & Relay",
+    "prompt": "Implement a Vitro module `webhooks::signed_relay` computing `hash.sha256(secret + \":\" + payload)`, verifying incoming signature headers, decoding JSON payloads, and forwarding via `http.post` (`effects [net.http]`), tested offline with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_02_git_push_hook",
+    "category": "http_webhooks",
+    "title": "Git Push Webhook Parser & CI Trigger",
+    "prompt": "Implement a Vitro module `webhooks::git_push` parsing push webhook JSON (`repo`, `branch`, `commit_sha`), filtering main/release branches, and triggering a CI build via `http.request` (`effects [net.http]`), tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_03_event_relay_retry",
+    "category": "http_webhooks",
+    "title": "HTTP Event Relay with Status Classification",
+    "prompt": "Implement a Vitro module `webhooks::http_relay` sending events via `http.request` (`effects [net.http]`) and classifying `status` codes (`2xx` Delivered, `429`/`5xx` Retryable, `4xx` PermanentFail), tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_04_health_aggregator",
+    "category": "http_webhooks",
+    "title": "Upstream Health Probe HTTP Aggregator",
+    "prompt": "Implement a Vitro module `clients::health_probe` polling a list of service URLs with `http.get` (`effects [net.http]`), decoding health JSON bodies, and computing overall cluster readiness, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_05_token_introspect",
+    "category": "http_webhooks",
+    "title": "OAuth2 Token Introspection HTTP Client",
+    "prompt": "Implement a Vitro module `clients::introspect` calling an authorization server via `http.post` (`effects [net.http]`) with bearer headers/form body and decoding active token claims via `json.decode`, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_06_alert_notifier",
+    "category": "http_webhooks",
+    "title": "Pager Alert Webhook Notifier",
+    "prompt": "Implement a Vitro module `clients::alert_hook` formatting alert structs as JSON, attaching a `hash.sha256` dedup key header, and posting via `http.request` (`effects [net.http]`), tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_07_idempotent_post",
+    "category": "http_webhooks",
+    "title": "Idempotent REST Client with SHA-256 Key",
+    "prompt": "Implement a Vitro module `clients::idempotent_rest` deriving an `X-Idempotency-Key` via `hash.sha256`, sending JSON via `http.request` (`effects [net.http]`), and parsing response status/body, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_08_circuit_http_client",
+    "category": "http_webhooks",
+    "title": "Circuit-Aware HTTP Service Client",
+    "prompt": "Implement a Vitro module `clients::resilient_http` checking circuit state before calling `http.request` (`effects [net.http]`) and updating failure counters on `5xx`/transport errors, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_09_dlq_replayer",
+    "category": "http_webhooks",
+    "title": "Webhook Dead-Letter HTTP Replayer",
+    "prompt": "Implement a Vitro module `webhooks::dlq_replay` validating queued webhook envelopes, signing payloads with `hash.sha256`, and re-delivering via `http.request` (`effects [net.http]`), tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_10_artifact_uploader",
+    "category": "http_webhooks",
+    "title": "Content-Addressed Artifact HTTP Client",
+    "prompt": "Implement a Vitro module `clients::artifact_put` computing content SHA-256 digests (`hash.sha256`), sending upload requests via `http.request(\"PUT\", ...)` (`effects [net.http]`), and verifying response status, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_11_remote_config",
+    "category": "http_webhooks",
+    "title": "Remote Config HTTP Fetcher with Digest Check",
+    "prompt": "Implement a Vitro module `clients::remote_config` fetching remote JSON config via `http.request` (`effects [net.http]`), verifying payload SHA-256 matches `X-Config-Digest`, and decoding into a struct, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "hw_12_payment_webhook_in",
+    "category": "http_webhooks",
+    "title": "Inbound Settlement Webhook Parser & Ack",
+    "prompt": "Implement a Vitro module `webhooks::settlement_in` verifying HMAC-like SHA-256 signatures, decoding settlement notification JSON (`Settled` / `Failed` events), and posting an ack callback via `http.post`, tested with `mock http` and >= 2 unit tests."
+  },
+  {
+    "id": "tg_01_storage_assoc",
+    "category": "traits_generics",
+    "title": "Storage Codec Trait with Associated Type",
+    "prompt": "Implement a Vitro module `traits::storage_assoc` defining a `trait Codec { type Output; fn encode_val(self) -> Self::Output; fn format_name(self) -> String { \"json\" } }`, implementing it for multiple structs, and using bounded generics `<T: Codec>` returning `T::Output`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_02_dyn_metric_sink",
+    "category": "traits_generics",
+    "title": "Heterogeneous dyn MetricExporter Pipeline",
+    "prompt": "Implement a Vitro module `traits::metric_sinks` defining an object-safe `trait MetricExporter` with a default method `fn label(self) -> String`, two concrete exporters (`PrometheusExporter`, `JsonLogExporter`), and a function iterating over `List<dyn MetricExporter>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_03_multi_bound",
+    "category": "traits_generics",
+    "title": "Multi-Bound Generic Entity Publisher",
+    "prompt": "Implement a Vitro module `traits::multi_bound` defining `trait Keyed` and `trait Summarizable` (with default method), implementing both on `OrderItem` and `CustomerRecord`, and writing `<T: Keyed + Summarizable>` generic helpers. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_04_dyn_healthcheck",
+    "category": "traits_generics",
+    "title": "Heterogeneous dyn HealthCheck Aggregator",
+    "prompt": "Implement a Vitro module `traits::health_checks` defining an object-safe `trait HealthCheck { fn name(self) -> String; fn is_healthy(self) -> Bool; fn status_line(self) -> String { ... } }`, three probe structs, and a `List<dyn HealthCheck>` evaluator. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_05_validator_trait",
+    "category": "traits_generics",
+    "title": "Generic Validator Trait & Batch Checker",
+    "prompt": "Implement a Vitro module `traits::validators` defining `trait Validator { fn validate(self) -> Result<Unit, String>; fn is_ok(self) -> Bool { ... } }`, implementing it for request structs, and writing `validate_batch<T: Validator>(items: List<T>)`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_06_cursor_assoc",
+    "category": "traits_generics",
+    "title": "Cursor Trait with Associated Item Type",
+    "prompt": "Implement a Vitro module `traits::cursor` defining `trait PeekSource { type Item; fn current(self) -> Option<Self::Item>; fn source_kind(self) -> String { \"stream\" } }` with two implementations (`IntRangeSource`, `StringListSource`) and generic `read_head<S: PeekSource>(s: S) -> Option<S::Item>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_07_dyn_middleware",
+    "category": "traits_generics",
+    "title": "Object-Safe dyn RequestFilter Chain",
+    "prompt": "Implement a Vitro module `traits::filter_chain` defining an object-safe `trait RequestFilter { fn allow(self, path: String, role: String) -> Bool; fn filter_name(self) -> String }` and running a `List<dyn RequestFilter>` pipeline over incoming requests. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_08_scorable_ranking",
+    "category": "traits_generics",
+    "title": "Bounded Generic Scorable Candidate Ranker",
+    "prompt": "Implement a Vitro module `traits::ranker` defining `trait Scorable { fn score(self) -> Int; fn tag(self) -> String; fn weighted(self, mult: Int) -> Int { self.score() * mult } }` and a generic `best_candidate<T: Scorable>(items: List<T>) -> Option<T>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_09_dyn_formatter",
+    "category": "traits_generics",
+    "title": "Object-Safe dyn LogFormatter Dispatch",
+    "prompt": "Implement a Vitro module `traits::log_fmt` defining an object-safe `trait LogFormatter` with default prefix method and overridden implementations (`PlainFmt`, `BracketFmt`), dispatching across `List<dyn LogFormatter>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_10_retry_assoc",
+    "category": "traits_generics",
+    "title": "RetryPolicy Trait with Associated Config",
+    "prompt": "Implement a Vitro module `traits::retry_policy` defining `trait RetryPolicy { type DelayConfig; fn config(self) -> Self::DelayConfig; fn max_tries(self) -> Int { 3 } }` with concrete policies and a generic inspector `<P: RetryPolicy>(p: P) -> P::DelayConfig`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_11_dyn_event_sink",
+    "category": "traits_generics",
+    "title": "Object-Safe dyn AuditSink Fan-Out",
+    "prompt": "Implement a Vitro module `traits::audit_sinks` defining an object-safe `trait AuditSink { fn sink_id(self) -> String; fn format_record(self, actor: String, action: String) -> String }` and broadcasting events across `List<dyn AuditSink>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_12_reducer_assoc",
+    "category": "traits_generics",
+    "title": "Reducer Trait with Associated State Type",
+    "prompt": "Implement a Vitro module `traits::reducer` defining `trait Reducer { type Summary; fn reduce_all(self, values: List<Int>) -> Self::Summary }` with `SumReducer` (`type Summary = Int`) and `StatsReducer` (`type Summary = Stats`) plus a generic `run_reducer<R: Reducer>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "tg_13_dyn_pricing_rule",
+    "category": "traits_generics",
+    "title": "Object-Safe dyn PricingRule Calculator",
+    "prompt": "Implement a Vitro module `traits::pricing_rules` defining an object-safe `trait PricingRule { fn rule_name(self) -> String; fn adjust_cents(self, base_cents: Int) -> Int }` with discount/surcharge implementations evaluated over `List<dyn PricingRule>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_01_parallel_validate",
+    "category": "concurrency_async",
+    "title": "Parallel Payload Validator with task.parallel_map",
+    "prompt": "Implement a Vitro module `conc::parallel_validate` using `task.parallel_map` (`effects [task.spawn]`) to validate and hash a batch of input records concurrently while preserving exact input order. Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_02_mpsc_aggregator",
+    "category": "concurrency_async",
+    "title": "Multi-Producer Channel Log Aggregator",
+    "prompt": "Implement a Vitro module `conc::mpsc_agg` spawning multiple producer `Task<Int>` workers sending structured counts into a shared `Channel<Int>`, closing the channel, and draining totals on a consumer task (`effects [task.spawn]`). Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_03_fanout_fanin",
+    "category": "concurrency_async",
+    "title": "Concurrent Fan-Out / Fan-In Job Processor",
+    "prompt": "Implement a Vitro module `conc::fanout_fanin` splitting work across spawned `Task<List<Int>>` workers, joining results, and verifying deterministic output across empty and multi-item inputs (`effects [task.spawn]`). Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_04_async_join_all",
+    "category": "concurrency_async",
+    "title": "Async Multi-Endpoint Probe with join_all",
+    "prompt": "Implement a Vitro module `async_ops::multi_probe` defining `async fn probe_service(url: String) -> Result<String, String> effects [async.io]` using `async_io.http_get`, fan-out via `async_io.join_all`, and deterministic offline tests with `mock async_io`. Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_05_async_race_hedged",
+    "category": "concurrency_async",
+    "title": "Hedged Async Fetcher with async_io.race",
+    "prompt": "Implement a Vitro module `async_ops::hedged_fetch` defining `async fn hedged_get(...) effects [async.io]` racing primary and backup futures via `async_io.race`, tested deterministically with `mock async_io` (and/or fast live `async_io.sleep_ms`) in >= 2 unit tests."
+  },
+  {
+    "id": "ca_06_async_config_io",
+    "category": "concurrency_async",
+    "title": "Async File Config Loader & Writer",
+    "prompt": "Implement a Vitro module `async_ops::config_io` reading JSON config asynchronously via `async_io.read_text`, decoding with `json.decode`, updating a field, and writing back via `async_io.write_text` (`effects [async.io]`), tested offline with `mock async_io` and >= 2 unit tests."
+  },
+  {
+    "id": "ca_07_parallel_wordfreq",
+    "category": "concurrency_async",
+    "title": "Parallel Shard Map-Reduce Counter",
+    "prompt": "Implement a Vitro module `conc::shard_reduce` using `task.parallel_map` (`effects [task.spawn]`) to count matching tokens per document shard in parallel and merge the shard maps deterministically. Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_08_channel_pipeline",
+    "category": "concurrency_async",
+    "title": "Two-Stage Staged Channel Worker Pipeline",
+    "prompt": "Implement a Vitro module `conc::two_stage` connecting stage-1 transform tasks and stage-2 filter/accumulator tasks via two `Channel<Int>` queues (`send`, `recv`, `try_recv`, `close`, `effects [task.spawn]`). Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_09_async_retry",
+    "category": "concurrency_async",
+    "title": "Async Backoff Retry Wrapper",
+    "prompt": "Implement a Vitro module `async_ops::retry_client` defining `async fn fetch_with_retry(...) effects [async.io]` that retries transient errors with `async_io.sleep_ms` between attempts and `async_io.http_get`, tested deterministically with `mock async_io` in >= 2 unit tests."
+  },
+  {
+    "id": "ca_10_async_trait_store",
+    "category": "concurrency_async",
+    "title": "Async Trait Key-Value Store",
+    "prompt": "Implement a Vitro module `async_ops::async_trait_store` defining `trait AsyncKv { async fn read_entry(self, key: String) -> Result<String, String> effects [async.io] }`, implementing it over `async_io.read_text`, and testing with `mock async_io` and `.await` in >= 2 unit tests."
+  },
+  {
+    "id": "ca_11_parallel_digest",
+    "category": "concurrency_async",
+    "title": "Parallel SHA-256 Digest Batcher",
+    "prompt": "Implement a Vitro module `conc::parallel_hash` using `task.parallel_map` (`effects [task.spawn]`) and `hash.sha256` to compute canonical digests for batches of payloads and verify integrity. Include >= 2 unit tests."
+  },
+  {
+    "id": "ca_12_async_webhook_fanout",
+    "category": "concurrency_async",
+    "title": "Async Webhook Fan-Out Dispatcher",
+    "prompt": "Implement a Vitro module `async_ops::hook_fanout` dispatching webhook notifications across target URLs with `async_io.http_post` and `async_io.join_all` (`effects [async.io]`), verified deterministically via `mock async_io` in >= 2 unit tests."
+  },
+  {
+    "id": "pa_01_env_parser",
+    "category": "parsers_algorithms",
+    "title": "Key-Value .env Config Parser & Validator",
+    "prompt": "Implement a Vitro module `parser::dotenv` parsing multi-line `KEY=VALUE` configuration text (ignoring `#` comments and blank lines, trimming whitespace, rejecting malformed lines) into a `Map<String, String>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_02_semver_parser",
+    "category": "parsers_algorithms",
+    "title": "Semantic Version Parser & Comparator",
+    "prompt": "Implement a Vitro module `parser::semver` parsing `MAJOR.MINOR.PATCH` strings into a validated `SemVer` struct (non-negative ints) and implementing `compare_semver` (`-1`, `0`, `1`) and compatibility checks. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_03_cron_validator",
+    "category": "parsers_algorithms",
+    "title": "5-Field Cron Expression Validator",
+    "prompt": "Implement a Vitro module `parser::cron_check` validating 5-field cron strings (`min hour dom month dow`) supporting `*`, `*/step`, and integer bounds for each field, returning structured `Result<CronSpec, String>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_04_dag_cycle",
+    "category": "parsers_algorithms",
+    "title": "Directed Graph Cycle Detector",
+    "prompt": "Implement a Vitro module `algo::dag_cycle` representing directed edges over node IDs, detecting cycles via topological in-degree reduction (Kahn's algorithm) or DFS coloring, and returning `Ok(order)` or `Err(\"cycle detected\")`. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_05_lru_cache",
+    "category": "parsers_algorithms",
+    "title": "Bounded Capacity LRU Cache (Value-Semantics)",
+    "prompt": "Implement a Vitro module `cache::lru` modeling a bounded-capacity key-value LRU cache struct using `List<String>` order tracking and `Map<String, String>` storage (`get` promotes recency, `put` evicts least-recently-used key when full). Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_06_deadline_scheduler",
+    "category": "parsers_algorithms",
+    "title": "Deadline-Aware Task Priority Scheduler",
+    "prompt": "Implement a Vitro module `sched::deadline` selecting the highest-priority runnable job (breaking ties by earliest deadline) from a queue of `ScheduledTask` structs and marking overdue tasks. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_07_query_string",
+    "category": "parsers_algorithms",
+    "title": "URL Query String Parser & Canonicalizer",
+    "prompt": "Implement a Vitro module `parser::query_string` stripping leading `?`, splitting `k=v` pairs into `Map<String, String>`, validating empty keys, and serializing canonical query strings. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_08_expr_tokenizer",
+    "category": "parsers_algorithms",
+    "title": "Boolean Filter Expression Tokenizer",
+    "prompt": "Implement a Vitro module `parser::filter_lexer` tokenizing filter strings (`status == \"ok\" && latency < 200`) into an `enum Token` list (`Ident`, `StrLit`, `IntLit`, `Op`, `LParen`, `RParen`) with clear error diagnostics on unterminated strings. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_09_kv_log_parser",
+    "category": "parsers_algorithms",
+    "title": "Structured Key=Value Log Line Parser",
+    "prompt": "Implement a Vitro module `parser::logfmt` parsing structured log lines (`level=INFO service=auth code=200`) into a `LogRecord` struct with required level validation and extra fields map. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_10_ipv4_validator",
+    "category": "parsers_algorithms",
+    "title": "IPv4 & CIDR Prefix Parser and Matcher",
+    "prompt": "Implement a Vitro module `net::ipv4_cidr` parsing dotted-quad IPv4 strings and `ip/prefix` CIDR blocks, validating octet bounds `0..=255` and prefix `0..=32`, and matching whether an IP falls within a CIDR subnet. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_11_dep_planner",
+    "category": "parsers_algorithms",
+    "title": "Build Dependency Topological Planner",
+    "prompt": "Implement a Vitro module `algo::dep_plan` computing a deterministic build order across package names and dependency lists, reporting missing dependencies or dependency cycles as `Err(...)`. Include >= 2 unit tests."
+  },
+  {
+    "id": "pa_12_window_stats",
+    "category": "parsers_algorithms",
+    "title": "Fixed-Capacity Sliding Window Latency Stats",
+    "prompt": "Implement a Vitro module `algo::window_stats` maintaining a bounded sliding window of `Int` latency samples, computing count, min, max, integer average, and p95-approximate rank with `requires`/`ensures` contracts. Include >= 2 unit tests."
+  }
+]

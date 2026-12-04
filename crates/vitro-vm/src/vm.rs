@@ -2,26 +2,44 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use vitro_check::LoadedProgram;
 use vitro_syntax::*;
 
+use crate::debug::{ActiveDebugFrame, DebugController, DebugVar, debug_vars_from_scopes};
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use crate::json::{
-    json_escape, json_get_bool, json_get_float, json_get_int, json_get_path, json_get_str,
-    json_parse_list, json_parse_object_map, parse_json, value_to_wire_json, wire_json_to_value,
+    JsonValue, json_escape, json_get_bool, json_get_float, json_get_int, json_get_path,
+    json_get_str, json_parse_list, json_parse_object_map, parse_json, value_to_wire_json,
+    wire_json_to_value,
 };
+use crate::profile::{ActiveFrame, FnProfileEntry, ProfileCollector};
 use crate::report::CapabilityTraceEvent;
 use crate::stdlib::{
-    async_http_get_nonblocking, bind_async_http_listener, http_request_raw, is_builtin_cap_method,
-    pg_exec_impl, pg_query_impl, run_async_http_server, schedule_timer_ms, serve_http_concurrent,
-    sha256_hex, sqlite_exec_impl, sqlite_query_impl,
+    async_http_get_nonblocking, bind_async_http_listener, compress_crc32, compress_lz4_compress,
+    compress_lz4_decompress, crypto_aead_decrypt, crypto_aead_encrypt, crypto_base64_decode,
+    crypto_base64_encode, crypto_base64url_decode, crypto_base64url_encode,
+    crypto_constant_time_eq, crypto_hmac_sha256, crypto_hmac_sha256_hex, crypto_jwt_sign_hs256,
+    crypto_jwt_verify_hs256, crypto_random_bytes, ffi_call_c, ffi_call_c_bytes, ffi_exec_plugin,
+    fs_append_bytes, fs_read_bytes, fs_read_range, fs_sync, fs_write_bytes, hex_decode,
+    hex_lower, http_request_raw, is_builtin_cap_method, pg_exec_impl, pg_query_impl,
+    proto_decode_fields, proto_decode_varint, proto_encode_field_bytes,
+    proto_encode_field_string, proto_encode_field_varint, proto_encode_varint, proto_grpc_frame,
+    proto_grpc_unframe, proto_ws_decode_frame, proto_ws_encode_frame, regex_find, regex_find_all,
+    regex_is_match, regex_replace_all, run_async_http_server, schedule_timer_ms,
+    serve_http_concurrent, sha256_hex, sqlite_exec_impl, sqlite_query_impl,
+    sys_install_signal_trap, sys_pid, sys_signal_triggered, tcp_accept, tcp_accept_async,
+    tcp_close, tcp_connect, tcp_connect_unix, tcp_listen, tcp_listen_unix, tcp_local_addr,
+    tcp_read, tcp_read_async, tcp_write, tcp_write_async, time_add_ms, time_diff_ms,
+    time_format_rfc3339, time_parse_rfc3339, tls_close, tls_connect, tls_connect_mtls, tls_read,
+    tls_write,
 };
 use crate::value::{
-    Binding, ChannelHandle, ClosureValue, EnumVariantKind, FutureHandle, LogEntry, TaskHandle,
-    Value, ValueKey,
+    AtomicIntHandle, Binding, CancelTokenHandle, ChannelHandle, ClosureValue, EnumVariantKind,
+    FutureHandle, LogEntry, RwCellHandle, TaskHandle, Value, ValueKey,
 };
 
 const DEFAULT_MAX_STEPS: usize = 2_000_000;
@@ -664,6 +682,136 @@ pub(crate) enum Flow {
     Continue,
 }
 
+#[derive(Debug, Clone)]
+pub struct OtelSpan {
+    pub id: i64,
+    pub name: String,
+    pub attrs: BTreeMap<String, String>,
+    pub start_ms: u64,
+    pub end_ms: Option<u64>,
+    pub status: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct OtelCollector {
+    pub next_span_id: i64,
+    pub spans: Vec<OtelSpan>,
+    pub counters: BTreeMap<(String, BTreeMap<String, String>), i64>,
+    pub gauges: BTreeMap<(String, BTreeMap<String, String>), f64>,
+}
+
+impl OtelCollector {
+    fn now_ms() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
+    }
+
+    pub fn span_start(&mut self, name: String, attrs: BTreeMap<String, String>) -> i64 {
+        self.next_span_id += 1;
+        let id = self.next_span_id;
+        self.spans.push(OtelSpan {
+            id,
+            name,
+            attrs,
+            start_ms: Self::now_ms(),
+            end_ms: None,
+            status: None,
+        });
+        id
+    }
+
+    pub fn span_end(&mut self, span_id: i64, status: String) {
+        if let Some(span) = self.spans.iter_mut().rev().find(|s| s.id == span_id) {
+            span.end_ms = Some(Self::now_ms());
+            span.status = Some(status);
+        }
+    }
+
+    pub fn metric_inc(&mut self, name: String, delta: i64, labels: BTreeMap<String, String>) {
+        *self.counters.entry((name, labels)).or_insert(0) += delta;
+    }
+
+    pub fn metric_gauge(&mut self, name: String, value: f64, labels: BTreeMap<String, String>) {
+        self.gauges.insert((name, labels), value);
+    }
+
+    pub fn export_json(&self) -> String {
+        let spans_json: Vec<JsonValue> = self
+            .spans
+            .iter()
+            .map(|s| {
+                let mut obj = BTreeMap::new();
+                obj.insert("id".to_string(), JsonValue::Int(s.id));
+                obj.insert("name".to_string(), JsonValue::String(s.name.clone()));
+                let attrs_obj: BTreeMap<String, JsonValue> = s
+                    .attrs
+                    .iter()
+                    .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                    .collect();
+                obj.insert("attrs".to_string(), JsonValue::Object(attrs_obj));
+                obj.insert("start_ms".to_string(), JsonValue::Int(s.start_ms as i64));
+                obj.insert(
+                    "end_ms".to_string(),
+                    s.end_ms
+                        .map(|ms| JsonValue::Int(ms as i64))
+                        .unwrap_or(JsonValue::Null),
+                );
+                obj.insert(
+                    "status".to_string(),
+                    s.status
+                        .as_ref()
+                        .map(|st| JsonValue::String(st.clone()))
+                        .unwrap_or(JsonValue::Null),
+                );
+                JsonValue::Object(obj)
+            })
+            .collect();
+
+        let counters_json: Vec<JsonValue> = self
+            .counters
+            .iter()
+            .map(|((name, labels), val)| {
+                let mut obj = BTreeMap::new();
+                obj.insert("name".to_string(), JsonValue::String(name.clone()));
+                obj.insert("value".to_string(), JsonValue::Int(*val));
+                let lbls: BTreeMap<String, JsonValue> = labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                    .collect();
+                obj.insert("labels".to_string(), JsonValue::Object(lbls));
+                JsonValue::Object(obj)
+            })
+            .collect();
+
+        let gauges_json: Vec<JsonValue> = self
+            .gauges
+            .iter()
+            .map(|((name, labels), val)| {
+                let mut obj = BTreeMap::new();
+                obj.insert("name".to_string(), JsonValue::String(name.clone()));
+                obj.insert("value".to_string(), JsonValue::Float(*val));
+                let lbls: BTreeMap<String, JsonValue> = labels
+                    .iter()
+                    .map(|(k, v)| (k.clone(), JsonValue::String(v.clone())))
+                    .collect();
+                obj.insert("labels".to_string(), JsonValue::Object(lbls));
+                JsonValue::Object(obj)
+            })
+            .collect();
+
+        let mut metrics = BTreeMap::new();
+        metrics.insert("counters".to_string(), JsonValue::Array(counters_json));
+        metrics.insert("gauges".to_string(), JsonValue::Array(gauges_json));
+
+        let mut root = BTreeMap::new();
+        root.insert("spans".to_string(), JsonValue::Array(spans_json));
+        root.insert("metrics".to_string(), JsonValue::Object(metrics));
+        JsonValue::Object(root).to_compact_string()
+    }
+}
+
 pub struct Vm {
     pub program: Arc<Program>,
     pub current_module_idx: usize,
@@ -673,8 +821,13 @@ pub struct Vm {
     pub stdout: Arc<Mutex<Vec<String>>>,
     pub logs: Arc<Mutex<Vec<LogEntry>>>,
     pub trace: Arc<Mutex<Vec<CapabilityTraceEvent>>>,
+    pub otel: Arc<Mutex<OtelCollector>>,
     pub steps: usize,
     pub max_steps: usize,
+    pub(crate) profiler: Option<Arc<Mutex<ProfileCollector>>>,
+    pub(crate) profile_stack: Vec<ActiveFrame>,
+    pub(crate) debugger: Option<Arc<DebugController>>,
+    pub(crate) debug_stack: Vec<ActiveDebugFrame>,
 }
 
 impl Vm {
@@ -694,8 +847,13 @@ impl Vm {
             stdout: Arc::new(Mutex::new(Vec::new())),
             logs: Arc::new(Mutex::new(Vec::new())),
             trace: Arc::new(Mutex::new(Vec::new())),
+            otel: Arc::new(Mutex::new(OtelCollector::default())),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
+            profiler: None,
+            profile_stack: Vec::new(),
+            debugger: None,
+            debug_stack: Vec::new(),
         }
     }
 
@@ -719,8 +877,13 @@ impl Vm {
             stdout: Arc::new(Mutex::new(Vec::new())),
             logs: Arc::new(Mutex::new(Vec::new())),
             trace: Arc::new(Mutex::new(Vec::new())),
+            otel: Arc::new(Mutex::new(OtelCollector::default())),
             steps: 0,
             max_steps: DEFAULT_MAX_STEPS,
+            profiler: None,
+            profile_stack: Vec::new(),
+            debugger: None,
+            debug_stack: Vec::new(),
         }
     }
 
@@ -734,9 +897,126 @@ impl Vm {
             stdout: Arc::clone(&self.stdout),
             logs: Arc::clone(&self.logs),
             trace: Arc::clone(&self.trace),
+            otel: Arc::clone(&self.otel),
             steps: 0,
             max_steps: self.max_steps,
+            profiler: self.profiler.clone(),
+            profile_stack: Vec::new(),
+            debugger: None,
+            debug_stack: Vec::new(),
         }
+    }
+
+    pub fn with_profiler(mut self) -> Self {
+        if self.profiler.is_none() {
+            self.profiler = Some(Arc::new(Mutex::new(ProfileCollector::default())));
+        }
+        self
+    }
+
+    pub(crate) fn take_profile(&mut self) -> (Vec<FnProfileEntry>, BTreeMap<String, u64>) {
+        let Some(collector) = self.profiler.take() else {
+            return (Vec::new(), BTreeMap::new());
+        };
+        let mut guard = collector.lock().unwrap_or_else(|p| p.into_inner());
+        let taken = std::mem::take(&mut *guard);
+        taken.into_sorted_entries_and_stacks()
+    }
+
+    fn push_profile_frame(&mut self, mod_idx: usize, fn_name: &str, self_val: Option<&Value>) {
+        if self.profiler.is_none() {
+            return;
+        }
+        let module = self
+            .program
+            .modules
+            .get(mod_idx)
+            .map(|m| m.module_name.clone())
+            .unwrap_or_default();
+        let name = self_val
+            .and_then(|sv| sv.impl_type_name().map(|t| format!("{t}::{fn_name}")))
+            .unwrap_or_else(|| fn_name.to_string());
+        self.profile_stack.push(ActiveFrame {
+            module,
+            name,
+            start: Instant::now(),
+            child_ns: 0,
+        });
+    }
+
+    fn pop_profile_frame(&mut self) {
+        if self.profiler.is_none() {
+            return;
+        }
+        let Some(frame) = self.profile_stack.pop() else {
+            return;
+        };
+        let elapsed_ns = frame.start.elapsed().as_nanos() as u64;
+        let self_ns = elapsed_ns.saturating_sub(frame.child_ns);
+        if let Some(parent) = self.profile_stack.last_mut() {
+            parent.child_ns = parent.child_ns.saturating_add(elapsed_ns);
+        }
+        if let Some(collector) = &self.profiler {
+            let mut guard = collector.lock().unwrap_or_else(|p| p.into_inner());
+            guard.record_exit(&frame, &self.profile_stack, elapsed_ns, self_ns);
+        }
+    }
+
+    pub(crate) fn push_debug_frame(
+        &mut self,
+        mod_idx: usize,
+        fn_name: &str,
+        fn_span: Span,
+        self_val: Option<&Value>,
+    ) {
+        if self.debugger.is_none() {
+            return;
+        }
+        let file = self
+            .program
+            .modules
+            .get(mod_idx)
+            .map(|m| m.file.clone())
+            .unwrap_or_default();
+        let name = self_val
+            .and_then(|sv| sv.impl_type_name().map(|t| format!("{t}::{fn_name}")))
+            .unwrap_or_else(|| fn_name.to_string());
+        self.debug_stack.push(ActiveDebugFrame {
+            name,
+            file,
+            line: fn_span.line,
+            column: fn_span.col,
+            locals: Vec::new(),
+        });
+    }
+
+    pub(crate) fn pop_debug_frame(&mut self) {
+        if self.debugger.is_none() {
+            return;
+        }
+        self.debug_stack.pop();
+    }
+
+    pub(crate) fn update_top_debug_frame(&mut self, span: Span, locals: Vec<DebugVar>) {
+        if let Some(top) = self.debug_stack.last_mut() {
+            if span.line > 0 {
+                top.line = span.line;
+                top.column = span.col;
+            }
+            top.locals = locals;
+        }
+    }
+
+    pub(crate) fn debug_checkpoint_locals(
+        &mut self,
+        span: Span,
+        locals: Vec<DebugVar>,
+    ) -> Result<(), RuntimeError> {
+        let Some(ctrl) = self.debugger.clone() else {
+            return Ok(());
+        };
+        self.update_top_debug_frame(span, locals);
+        ctrl.checkpoint(&self.debug_stack, &self.stdout)
     }
 
     pub fn take_stdout(&self) -> Vec<String> {
@@ -926,7 +1206,16 @@ impl Vm {
 
         let prev_mod = self.current_module_idx;
         self.current_module_idx = mod_idx;
-        let res = self.invoke_fn_decl_inner(mod_idx, func, self_val, args, call_span);
+        let res = if func.is_async {
+            self.invoke_fn_decl_inner(mod_idx, func, self_val, args, call_span)
+        } else {
+            self.push_profile_frame(mod_idx, &func.name, self_val.as_ref());
+            self.push_debug_frame(mod_idx, &func.name, func.span, self_val.as_ref());
+            let r = self.invoke_fn_decl_inner(mod_idx, func, self_val, args, call_span);
+            self.pop_debug_frame();
+            self.pop_profile_frame();
+            r
+        };
         self.current_module_idx = prev_mod;
         res
     }
@@ -980,14 +1269,17 @@ impl Vm {
                 std::thread::spawn(move || {
                     let mut empty_scopes = Vec::new();
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        child.eval_async_fn_body_compiled(
+                        child.push_profile_frame(mod_idx, &func_bg.name, self_val.as_ref());
+                        let r = child.eval_async_fn_body_compiled(
                             mod_idx,
                             &func_bg,
                             &compiled_bg,
                             self_val,
                             args,
                             &mut empty_scopes,
-                        )
+                        );
+                        child.pop_profile_frame();
+                        r
                     }));
                     let res = match outcome {
                         Ok(Ok(val)) => Ok(val),
@@ -1078,14 +1370,17 @@ impl Vm {
                 let func_bg = func.clone();
                 std::thread::spawn(move || {
                     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        child.eval_async_fn_body_compiled(
+                        child.push_profile_frame(mod_idx, &func_bg.name, self_val.as_ref());
+                        let r = child.eval_async_fn_body_compiled(
                             mod_idx,
                             &func_bg,
                             &compiled,
                             self_val,
                             args,
                             &mut scopes,
-                        )
+                        );
+                        child.pop_profile_frame();
+                        r
                     }));
                     let res = match outcome {
                         Ok(Ok(val)) => Ok(val),
@@ -1118,7 +1413,10 @@ impl Vm {
             let func_bg = func.clone();
             std::thread::spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    child.eval_async_fn_body(mod_idx, &func_bg, &mut scopes)
+                    child.push_profile_frame(mod_idx, &func_bg.name, self_val.as_ref());
+                    let r = child.eval_async_fn_body(mod_idx, &func_bg, &mut scopes);
+                    child.pop_profile_frame();
+                    r
                 }));
                 let res = match outcome {
                     Ok(Ok(val)) => Ok(val),
@@ -1540,6 +1838,25 @@ impl Vm {
                     },
                 );
             }
+            Value::Bytes(b) => {
+                scope.insert(
+                    "len".to_string(),
+                    Binding {
+                        value: Value::Int(b.len() as i64),
+                        mutable: false,
+                    },
+                );
+            }
+            Value::ByteBuf(buf) => {
+                let len = buf.lock().unwrap_or_else(|p| p.into_inner()).len() as i64;
+                scope.insert(
+                    "len".to_string(),
+                    Binding {
+                        value: Value::Int(len),
+                        mutable: false,
+                    },
+                );
+            }
             Value::List(items) => {
                 scope.insert(
                     "len".to_string(),
@@ -1662,6 +1979,10 @@ impl Vm {
         scopes: &mut Vec<BTreeMap<String, Binding>>,
     ) -> Result<(Value, Flow), RuntimeError> {
         for stmt in &block.stmts {
+            if self.debugger.is_some() {
+                let vars = debug_vars_from_scopes(scopes);
+                self.debug_checkpoint_locals(stmt.span(), vars)?;
+            }
             match stmt {
                 Stmt::Let {
                     mutable,
@@ -1823,6 +2144,13 @@ impl Vm {
         }
 
         if let Some(tail) = &block.tail {
+            if self.debugger.is_some()
+                && tail.span.line > 0
+                && self.debug_stack.last().map(|f| f.line).unwrap_or(0) != tail.span.line
+            {
+                let vars = debug_vars_from_scopes(scopes);
+                self.debug_checkpoint_locals(tail.span, vars)?;
+            }
             self.eval_expr(tail, scopes)
         } else {
             Ok((Value::Unit, Flow::None))
@@ -2480,192 +2808,12 @@ impl Vm {
                     let val = self.invoke_callable(binding.value.clone(), args, call_span)?;
                     return Ok((val, Flow::None));
                 }
-
-                match name.as_str() {
-                    "Ok" => {
-                        expect_arity("Ok", 1, args.len(), call_span)?;
-                        return Ok((
-                            Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))),
-                            Flow::None,
-                        ));
-                    }
-                    "Err" => {
-                        expect_arity("Err", 1, args.len(), call_span)?;
-                        return Ok((
-                            Value::Result(Err(Box::new(args.into_iter().next().unwrap()))),
-                            Flow::None,
-                        ));
-                    }
-                    "Some" => {
-                        expect_arity("Some", 1, args.len(), call_span)?;
-                        return Ok((
-                            Value::Option(Some(Box::new(args.into_iter().next().unwrap()))),
-                            Flow::None,
-                        ));
-                    }
-                    "assert" => {
-                        expect_arity("assert", 2, args.len(), call_span)?;
-                        let mut it = args.into_iter();
-                        let cond = it.next().unwrap();
-                        let msg = it.next().unwrap();
-                        let Value::Bool(b) = cond else {
-                            return Err(RuntimeError::with_span(
-                                RuntimeErrorKind::TypeError,
-                                format!(
-                                    "`assert` expects Bool condition, found {}",
-                                    cond.type_name()
-                                ),
-                                call_span,
-                            ));
-                        };
-                        let Value::String(msg_str) = msg else {
-                            return Err(RuntimeError::with_span(
-                                RuntimeErrorKind::TypeError,
-                                format!(
-                                    "`assert` expects String message, found {}",
-                                    msg.type_name()
-                                ),
-                                call_span,
-                            ));
-                        };
-                        if !b {
-                            return Err(RuntimeError::with_span(
-                                RuntimeErrorKind::AssertionFailed,
-                                format!("assertion failed: {msg_str}"),
-                                call_span,
-                            ));
-                        }
-                        return Ok((Value::Unit, Flow::None));
-                    }
-                    "to_string" => {
-                        expect_arity("to_string", 1, args.len(), call_span)?;
-                        let val = args.into_iter().next().unwrap();
-                        return Ok((Value::String(val.to_vitro_string()), Flow::None));
-                    }
-                    "min" => {
-                        expect_arity("min", 2, args.len(), call_span)?;
-                        let (a, b) = expect_two_ints("min", &args, call_span)?;
-                        return Ok((Value::Int(a.min(b)), Flow::None));
-                    }
-                    "max" => {
-                        expect_arity("max", 2, args.len(), call_span)?;
-                        let (a, b) = expect_two_ints("max", &args, call_span)?;
-                        return Ok((Value::Int(a.max(b)), Flow::None));
-                    }
-                    "parse_int" => {
-                        expect_arity("parse_int", 1, args.len(), call_span)?;
-                        let s = expect_str(&args[0], "parse_int", call_span)?;
-                        let res = match s.parse::<i64>() {
-                            Ok(n) => Ok(Box::new(Value::Int(n))),
-                            Err(e) => Err(Box::new(Value::String(e.to_string()))),
-                        };
-                        return Ok((Value::Result(res), Flow::None));
-                    }
-                    _ => {}
-                }
-
-                if let Some((fn_mod_idx, func)) = self
-                    .program
-                    .resolve_function(self.current_module_idx, name)
-                    .map(|(i, f)| (i, f.clone()))
-                {
-                    let val =
-                        self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span))?;
-                    return Ok((val, Flow::None));
-                }
-
-                Err(RuntimeError::with_span(
-                    RuntimeErrorKind::UndefinedSymbol,
-                    format!("undefined function `{name}`"),
-                    callee.span,
-                ))
+                let val = self.eval_call_named_or_builtin(name, args, call_span)?;
+                Ok((val, Flow::None))
             }
             ExprKind::Path(segments) => {
-                if segments.len() == 2 {
-                    match (segments[0].as_str(), segments[1].as_str()) {
-                        ("Map", "new") => {
-                            expect_arity("Map::new", 0, args.len(), call_span)?;
-                            return Ok((Value::map(BTreeMap::new()), Flow::None));
-                        }
-                        ("Channel", "new") => {
-                            expect_arity("Channel::new", 0, args.len(), call_span)?;
-                            return Ok((Value::Channel(ChannelHandle::new()), Flow::None));
-                        }
-                        ("Option", "Some") => {
-                            expect_arity("Option::Some", 1, args.len(), call_span)?;
-                            return Ok((
-                                Value::Option(Some(Box::new(args.into_iter().next().unwrap()))),
-                                Flow::None,
-                            ));
-                        }
-                        ("Result", "Ok") => {
-                            expect_arity("Result::Ok", 1, args.len(), call_span)?;
-                            return Ok((
-                                Value::Result(Ok(Box::new(args.into_iter().next().unwrap()))),
-                                Flow::None,
-                            ));
-                        }
-                        ("Result", "Err") => {
-                            expect_arity("Result::Err", 1, args.len(), call_span)?;
-                            return Ok((
-                                Value::Result(Err(Box::new(args.into_iter().next().unwrap()))),
-                                Flow::None,
-                            ));
-                        }
-                        _ => {}
-                    }
-                }
-
-                if let Some((fn_mod_idx, func)) = self
-                    .program
-                    .resolve_qualified_function(self.current_module_idx, segments)
-                    .map(|(i, f)| (i, f.clone()))
-                {
-                    let val =
-                        self.invoke_fn_decl_in_module(fn_mod_idx, &func, args, Some(call_span))?;
-                    return Ok((val, Flow::None));
-                }
-
-                if segments.len() >= 2 {
-                    let enum_path = &segments[..segments.len() - 1];
-                    let variant_name = &segments[segments.len() - 1];
-                    if let Some((_, en)) =
-                        self.program.resolve_enum(self.current_module_idx, enum_path)
-                        && let Some(v) = en.variants.iter().find(|v| &v.name == variant_name)
-                    {
-                        match &v.kind {
-                            VariantKind::Tuple(tys) => {
-                                expect_arity(
-                                    &format!("{}::{variant_name}", en.name),
-                                    tys.len(),
-                                    args.len(),
-                                    call_span,
-                                )?;
-                                return Ok((
-                                    Value::EnumVariant {
-                                        enum_name: en.name.clone(),
-                                        variant: variant_name.clone(),
-                                        kind: EnumVariantKind::Tuple(args),
-                                    },
-                                    Flow::None,
-                                ));
-                            }
-                            VariantKind::Unit | VariantKind::Struct(_) => {
-                                return Err(RuntimeError::with_span(
-                                    RuntimeErrorKind::TypeError,
-                                    format!("`{}::{variant_name}` is not a tuple variant", en.name),
-                                    call_span,
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                Err(RuntimeError::with_span(
-                    RuntimeErrorKind::UndefinedSymbol,
-                    format!("undefined constructor `{}`", segments.join("::")),
-                    callee.span,
-                ))
+                let val = self.eval_call_path(segments, args, call_span)?;
+                Ok((val, Flow::None))
             }
             _ => {
                 let (callee_val, flow) = self.eval_expr(callee, scopes)?;
@@ -2981,6 +3129,11 @@ impl Vm {
                     expect_arity("Channel.try_recv", 0, args.len(), span)?;
                     Ok(Value::Option(ch.try_recv().map(Box::new)))
                 }
+                "recv_timeout" => {
+                    expect_arity("Channel.recv_timeout", 1, args.len(), span)?;
+                    let ms = expect_int(&args[0], "Channel.recv_timeout", span)?;
+                    Ok(Value::Option(ch.recv_timeout(ms).map(Box::new)))
+                }
                 "close" => {
                     expect_arity("Channel.close", 0, args.len(), span)?;
                     ch.close();
@@ -3000,6 +3153,228 @@ impl Vm {
                 _ => Err(RuntimeError::with_span(
                     RuntimeErrorKind::UndefinedSymbol,
                     format!("Future has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::Bytes(mut bytes) => match method {
+                "len" => {
+                    expect_arity("Bytes.len", 0, args.len(), span)?;
+                    Ok(Value::Int(bytes.len() as i64))
+                }
+                "is_empty" => {
+                    expect_arity("Bytes.is_empty", 0, args.len(), span)?;
+                    Ok(Value::Bool(bytes.is_empty()))
+                }
+                "get" => {
+                    expect_arity("Bytes.get", 1, args.len(), span)?;
+                    let idx = expect_int(&args[0], "Bytes.get", span)?;
+                    if idx >= 0 && (idx as usize) < bytes.len() {
+                        Ok(Value::Option(Some(Box::new(Value::Int(
+                            bytes[idx as usize] as i64,
+                        )))))
+                    } else {
+                        Ok(Value::Option(None))
+                    }
+                }
+                "slice" => {
+                    expect_arity("Bytes.slice", 2, args.len(), span)?;
+                    let start = expect_int(&args[0], "Bytes.slice", span)?;
+                    let end = expect_int(&args[1], "Bytes.slice", span)?;
+                    let len = bytes.len() as i64;
+                    let s = start.max(0).min(len) as usize;
+                    let e = end.max(s as i64).min(len) as usize;
+                    Ok(Value::bytes(bytes[s..e].to_vec()))
+                }
+                "concat" => {
+                    expect_arity("Bytes.concat", 1, args.len(), span)?;
+                    let other = expect_bytes(&args[0], "Bytes.concat", span)?;
+                    let mut out = Vec::with_capacity(bytes.len() + other.len());
+                    out.extend_from_slice(&bytes);
+                    out.extend_from_slice(other);
+                    Ok(Value::bytes(out))
+                }
+                "push" => {
+                    expect_arity("Bytes.push", 1, args.len(), span)?;
+                    let b = expect_int(&args[0], "Bytes.push", span)?;
+                    Arc::make_mut(&mut bytes).push((b & 0xff) as u8);
+                    Ok(Value::Bytes(bytes))
+                }
+                "to_string" => {
+                    expect_arity("Bytes.to_string", 0, args.len(), span)?;
+                    let res = match std::str::from_utf8(&bytes) {
+                        Ok(s) => Ok(Box::new(Value::String(s.to_string()))),
+                        Err(e) => Err(Box::new(Value::String(e.to_string()))),
+                    };
+                    Ok(Value::Result(res))
+                }
+                "to_hex" => {
+                    expect_arity("Bytes.to_hex", 0, args.len(), span)?;
+                    Ok(Value::String(hex_lower(&bytes)))
+                }
+                "to_list" => {
+                    expect_arity("Bytes.to_list", 0, args.len(), span)?;
+                    let items = bytes.iter().map(|&b| Value::Int(b as i64)).collect();
+                    Ok(Value::list(items))
+                }
+                "starts_with" => {
+                    expect_arity("Bytes.starts_with", 1, args.len(), span)?;
+                    let prefix = expect_bytes(&args[0], "Bytes.starts_with", span)?;
+                    Ok(Value::Bool(bytes.starts_with(prefix)))
+                }
+                "find" => {
+                    expect_arity("Bytes.find", 1, args.len(), span)?;
+                    let needle = expect_bytes(&args[0], "Bytes.find", span)?;
+                    let found = if needle.is_empty() {
+                        Some(0i64)
+                    } else {
+                        bytes
+                            .windows(needle.len())
+                            .position(|w| w == needle)
+                            .map(|i| i as i64)
+                    };
+                    Ok(Value::Option(found.map(|i| Box::new(Value::Int(i)))))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("Bytes has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::ByteBuf(buf) => match method {
+                "write_bytes" => {
+                    expect_arity("ByteBuf.write_bytes", 1, args.len(), span)?;
+                    let data = expect_bytes(&args[0], "ByteBuf.write_bytes", span)?;
+                    let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.extend_from_slice(data);
+                    Ok(Value::Unit)
+                }
+                "write_string" => {
+                    expect_arity("ByteBuf.write_string", 1, args.len(), span)?;
+                    let s = expect_str(&args[0], "ByteBuf.write_string", span)?;
+                    let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.extend_from_slice(s.as_bytes());
+                    Ok(Value::Unit)
+                }
+                "write_u8" => {
+                    expect_arity("ByteBuf.write_u8", 1, args.len(), span)?;
+                    let v = expect_int(&args[0], "ByteBuf.write_u8", span)?;
+                    let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.push((v & 0xff) as u8);
+                    Ok(Value::Unit)
+                }
+                "write_u32_be" => {
+                    expect_arity("ByteBuf.write_u32_be", 1, args.len(), span)?;
+                    let v = expect_int(&args[0], "ByteBuf.write_u32_be", span)?;
+                    let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.extend_from_slice(&(v as u32).to_be_bytes());
+                    Ok(Value::Unit)
+                }
+                "len" => {
+                    expect_arity("ByteBuf.len", 0, args.len(), span)?;
+                    let guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    Ok(Value::Int(guard.len() as i64))
+                }
+                "clear" => {
+                    expect_arity("ByteBuf.clear", 0, args.len(), span)?;
+                    let mut guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    guard.clear();
+                    Ok(Value::Unit)
+                }
+                "freeze" => {
+                    expect_arity("ByteBuf.freeze", 0, args.len(), span)?;
+                    let guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+                    Ok(Value::bytes(guard.clone()))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("ByteBuf has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::CancelToken(tok) => match method {
+                "cancel" => {
+                    expect_arity("CancelToken.cancel", 0, args.len(), span)?;
+                    tok.cancel();
+                    Ok(Value::Unit)
+                }
+                "is_cancelled" => {
+                    expect_arity("CancelToken.is_cancelled", 0, args.len(), span)?;
+                    Ok(Value::Bool(tok.is_cancelled()))
+                }
+                "child" => {
+                    expect_arity("CancelToken.child", 0, args.len(), span)?;
+                    Ok(Value::CancelToken(tok.child()))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("CancelToken has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::AtomicInt(atom) => match method {
+                "load" => {
+                    expect_arity("AtomicInt.load", 0, args.len(), span)?;
+                    Ok(Value::Int(atom.load()))
+                }
+                "store" => {
+                    expect_arity("AtomicInt.store", 1, args.len(), span)?;
+                    let val = expect_int(&args[0], "AtomicInt.store", span)?;
+                    atom.store(val);
+                    Ok(Value::Unit)
+                }
+                "fetch_add" => {
+                    expect_arity("AtomicInt.fetch_add", 1, args.len(), span)?;
+                    let delta = expect_int(&args[0], "AtomicInt.fetch_add", span)?;
+                    Ok(Value::Int(atom.fetch_add(delta)))
+                }
+                "compare_exchange" => {
+                    expect_arity("AtomicInt.compare_exchange", 2, args.len(), span)?;
+                    let expected = expect_int(&args[0], "AtomicInt.compare_exchange", span)?;
+                    let new_val = expect_int(&args[1], "AtomicInt.compare_exchange", span)?;
+                    Ok(Value::Bool(atom.compare_exchange(expected, new_val)))
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("AtomicInt has no method `{method}`"),
+                    span,
+                )),
+            },
+            Value::RwCell(cell) => match method {
+                "read" => {
+                    expect_arity("RwCell.read", 0, args.len(), span)?;
+                    Ok(cell.read())
+                }
+                "write" => {
+                    expect_arity("RwCell.write", 1, args.len(), span)?;
+                    let val = args.into_iter().next().unwrap();
+                    cell.write(val);
+                    Ok(Value::Unit)
+                }
+                "update" => {
+                    expect_arity("RwCell.update", 1, args.len(), span)?;
+                    let f = args.into_iter().next().unwrap();
+                    if !matches!(f, Value::Closure(_) | Value::Function { .. }) {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!(
+                                "RwCell.update expects Fn(T) -> T, found {}",
+                                f.type_name()
+                            ),
+                            span,
+                        ));
+                    }
+                    let mut guard = cell
+                        .inner
+                        .write()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner());
+                    let cur = guard.clone();
+                    let new_val = self.invoke_callable(f, vec![cur], span)?;
+                    *guard = new_val.clone();
+                    Ok(new_val)
+                }
+                _ => Err(RuntimeError::with_span(
+                    RuntimeErrorKind::UndefinedSymbol,
+                    format!("RwCell has no method `{method}`"),
                     span,
                 )),
             },
@@ -3186,6 +3561,55 @@ impl Vm {
                 expect_arity("fs.exists", 1, args.len(), span)?;
                 let path = expect_str(&args[0], "fs.exists", span)?;
                 Ok(Value::Bool(Path::new(path).exists()))
+            }
+            ("fs", "read_bytes") => {
+                expect_arity("fs.read_bytes", 1, args.len(), span)?;
+                let path = expect_str(&args[0], "fs.read_bytes", span)?;
+                let res = match fs_read_bytes(path) {
+                    Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("fs", "read_range") => {
+                expect_arity("fs.read_range", 3, args.len(), span)?;
+                let path = expect_str(&args[0], "fs.read_range", span)?;
+                let offset = expect_int(&args[1], "fs.read_range", span)?;
+                let len = expect_int(&args[2], "fs.read_range", span)?;
+                let res = match fs_read_range(path, offset, len) {
+                    Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("fs", "write_bytes") => {
+                expect_arity("fs.write_bytes", 2, args.len(), span)?;
+                let path = expect_str(&args[0], "fs.write_bytes", span)?;
+                let data = expect_bytes(&args[1], "fs.write_bytes", span)?;
+                let res = match fs_write_bytes(path, data) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("fs", "append_bytes") => {
+                expect_arity("fs.append_bytes", 2, args.len(), span)?;
+                let path = expect_str(&args[0], "fs.append_bytes", span)?;
+                let data = expect_bytes(&args[1], "fs.append_bytes", span)?;
+                let res = match fs_append_bytes(path, data) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("fs", "sync") => {
+                expect_arity("fs.sync", 1, args.len(), span)?;
+                let path = expect_str(&args[0], "fs.sync", span)?;
+                let res = match fs_sync(path) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(err) => Err(Box::new(Value::String(err))),
+                };
+                Ok(Value::Result(res))
             }
             ("log", "info") | ("log", "warn") => {
                 expect_arity(&format!("log.{method}"), 2, args.len(), span)?;
@@ -3826,6 +4250,94 @@ impl Vm {
                 }
                 Ok(Value::Future(out_fut))
             }
+            ("async_io", "with_timeout") => {
+                expect_arity("async_io.with_timeout", 2, args.len(), span)?;
+                let Value::Future(fut) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.with_timeout expects Future, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let timeout_ms = expect_int(&args[1], "async_io.with_timeout", span)?;
+                let out_fut = FutureHandle::new_pending();
+                let claimed = Arc::new(AtomicBool::new(false));
+                {
+                    let claimed_c = Arc::clone(&claimed);
+                    let out_c = out_fut.clone();
+                    fut.on_ready(move |res| {
+                        if !claimed_c.swap(true, AtomicOrdering::AcqRel) {
+                            match res {
+                                Ok(v) => {
+                                    out_c.resolve(Ok(Value::Result(Ok(Box::new(v.clone())))));
+                                }
+                                Err(err) => {
+                                    out_c.resolve(Ok(Value::Result(Err(Box::new(Value::String(
+                                        err.to_string(),
+                                    ))))));
+                                }
+                            }
+                        }
+                    });
+                }
+                {
+                    let claimed_c = Arc::clone(&claimed);
+                    let out_c = out_fut.clone();
+                    schedule_timer_ms(timeout_ms, move || {
+                        if !claimed_c.swap(true, AtomicOrdering::AcqRel) {
+                            out_c.resolve(Ok(Value::Result(Err(Box::new(Value::String(format!(
+                                "timed out after {timeout_ms}ms"
+                            )))))));
+                        }
+                    });
+                }
+                Ok(Value::Future(out_fut))
+            }
+            ("async_io", "select_index") => {
+                expect_arity("async_io.select_index", 1, args.len(), span)?;
+                let Value::List(items) = &args[0] else {
+                    return Err(RuntimeError::with_span(
+                        RuntimeErrorKind::TypeError,
+                        format!(
+                            "async_io.select_index expects List<Future>, found {}",
+                            args[0].type_name()
+                        ),
+                        span,
+                    ));
+                };
+                let mut futs = Vec::with_capacity(items.len());
+                for item in items.iter() {
+                    let Value::Future(f) = item else {
+                        return Err(RuntimeError::with_span(
+                            RuntimeErrorKind::TypeError,
+                            format!(
+                                "async_io.select_index element must be Future, found {}",
+                                item.type_name()
+                            ),
+                            span,
+                        ));
+                    };
+                    futs.push(f.clone());
+                }
+                if futs.is_empty() {
+                    return Ok(Value::Future(FutureHandle::ready(Value::Int(-1))));
+                }
+                let out_fut = FutureHandle::new_pending();
+                let claimed = Arc::new(AtomicBool::new(false));
+                for (idx, f) in futs.into_iter().enumerate() {
+                    let claimed_c = Arc::clone(&claimed);
+                    let out_c = out_fut.clone();
+                    f.on_ready(move |_| {
+                        if !claimed_c.swap(true, AtomicOrdering::AcqRel) {
+                            out_c.resolve(Ok(Value::Int(idx as i64)));
+                        }
+                    });
+                }
+                Ok(Value::Future(out_fut))
+            }
             ("async_io", "block_on") => {
                 expect_arity("async_io.block_on", 1, args.len(), span)?;
                 let Value::Future(fut) = &args[0] else {
@@ -3839,6 +4351,613 @@ impl Vm {
                     ));
                 };
                 fut.await_val()
+            }
+            ("bits", "and") => {
+                expect_arity("bits.and", 2, args.len(), span)?;
+                let (a, b) = expect_two_ints("bits.and", args, span)?;
+                Ok(Value::Int(a & b))
+            }
+            ("bits", "or") => {
+                expect_arity("bits.or", 2, args.len(), span)?;
+                let (a, b) = expect_two_ints("bits.or", args, span)?;
+                Ok(Value::Int(a | b))
+            }
+            ("bits", "xor") => {
+                expect_arity("bits.xor", 2, args.len(), span)?;
+                let (a, b) = expect_two_ints("bits.xor", args, span)?;
+                Ok(Value::Int(a ^ b))
+            }
+            ("bits", "not") => {
+                expect_arity("bits.not", 1, args.len(), span)?;
+                let a = expect_int(&args[0], "bits.not", span)?;
+                Ok(Value::Int(!a))
+            }
+            ("bits", "shl") => {
+                expect_arity("bits.shl", 2, args.len(), span)?;
+                let (a, n) = expect_two_ints("bits.shl", args, span)?;
+                let val = if (0..64).contains(&n) {
+                    ((a as u64) << (n as u32)) as i64
+                } else {
+                    0
+                };
+                Ok(Value::Int(val))
+            }
+            ("bits", "shr") => {
+                expect_arity("bits.shr", 2, args.len(), span)?;
+                let (a, n) = expect_two_ints("bits.shr", args, span)?;
+                let val = if (0..64).contains(&n) {
+                    ((a as u64) >> (n as u32)) as i64
+                } else {
+                    0
+                };
+                Ok(Value::Int(val))
+            }
+            ("bits", "u32_be") => {
+                expect_arity("bits.u32_be", 2, args.len(), span)?;
+                let b = expect_bytes(&args[0], "bits.u32_be", span)?;
+                let offset = expect_int(&args[1], "bits.u32_be", span)?;
+                let res = if offset < 0 {
+                    Err(Box::new(Value::String(format!(
+                        "bits.u32_be offset {offset} must be >= 0"
+                    ))))
+                } else {
+                    let off = offset as usize;
+                    match off.checked_add(4) {
+                        Some(end) if end <= b.len() => {
+                            let val = u32::from_be_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]]);
+                            Ok(Box::new(Value::Int(val as i64)))
+                        }
+                        _ => Err(Box::new(Value::String(format!(
+                            "bits.u32_be offset {offset} out of bounds for len {}",
+                            b.len()
+                        )))),
+                    }
+                };
+                Ok(Value::Result(res))
+            }
+            ("bits", "put_u32_be") => {
+                expect_arity("bits.put_u32_be", 1, args.len(), span)?;
+                let n = expect_int(&args[0], "bits.put_u32_be", span)?;
+                Ok(Value::bytes((n as u32).to_be_bytes().to_vec()))
+            }
+            ("tcp", "listen") => {
+                expect_arity("tcp.listen", 1, args.len(), span)?;
+                let addr = expect_str(&args[0], "tcp.listen", span)?;
+                let res = match tcp_listen(addr) {
+                    Ok(id) => Ok(Box::new(Value::Int(id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "local_addr") => {
+                expect_arity("tcp.local_addr", 1, args.len(), span)?;
+                let id = expect_int(&args[0], "tcp.local_addr", span)?;
+                let res = match tcp_local_addr(id) {
+                    Ok(addr) => Ok(Box::new(Value::String(addr))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "accept") => {
+                expect_arity("tcp.accept", 2, args.len(), span)?;
+                let id = expect_int(&args[0], "tcp.accept", span)?;
+                let timeout_ms = expect_int(&args[1], "tcp.accept", span)?;
+                let res = match tcp_accept(id, timeout_ms) {
+                    Ok(conn_id) => Ok(Box::new(Value::Int(conn_id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "connect") => {
+                expect_arity("tcp.connect", 2, args.len(), span)?;
+                let addr = expect_str(&args[0], "tcp.connect", span)?;
+                let timeout_ms = expect_int(&args[1], "tcp.connect", span)?;
+                let res = match tcp_connect(addr, timeout_ms) {
+                    Ok(conn_id) => Ok(Box::new(Value::Int(conn_id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "read") => {
+                expect_arity("tcp.read", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tcp.read", span)?;
+                let max_bytes = expect_int(&args[1], "tcp.read", span)?;
+                let res = match tcp_read(conn_id, max_bytes) {
+                    Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "write") => {
+                expect_arity("tcp.write", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tcp.write", span)?;
+                let data = expect_bytes(&args[1], "tcp.write", span)?;
+                let res = match tcp_write(conn_id, data) {
+                    Ok(n) => Ok(Box::new(Value::Int(n))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "close") => {
+                expect_arity("tcp.close", 1, args.len(), span)?;
+                let handle_id = expect_int(&args[0], "tcp.close", span)?;
+                let res = match tcp_close(handle_id) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "listen_unix") => {
+                expect_arity("tcp.listen_unix", 1, args.len(), span)?;
+                let path = expect_str(&args[0], "tcp.listen_unix", span)?;
+                let res = match tcp_listen_unix(path) {
+                    Ok(id) => Ok(Box::new(Value::Int(id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "connect_unix") => {
+                expect_arity("tcp.connect_unix", 2, args.len(), span)?;
+                let path = expect_str(&args[0], "tcp.connect_unix", span)?;
+                let timeout_ms = expect_int(&args[1], "tcp.connect_unix", span)?;
+                let res = match tcp_connect_unix(path, timeout_ms) {
+                    Ok(id) => Ok(Box::new(Value::Int(id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tcp", "accept_async") => {
+                expect_arity("tcp.accept_async", 1, args.len(), span)?;
+                let listener_id = expect_int(&args[0], "tcp.accept_async", span)?;
+                Ok(Value::Future(tcp_accept_async(listener_id)))
+            }
+            ("tcp", "read_async") => {
+                expect_arity("tcp.read_async", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tcp.read_async", span)?;
+                let max_bytes = expect_int(&args[1], "tcp.read_async", span)?;
+                Ok(Value::Future(tcp_read_async(conn_id, max_bytes)))
+            }
+            ("tcp", "write_async") => {
+                expect_arity("tcp.write_async", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tcp.write_async", span)?;
+                let data = expect_bytes(&args[1], "tcp.write_async", span)?.to_vec();
+                Ok(Value::Future(tcp_write_async(conn_id, data)))
+            }
+            ("crypto", "hmac_sha256") => {
+                expect_arity("crypto.hmac_sha256", 2, args.len(), span)?;
+                let key = expect_bytes(&args[0], "crypto.hmac_sha256", span)?;
+                let data = expect_bytes(&args[1], "crypto.hmac_sha256", span)?;
+                Ok(Value::bytes(crypto_hmac_sha256(key, data).to_vec()))
+            }
+            ("crypto", "hmac_sha256_hex") => {
+                expect_arity("crypto.hmac_sha256_hex", 2, args.len(), span)?;
+                let key = expect_bytes(&args[0], "crypto.hmac_sha256_hex", span)?;
+                let data = expect_bytes(&args[1], "crypto.hmac_sha256_hex", span)?;
+                Ok(Value::String(crypto_hmac_sha256_hex(key, data)))
+            }
+            ("crypto", "constant_time_eq") => {
+                expect_arity("crypto.constant_time_eq", 2, args.len(), span)?;
+                let a = expect_bytes(&args[0], "crypto.constant_time_eq", span)?;
+                let b = expect_bytes(&args[1], "crypto.constant_time_eq", span)?;
+                Ok(Value::Bool(crypto_constant_time_eq(a, b)))
+            }
+            ("crypto", "base64_encode") => {
+                expect_arity("crypto.base64_encode", 1, args.len(), span)?;
+                let data = expect_bytes(&args[0], "crypto.base64_encode", span)?;
+                Ok(Value::String(crypto_base64_encode(data)))
+            }
+            ("crypto", "base64_decode") => {
+                expect_arity("crypto.base64_decode", 1, args.len(), span)?;
+                let s = expect_str(&args[0], "crypto.base64_decode", span)?;
+                let res = match crypto_base64_decode(s) {
+                    Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "base64url_encode") => {
+                expect_arity("crypto.base64url_encode", 1, args.len(), span)?;
+                let data = expect_bytes(&args[0], "crypto.base64url_encode", span)?;
+                Ok(Value::String(crypto_base64url_encode(data)))
+            }
+            ("crypto", "base64url_decode") => {
+                expect_arity("crypto.base64url_decode", 1, args.len(), span)?;
+                let s = expect_str(&args[0], "crypto.base64url_decode", span)?;
+                let res = match crypto_base64url_decode(s) {
+                    Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "jwt_sign_hs256") => {
+                expect_arity("crypto.jwt_sign_hs256", 2, args.len(), span)?;
+                let payload_json = expect_str(&args[0], "crypto.jwt_sign_hs256", span)?;
+                let secret = expect_str(&args[1], "crypto.jwt_sign_hs256", span)?;
+                let res = match crypto_jwt_sign_hs256(payload_json, secret) {
+                    Ok(tok) => Ok(Box::new(Value::String(tok))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "jwt_verify_hs256") => {
+                expect_arity("crypto.jwt_verify_hs256", 2, args.len(), span)?;
+                let token = expect_str(&args[0], "crypto.jwt_verify_hs256", span)?;
+                let secret = expect_str(&args[1], "crypto.jwt_verify_hs256", span)?;
+                let res = match crypto_jwt_verify_hs256(token, secret) {
+                    Ok(payload) => Ok(Box::new(Value::String(payload))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "aead_encrypt") => {
+                expect_arity("crypto.aead_encrypt", 4, args.len(), span)?;
+                let key32 = expect_bytes(&args[0], "crypto.aead_encrypt", span)?;
+                let nonce12 = expect_bytes(&args[1], "crypto.aead_encrypt", span)?;
+                let aad = expect_bytes(&args[2], "crypto.aead_encrypt", span)?;
+                let plaintext = expect_bytes(&args[3], "crypto.aead_encrypt", span)?;
+                let res = match crypto_aead_encrypt(key32, nonce12, aad, plaintext) {
+                    Ok(ct) => Ok(Box::new(Value::bytes(ct))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "aead_decrypt") => {
+                expect_arity("crypto.aead_decrypt", 4, args.len(), span)?;
+                let key32 = expect_bytes(&args[0], "crypto.aead_decrypt", span)?;
+                let nonce12 = expect_bytes(&args[1], "crypto.aead_decrypt", span)?;
+                let aad = expect_bytes(&args[2], "crypto.aead_decrypt", span)?;
+                let ciphertext = expect_bytes(&args[3], "crypto.aead_decrypt", span)?;
+                let res = match crypto_aead_decrypt(key32, nonce12, aad, ciphertext) {
+                    Ok(pt) => Ok(Box::new(Value::bytes(pt))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("crypto", "random_bytes") => {
+                expect_arity("crypto.random_bytes", 1, args.len(), span)?;
+                let len = expect_int(&args[0], "crypto.random_bytes", span)?;
+                let res = match crypto_random_bytes(len) {
+                    Ok(b) => Ok(Box::new(Value::bytes(b))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tls", "connect") => {
+                expect_arity("tls.connect", 3, args.len(), span)?;
+                let host = expect_str(&args[0], "tls.connect", span)?;
+                let port = expect_int(&args[1], "tls.connect", span)?;
+                let ca_cert = expect_str(&args[2], "tls.connect", span)?;
+                let res = match tls_connect(host, port, ca_cert) {
+                    Ok(id) => Ok(Box::new(Value::Int(id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tls", "connect_mtls") => {
+                expect_arity("tls.connect_mtls", 5, args.len(), span)?;
+                let host = expect_str(&args[0], "tls.connect_mtls", span)?;
+                let port = expect_int(&args[1], "tls.connect_mtls", span)?;
+                let ca_cert = expect_str(&args[2], "tls.connect_mtls", span)?;
+                let client_cert = expect_str(&args[3], "tls.connect_mtls", span)?;
+                let client_key = expect_str(&args[4], "tls.connect_mtls", span)?;
+                let res = match tls_connect_mtls(host, port, ca_cert, client_cert, client_key) {
+                    Ok(id) => Ok(Box::new(Value::Int(id))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tls", "read") => {
+                expect_arity("tls.read", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tls.read", span)?;
+                let max_bytes = expect_int(&args[1], "tls.read", span)?;
+                let res = match tls_read(conn_id, max_bytes) {
+                    Ok(b) => Ok(Box::new(Value::bytes(b))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tls", "write") => {
+                expect_arity("tls.write", 2, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tls.write", span)?;
+                let data = expect_bytes(&args[1], "tls.write", span)?;
+                let res = match tls_write(conn_id, data) {
+                    Ok(n) => Ok(Box::new(Value::Int(n))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("tls", "close") => {
+                expect_arity("tls.close", 1, args.len(), span)?;
+                let conn_id = expect_int(&args[0], "tls.close", span)?;
+                let res = match tls_close(conn_id) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("proto", "encode_varint") => {
+                expect_arity("proto.encode_varint", 1, args.len(), span)?;
+                let n = expect_int(&args[0], "proto.encode_varint", span)?;
+                Ok(Value::bytes(proto_encode_varint(n)))
+            }
+            ("proto", "decode_varint") => {
+                expect_arity("proto.decode_varint", 2, args.len(), span)?;
+                let b = expect_bytes(&args[0], "proto.decode_varint", span)?;
+                let offset = expect_int(&args[1], "proto.decode_varint", span)?;
+                let res = match proto_decode_varint(b, offset) {
+                    Ok((val, next_off)) => {
+                        Ok(Box::new(Value::list(vec![Value::Int(val), Value::Int(next_off)])))
+                    }
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("proto", "encode_field_varint") => {
+                expect_arity("proto.encode_field_varint", 2, args.len(), span)?;
+                let field_num = expect_int(&args[0], "proto.encode_field_varint", span)?;
+                let val = expect_int(&args[1], "proto.encode_field_varint", span)?;
+                Ok(Value::bytes(proto_encode_field_varint(field_num, val)))
+            }
+            ("proto", "encode_field_bytes") => {
+                expect_arity("proto.encode_field_bytes", 2, args.len(), span)?;
+                let field_num = expect_int(&args[0], "proto.encode_field_bytes", span)?;
+                let data = expect_bytes(&args[1], "proto.encode_field_bytes", span)?;
+                Ok(Value::bytes(proto_encode_field_bytes(field_num, data)))
+            }
+            ("proto", "encode_field_string") => {
+                expect_arity("proto.encode_field_string", 2, args.len(), span)?;
+                let field_num = expect_int(&args[0], "proto.encode_field_string", span)?;
+                let s = expect_str(&args[1], "proto.encode_field_string", span)?;
+                Ok(Value::bytes(proto_encode_field_string(field_num, s)))
+            }
+            ("proto", "decode_fields") => {
+                expect_arity("proto.decode_fields", 1, args.len(), span)?;
+                let b = expect_bytes(&args[0], "proto.decode_fields", span)?;
+                let res = match proto_decode_fields(b) {
+                    Ok(fields) => {
+                        let map: BTreeMap<ValueKey, Value> = fields
+                            .into_iter()
+                            .map(|(k, vals)| {
+                                let list = vals.into_iter().map(Value::bytes).collect();
+                                (ValueKey::String(k), Value::list(list))
+                            })
+                            .collect();
+                        Ok(Box::new(Value::map(map)))
+                    }
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("proto", "grpc_frame") => {
+                expect_arity("proto.grpc_frame", 1, args.len(), span)?;
+                let payload = expect_bytes(&args[0], "proto.grpc_frame", span)?;
+                Ok(Value::bytes(proto_grpc_frame(payload)))
+            }
+            ("proto", "grpc_unframe") => {
+                expect_arity("proto.grpc_unframe", 1, args.len(), span)?;
+                let frame = expect_bytes(&args[0], "proto.grpc_unframe", span)?;
+                let res = match proto_grpc_unframe(frame) {
+                    Ok(p) => Ok(Box::new(Value::bytes(p))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("proto", "ws_encode_frame") => {
+                expect_arity("proto.ws_encode_frame", 3, args.len(), span)?;
+                let opcode = expect_int(&args[0], "proto.ws_encode_frame", span)?;
+                let payload = expect_bytes(&args[1], "proto.ws_encode_frame", span)?;
+                let masked = expect_bool(&args[2], "proto.ws_encode_frame", span)?;
+                Ok(Value::bytes(proto_ws_encode_frame(opcode, payload, masked)))
+            }
+            ("proto", "ws_decode_frame") => {
+                expect_arity("proto.ws_decode_frame", 1, args.len(), span)?;
+                let frame = expect_bytes(&args[0], "proto.ws_decode_frame", span)?;
+                let res = match proto_ws_decode_frame(frame) {
+                    Ok(fields) => {
+                        let map: BTreeMap<ValueKey, Value> = fields
+                            .into_iter()
+                            .map(|(k, v)| (ValueKey::String(k), Value::String(v)))
+                            .collect();
+                        Ok(Box::new(Value::map(map)))
+                    }
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("compress", "lz4_compress") => {
+                expect_arity("compress.lz4_compress", 1, args.len(), span)?;
+                let data = expect_bytes(&args[0], "compress.lz4_compress", span)?;
+                Ok(Value::bytes(compress_lz4_compress(data)))
+            }
+            ("compress", "lz4_decompress") => {
+                expect_arity("compress.lz4_decompress", 2, args.len(), span)?;
+                let data = expect_bytes(&args[0], "compress.lz4_decompress", span)?;
+                let max_size = expect_int(&args[1], "compress.lz4_decompress", span)?;
+                let res = match compress_lz4_decompress(data, max_size) {
+                    Ok(out) => Ok(Box::new(Value::bytes(out))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("compress", "crc32") => {
+                expect_arity("compress.crc32", 1, args.len(), span)?;
+                let data = expect_bytes(&args[0], "compress.crc32", span)?;
+                Ok(Value::Int(compress_crc32(data)))
+            }
+            ("regex", "is_match") => {
+                expect_arity("regex.is_match", 2, args.len(), span)?;
+                let pattern = expect_str(&args[0], "regex.is_match", span)?;
+                let text = expect_str(&args[1], "regex.is_match", span)?;
+                let res = match regex_is_match(pattern, text) {
+                    Ok(b) => Ok(Box::new(Value::Bool(b))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("regex", "find") => {
+                expect_arity("regex.find", 2, args.len(), span)?;
+                let pattern = expect_str(&args[0], "regex.find", span)?;
+                let text = expect_str(&args[1], "regex.find", span)?;
+                let res = match regex_find(pattern, text) {
+                    Ok(opt) => Ok(Box::new(Value::Option(
+                        opt.map(|s| Box::new(Value::String(s))),
+                    ))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("regex", "find_all") => {
+                expect_arity("regex.find_all", 2, args.len(), span)?;
+                let pattern = expect_str(&args[0], "regex.find_all", span)?;
+                let text = expect_str(&args[1], "regex.find_all", span)?;
+                let res = match regex_find_all(pattern, text) {
+                    Ok(items) => Ok(Box::new(Value::list(
+                        items.into_iter().map(Value::String).collect(),
+                    ))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("regex", "replace_all") => {
+                expect_arity("regex.replace_all", 3, args.len(), span)?;
+                let pattern = expect_str(&args[0], "regex.replace_all", span)?;
+                let text = expect_str(&args[1], "regex.replace_all", span)?;
+                let replacement = expect_str(&args[2], "regex.replace_all", span)?;
+                let res = match regex_replace_all(pattern, text, replacement) {
+                    Ok(out) => Ok(Box::new(Value::String(out))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("time", "format_rfc3339") => {
+                expect_arity("time.format_rfc3339", 1, args.len(), span)?;
+                let epoch_ms = expect_int(&args[0], "time.format_rfc3339", span)?;
+                Ok(Value::String(time_format_rfc3339(epoch_ms)))
+            }
+            ("time", "parse_rfc3339") => {
+                expect_arity("time.parse_rfc3339", 1, args.len(), span)?;
+                let s = expect_str(&args[0], "time.parse_rfc3339", span)?;
+                let res = match time_parse_rfc3339(s) {
+                    Ok(ms) => Ok(Box::new(Value::Int(ms))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("time", "add_ms") => {
+                expect_arity("time.add_ms", 2, args.len(), span)?;
+                let epoch_ms = expect_int(&args[0], "time.add_ms", span)?;
+                let delta_ms = expect_int(&args[1], "time.add_ms", span)?;
+                Ok(Value::Int(time_add_ms(epoch_ms, delta_ms)))
+            }
+            ("time", "diff_ms") => {
+                expect_arity("time.diff_ms", 2, args.len(), span)?;
+                let a_ms = expect_int(&args[0], "time.diff_ms", span)?;
+                let b_ms = expect_int(&args[1], "time.diff_ms", span)?;
+                Ok(Value::Int(time_diff_ms(a_ms, b_ms)))
+            }
+            ("otel", "span_start") => {
+                expect_arity("otel.span_start", 2, args.len(), span)?;
+                let name = expect_str(&args[0], "otel.span_start", span)?.to_string();
+                let attrs = extract_string_map(&args[1], "otel.span_start", span)?;
+                let id = self
+                    .otel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .span_start(name, attrs);
+                Ok(Value::Int(id))
+            }
+            ("otel", "span_end") => {
+                expect_arity("otel.span_end", 2, args.len(), span)?;
+                let span_id = expect_int(&args[0], "otel.span_end", span)?;
+                let status = expect_str(&args[1], "otel.span_end", span)?.to_string();
+                self.otel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .span_end(span_id, status);
+                Ok(Value::Unit)
+            }
+            ("otel", "metric_inc") => {
+                expect_arity("otel.metric_inc", 3, args.len(), span)?;
+                let name = expect_str(&args[0], "otel.metric_inc", span)?.to_string();
+                let delta = expect_int(&args[1], "otel.metric_inc", span)?;
+                let labels = extract_string_map(&args[2], "otel.metric_inc", span)?;
+                self.otel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .metric_inc(name, delta, labels);
+                Ok(Value::Unit)
+            }
+            ("otel", "metric_gauge") => {
+                expect_arity("otel.metric_gauge", 3, args.len(), span)?;
+                let name = expect_str(&args[0], "otel.metric_gauge", span)?.to_string();
+                let value = expect_float(&args[1], "otel.metric_gauge", span)?;
+                let labels = extract_string_map(&args[2], "otel.metric_gauge", span)?;
+                self.otel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .metric_gauge(name, value, labels);
+                Ok(Value::Unit)
+            }
+            ("otel", "export_json") => {
+                expect_arity("otel.export_json", 0, args.len(), span)?;
+                let json = self
+                    .otel
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .export_json();
+                Ok(Value::String(json))
+            }
+            ("sys", "pid") => {
+                expect_arity("sys.pid", 0, args.len(), span)?;
+                Ok(Value::Int(sys_pid()))
+            }
+            ("sys", "install_signal_trap") => {
+                expect_arity("sys.install_signal_trap", 1, args.len(), span)?;
+                let name = expect_str(&args[0], "sys.install_signal_trap", span)?;
+                let res = match sys_install_signal_trap(name) {
+                    Ok(()) => Ok(Box::new(Value::Unit)),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("sys", "signal_triggered") => {
+                expect_arity("sys.signal_triggered", 1, args.len(), span)?;
+                let name = expect_str(&args[0], "sys.signal_triggered", span)?;
+                Ok(Value::Bool(sys_signal_triggered(name)))
+            }
+            ("ffi", "call_c") => {
+                expect_arity("ffi.call_c", 3, args.len(), span)?;
+                let lib_path = expect_str(&args[0], "ffi.call_c", span)?;
+                let symbol = expect_str(&args[1], "ffi.call_c", span)?;
+                let int_args = extract_int_list(&args[2], "ffi.call_c", span)?;
+                let res = match ffi_call_c(lib_path, symbol, &int_args) {
+                    Ok(ret) => Ok(Box::new(Value::Int(ret))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("ffi", "call_c_bytes") => {
+                expect_arity("ffi.call_c_bytes", 4, args.len(), span)?;
+                let lib_path = expect_str(&args[0], "ffi.call_c_bytes", span)?;
+                let symbol = expect_str(&args[1], "ffi.call_c_bytes", span)?;
+                let input = expect_bytes(&args[2], "ffi.call_c_bytes", span)?;
+                let out_cap = expect_int(&args[3], "ffi.call_c_bytes", span)?;
+                let res = match ffi_call_c_bytes(lib_path, symbol, input, out_cap) {
+                    Ok(out) => Ok(Box::new(Value::bytes(out))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
+            }
+            ("ffi", "exec_plugin") => {
+                expect_arity("ffi.exec_plugin", 3, args.len(), span)?;
+                let binary = expect_str(&args[0], "ffi.exec_plugin", span)?;
+                let stdin_bytes = expect_bytes(&args[1], "ffi.exec_plugin", span)?;
+                let timeout_ms = expect_int(&args[2], "ffi.exec_plugin", span)?;
+                let res = match ffi_exec_plugin(binary, stdin_bytes, timeout_ms) {
+                    Ok(out) => Ok(Box::new(Value::bytes(out))),
+                    Err(e) => Err(Box::new(Value::String(e))),
+                };
+                Ok(Value::Result(res))
             }
             ("sqlite", "exec" | "exec_params") => {
                 let with_params = method == "exec_params";
@@ -4111,6 +5230,66 @@ fn expect_str<'a>(val: &'a Value, ctx: &str, span: Span) -> Result<&'a str, Runt
             span,
         )),
     }
+}
+
+fn expect_int(val: &Value, ctx: &str, span: Span) -> Result<i64, RuntimeError> {
+    match val {
+        Value::Int(i) => Ok(*i),
+        other => Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("`{ctx}` expected Int, found {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn expect_bool(val: &Value, ctx: &str, span: Span) -> Result<bool, RuntimeError> {
+    match val {
+        Value::Bool(b) => Ok(*b),
+        other => Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("`{ctx}` expected Bool, found {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn expect_float(val: &Value, ctx: &str, span: Span) -> Result<f64, RuntimeError> {
+    match val {
+        Value::Float(f) => Ok(*f),
+        Value::Int(i) => Ok(*i as f64),
+        other => Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("`{ctx}` expected Float, found {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn expect_bytes<'a>(val: &'a Value, ctx: &str, span: Span) -> Result<&'a [u8], RuntimeError> {
+    match val {
+        Value::Bytes(b) => Ok(b.as_slice()),
+        other => Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("`{ctx}` expected Bytes, found {}", other.type_name()),
+            span,
+        )),
+    }
+}
+
+fn extract_int_list(val: &Value, ctx: &str, span: Span) -> Result<Vec<i64>, RuntimeError> {
+    let Value::List(items) = val else {
+        return Err(RuntimeError::with_span(
+            RuntimeErrorKind::TypeError,
+            format!("{ctx} expects List<Int>, found {}", val.type_name()),
+            span,
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items.iter() {
+        out.push(expect_int(item, ctx, span)?);
+    }
+    Ok(out)
 }
 
 pub(crate) fn eval_binary_op(
@@ -4577,6 +5756,60 @@ impl Vm {
                 ("Channel", "new") => {
                     expect_arity("Channel::new", 0, args.len(), call_span)?;
                     return Ok(Value::Channel(ChannelHandle::new()));
+                }
+                ("Bytes", "new") => {
+                    expect_arity("Bytes::new", 0, args.len(), call_span)?;
+                    return Ok(Value::bytes(Vec::new()));
+                }
+                ("Bytes", "from_string") => {
+                    expect_arity("Bytes::from_string", 1, args.len(), call_span)?;
+                    let s = expect_str(&args[0], "Bytes::from_string", call_span)?;
+                    return Ok(Value::bytes(s.as_bytes().to_vec()));
+                }
+                ("Bytes", "from_list") => {
+                    expect_arity("Bytes::from_list", 1, args.len(), call_span)?;
+                    let ints = extract_int_list(&args[0], "Bytes::from_list", call_span)?;
+                    let bytes: Vec<u8> = ints.into_iter().map(|n| (n & 0xff) as u8).collect();
+                    return Ok(Value::bytes(bytes));
+                }
+                ("Bytes", "from_hex") => {
+                    expect_arity("Bytes::from_hex", 1, args.len(), call_span)?;
+                    let hex = expect_str(&args[0], "Bytes::from_hex", call_span)?;
+                    let res = match hex_decode(hex) {
+                        Ok(bytes) => Ok(Box::new(Value::bytes(bytes))),
+                        Err(err) => Err(Box::new(Value::String(err))),
+                    };
+                    return Ok(Value::Result(res));
+                }
+                ("ByteBuf", "new") => {
+                    expect_arity("ByteBuf::new", 0, args.len(), call_span)?;
+                    return Ok(Value::byte_buf(Vec::new()));
+                }
+                ("ByteBuf", "with_capacity") => {
+                    expect_arity("ByteBuf::with_capacity", 1, args.len(), call_span)?;
+                    let cap = expect_int(&args[0], "ByteBuf::with_capacity", call_span)?;
+                    let bounded = if cap <= 0 {
+                        0
+                    } else {
+                        (cap as usize).min(64 * 1024 * 1024)
+                    };
+                    return Ok(Value::ByteBuf(Arc::new(Mutex::new(Vec::with_capacity(
+                        bounded,
+                    )))));
+                }
+                ("CancelToken", "new") => {
+                    expect_arity("CancelToken::new", 0, args.len(), call_span)?;
+                    return Ok(Value::CancelToken(CancelTokenHandle::new()));
+                }
+                ("AtomicInt", "new") => {
+                    expect_arity("AtomicInt::new", 1, args.len(), call_span)?;
+                    let val = expect_int(&args[0], "AtomicInt::new", call_span)?;
+                    return Ok(Value::AtomicInt(AtomicIntHandle::new(val)));
+                }
+                ("RwCell", "new") => {
+                    expect_arity("RwCell::new", 1, args.len(), call_span)?;
+                    let val = args.into_iter().next().unwrap();
+                    return Ok(Value::RwCell(RwCellHandle::new(val)));
                 }
                 ("Option", "Some") => {
                     expect_arity("Option::Some", 1, args.len(), call_span)?;

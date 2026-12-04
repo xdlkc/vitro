@@ -2,255 +2,109 @@
 
 [English](./README.md) | 简体中文
 
-> **当前状态：Vitro 0.0.1** —— 提供完整的 Cargo 对齐独立工具链（19 个子命令，含内置 `vitro lsp`）、`vitro.toml` `[dependencies]` 与 `vitro.lock`、基于栈式字节码 VM 与 `Arc::make_mut` 写时复制（CoW）集合的零 `rustc` 默认打包后端（`--backend bundle`）与可选原生 AOT 编译（`--backend native`）、`target/debug` 与 `target/release` 构建目录布局、多文件 `import`/`pub` 模块系统、泛型与 Trait 接口（`trait`/`impl`/默认方法/关联类型/`dyn Trait`）、一等公民 `Fn` 闭包、结构化并发（`Task<T>`、`Channel<T>`、`task.parallel_map`、并发 `http.serve`）、异步 I/O（`async`/`await`、`Future<T>`、`async_io`）、结构化 JSON 编解码（`encode`/`decode::<T>`）、HTTPS `http.request`、嵌入式 SQLite 与纯 `std` PostgreSQL v3、控制流与不可达分析（`W3002`）、保留注释格式化器、带种子属性契约测试器、轨迹回放以及 AST 级语义编辑协议；底层自举编译器由 6 个纯 `std` Rust crate 实现（`edition = "2024"`，零外部依赖）。
+**Vitro（`0.0.1`）** 是一门从零为 AI Coding Agent 设计的开源后端与系统编程语言——核心追求**透明的局部可推理性、显式副作用、一等公民契约、毫秒级增量验证以及确定性离线回放**。
 
-**Vitro** 是一门专为 AI Coding Agent 设计的后端与系统编程语言——核心追求**透明的局部可推理性、显式副作用、一等公民契约、毫秒级增量验证、确定性沙箱回放以及极速独立打包或原生编译**。
+项目名源自拉丁语 *vitrum*（玻璃）与 *in vitro*（体外受控、可观测的实验）：所有外部能力都在函数签名边界清晰透明地呈现，每一次故障都可以在受控沙箱中确定性复现。
 
-项目名源自拉丁语 *vitrum*（玻璃）与 *in vitro*（体外受控、可观测的实验）：所有副作用都在函数边界清晰透明地呈现，每一次故障都可以在受控沙箱中确定性复现。
-
-> **定位与非目标（Scope & Non-Goals）**：
+> **定位与非目标（Scope & Non-Goals）**
 > - Vitro 面向高可靠后端服务、存储与网络基础设施、CLI 工具、解析器及系统组件。
-> - Rust **仅作为编译器与 VM 工具链的自举宿主语言**；安装完成后，`vitro` 是独立的 Cargo 对齐工具链，其默认 `vitro build`（`--backend bundle`）在构建与运行阶段均**不依赖 `rustc`**。
-> - Vitro **不是**动态胶水脚本语言，**不是** LLM 编排框架，也**不会**为了追求隐式语法糖或元编程黑魔法而牺牲局部可推理性。
+> - Rust **仅作为编译器与 VM 工具链的自举宿主语言**；安装完成后，`vitro` 作为独立工具链运行，其默认构建模式（`--backend bundle`）在构建与运行阶段均**不依赖 `rustc`**。
+> - Vitro **不是**动态胶水脚本语言，**不是** LLM 编排框架，也**不会**为了隐式语法糖或元编程黑魔法而牺牲局部可推理性。
 
 ---
 
-## 文档与实战教材
+## 为什么要新造一门语言？
 
-- **[《Vitro 实战指南》（中文教程）](./docs/cookbook/README.md)** —— 共 14 章，涵盖基础语法、代数类型、泛型与闭包、显式副作用、精化契约、*In Vitro* 沙箱回放、多文件工程与标准库、打包与原生构建、`task_hub` 综合实战、[第 11 章：后端语言深度横评与实测基准报告](./docs/cookbook/11-backend-benchmark-comparison.md)、[第 12 章：结构化并发、多核并行与消息通道](./docs/cookbook/12-concurrency.md)、[第 13 章：Trait 接口、约束泛型与 `async`/`await` 异步 I/O](./docs/cookbook/13-traits-and-async-io.md) 与 [第 14 章：生产级 I/O、CoW 虚拟机、`dyn Trait` 与 `vitro lsp`](./docs/cookbook/14-production-io-cow-and-lsp.md)。
-- **[Vitro 0.0.1 语言规范](./docs/spec-v2.md)** —— 完整定义 `0.0.1` 的多文件工程（`vitro.toml` `[dependencies]`、`vitro.lock`、`import`/`pub`）、泛型与 Trait 接口（默认方法、关联类型、`dyn Trait`）、`Fn` 闭包、`Task<T>`/`Channel<T>`/`task.parallel_map` 并发原语、`async`/`await`/`Future<T>`/`async_io`、结构化 `json`/`http`/`sqlite`/`pg`、CoW 栈式字节码 VM、控制流分析（`W3002`）、保留注释格式化以及 19 个 CLI 子命令（含 `vitro lsp`）。
-- 历史版本规范：[Vitro v1.0 语言规范](./docs/spec-v1.md) | [Vitro v0.1 语言规范](./docs/spec-v0.md)。
+主流编程语言诞生于面向人类工程习惯的数十年演进——它们优化代码简写、依赖开发者大脑对大型代码库的长期记忆缓存、约定优于配置的隐式装配，或要求手写精细的底层内存所有权证明。当 AI Coding Agent 以高频率的“读取—修改—验证”闭环介入软件研发时，会直接撞上四堵结构性摩擦墙：
 
----
+1. **不可见的副作用**：文件读写、网络请求、数据库变更与系统时钟访问往往深埋在多层调用链之中；Agent 若不顺着调用链翻遍几十个文件，根本无法判断修改或调用一个函数是否安全。
+2. **非局部的推理成本**：隐式类型转换、`null` 空指针隐患、隐藏的全局可变状态、难以展开的黑盒宏、复杂的所有权/生命周期解谜以及依赖注解的自动装配，都会摧毁“只看当前函数就能准确推理”的能力。
+3. **过慢或充满噪音的验证闭环**：传统原生编译工具链在每次微调后动辄带来数秒级反馈延迟；而动态语言则把大量类型错误和边界违规留到运行时才爆发。
+4. **不可控的外部依赖**：一旦故障耦合了真实时钟、网络、文件系统或远端数据库，自动复现成本极高，Agent 最终面对的是飘忽不定的错误日志，而非可稳定重现的最小反例。
 
-## 快速开始
-
-### 1. 一次性安装 `vitro`
-
-从源码首次自举安装 `vitro` 需本地具备 Rust 工具链（`cargo` / `rustc`，Edition 2024）：
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-
-# 运行工作区单元测试与端到端测试
-cargo test --workspace
-
-# 安装独立的 vitro CLI 并部署到 $HOME/.vitro/bin
-cargo install --path crates/vitro-cli --force
-mkdir -p "$HOME/.vitro/bin" && cp "$HOME/.cargo/bin/vitro" "$HOME/.vitro/bin/vitro"
-export PATH="$HOME/.vitro/bin:$PATH"
-
-vitro --version
-# vitro 0.0.1
-```
-
-安装完成后，日常 Vitro 开发全部直接使用 `vitro` 命令本身（无需再套用 `cargo run`），且默认的 `vitro build` 完全不需要调用 `rustc`。
-
-### 2. Cargo 对齐工程工作流
-
-```bash
-# 1. 创建可运行的多文件工程（vitro.toml version = "0.0.1" + src/ + .gitignore）
-vitro new target/my_app
-vitro check target/my_app
-
-# 或在已有目录中就地初始化（例如 mkdir -p dir && vitro init dir）
-mkdir -p target/existing_app && vitro init target/existing_app
-
-# 2. 添加本地路径依赖（自动更新 vitro.toml [dependencies] 并生成 vitro.lock）
-cd target/my_app
-vitro add shared_lib --path ../existing_app
-vitro tree
-vitro metadata --json
-cd ../..
-
-# 3. 静态检查全部示例（同时覆盖独立 .vt 文件与多文件 `examples/task_hub` 工程）
-vitro check examples/
-
-# 4. 查询符号签名、影响面引用关系，并生成 Markdown API 文档（target/doc/）
-vitro query --json examples/ledger.vt transfer
-vitro query --impact examples/task_hub/src/models.vt Task
-vitro doc examples/task_hub
-
-# 5. 运行单元测试 + 24 轮确定性种子契约属性测试
-vitro test examples/
-
-# 6. 在确定性 VM 中运行多文件工程（支持通过 `-- <args...>` 透传参数给 env.args()）
-vitro run examples/task_hub -- --env prod
-
-# 7. 默认打包构建（--backend bundle，零 rustc 依赖）-> 输出至 target/debug/ 与 target/release/
-vitro build examples/task_hub
-./examples/task_hub/target/debug/task_hub
-
-# 可选：显式指定 --backend native 调用 rustc -O 生成原生 AOT 二进制
-vitro build --release --backend native examples/task_hub
-./examples/task_hub/target/release/task_hub
-
-# 8. 检查保留注释的规范格式、预览 AST 语义编辑（dry-run）或清理 target/
-vitro fmt --check examples/
-vitro edit --json add-effect --dry-run examples/hello_service.vt main io.write
-vitro clean target/my_app
-```
+提示词工程本身无法消除语言层面的歧义。Vitro 选择从语言设计的第一性原理出发，把**面向机器可验证的透明性**作为整个语言与工具链的基石。
 
 ---
 
-## 核心设计原则
+## Vitro 的核心理念：为 Agent 而生
 
-1. **极致的局部可推理性（零魔法）**
-   没有隐式类型转换，没有隐藏的全局可变状态，没有依赖目录或命名约定的自动装配，也没有难以展开的黑盒宏。函数必须在签名中显式声明所需能力与副作用（`effects [...]`），让 Agent 无需顺着调用链翻阅大量文件，就能准确掌握 I/O、网络或状态变更边界。
+Vitro 通过五项相互咬合的设计支柱，把“猜上下文”变成“看边界即确定”：
 
-2. **多文件包管理、路径依赖与可见性（`0.0.1`）**
-   通过 [vitro.toml](./examples/task_hub/vitro.toml)（`version = "0.0.1"`）、`[dependencies]`（`dep = { path = "../dep" }`）、确定性 `vitro.lock`（记录 `sha256:` 内容校验和）、`import`（模块导入、具名导入 `{A, B}`、通配导入 `*`）与 `pub` 可见性边界（`E1003` 循环导入检测、`E1004` 私有符号访问拦截）清晰组织工程。支持在 `struct` / `enum` / `type` / `fn` 上使用 `<T>` 自定义泛型、一等公民 `Fn(A) -> B` 函数值以及 `List.{map, filter, fold, join}` 管道，同时完全免除手动生命周期标注。
+1. **透明的局部可推理性**
+   没有隐式类型转换，没有 `null`（由显式 `Option` 与 `Result` 取代），没有隐藏的全局可变状态，也没有黑盒宏展开。阅读单个函数签名，Agent 即可掌握完成局部推理所需的全部事实。
 
-3. **一等公民契约、控制流分析与代数类型**
-   原生提供代数数据类型（`enum` / `struct`）、穷尽 `match` 模式匹配以及显式的 `Option<T>` / `Result<T, E>`（彻底消除 `null`），并配合全路径确定返回检查与不可达代码警告（`W3002`）消灭分支与控制流漏洞。精化类型（如 `type Money = Int(1..=1_000_000_00)`）和 `requires` / `ensures` 契约会在 `vitro test` 中通过 `SplitMix64` 自动进行属性模糊测试，并在 VM/Bundle 与原生 AOT 二进制中严格执行运行时校验。
+2. **显式副作用与能力边界**
+   所有外部交互（涵盖 `io`、`fs`、`tcp`、`tls`、`http`、`db`、`clock`、`env`、`task`、`sys`、`otel` 与 `ffi` 等能力）都必须在函数边界显式声明，并由静态检查器严格校验，配合 `vitro audit` 追踪直接与传递特权副作用调用链，把隐蔽的运行期风险转化为编译器守护的契约。
 
-4. **确定性体外沙箱与轨迹回放（*In Vitro*）**
-   所有外部交互——`io`、`sys_clock`、`fs`、`log`、`json`、`http`、`env`、`hash`、`task` 与自定义 `capability` 句柄——均可通过模块级或测试内联 `mock` 块确定性覆写，并录制为结构化 JSON 轨迹（`--trace-dir`），通过 `vitro replay` 离线复现且完全不触发真实 I/O。
+3. **契约与穷尽性即验证护栏**
+   代数数据类型、穷尽 `match` 分支检查、全路径确定返回与不可达代码分析、精化类型以及 `requires`/`ensures` 前后置契约，让业务不变量成为一等公民护栏，并在测试期自动模糊验证、在运行期强制把关。
 
-5. **零 `rustc` 打包可执行文件与可选原生 AOT 编译**
-   `vitro fmt` 在完整保留 `//` 单行与行尾注释的同时保证唯一幂等规范形式（`format(format(x)) == format(x)`）。结构化 JSON 诊断（`--json`）提供错误码（`E0001`、`E1001`–`E1004`、`E2001`–`E2004`、`W3001`–`W3002`）、精确位置与 `add_effect` 修复建议；`vitro edit` 支持基于 AST 的语义改写。`vitro build` 默认使用 `--backend bundle` 生成自包含可执行 Bundle（输出到 `target/debug/<pkg>` 或 `--release` 下的 `target/release/<pkg>`，通过 `vitro __exec` 运行，构建与运行均无需 `rustc`）；需要极致机器码性能时可显式指定 `--backend native`（支持 `--emit-rust` 预览生成源码）。
+4. **确定性 *In Vitro* 沙箱与离线回放**
+   每一项外部边界能力都可以内联或在模块级被确定性覆写（Mock），录制为结构化 JSON 执行轨迹，并在离线环境下确定性回放——把偶发线上缺陷转化为可稳定回归的测试用例。
 
----
-
-## 语言预览（`.vt`）
-
-节选自 [examples/task_hub/src/service.vt](./examples/task_hub/src/service.vt)（展示跨模块导入、前后置契约、闭包过滤映射与泛型分页结构 `Page<Task>`）：
-
-```text
-module service
-
-import models::{Page, Task, make_page, status_label}
-import store::{audit_sink, parse_task, record_audit}
-
-pub fn filter_priority(tasks: List<Task>, min_priority: Int) -> List<Task>
-  requires min_priority >= 1 && min_priority <= 5
-{
-  tasks.filter(|t| t.priority >= min_priority)
-}
-
-pub fn format_summaries(tasks: List<Task>) -> List<String> {
-  tasks.map(|t| "#" + to_string(t.id) + " " + t.title + " [" + status_label(t.status) + "]")
-}
-
-pub fn paginate_priority(
-  tasks: List<Task>,
-  min_priority: Int,
-  page_num: Int,
-) -> Page<Task>
-  requires min_priority >= 1 && min_priority <= 5 && page_num >= 1
-  ensures |p| p.page == page_num && p.total >= 0
-{
-  let matched = filter_priority(tasks, min_priority)
-  make_page(matched, matched.len(), page_num)
-}
-```
+5. **毫秒级验证、双后端执行与语义级工具链**
+   亚 5 毫秒静态检查（支持 SHA-256 增量 `vitro check --cache`）、`vitro audit` 审计、`vitro profile` VM 剖析与火焰图导出以及零 `rustc` 的 Bundle 执行支撑极速 Agent 试错闭环，同时通过基于预编译 `libvitro_prelude.rlib` 缓存的多模块增量 `--backend native` 编译释放生产多核性能；配合机器可读的 JSON 诊断、影响面查询、AST 语义级安全编辑、内置 LSP 与纯 `std` DAP 调试器（`vitro debug --dap`），将 Agent 与开发者视为工具链的一等公民。
 
 ---
 
-## 验证闭环与 Cargo 对齐 CLI
+## 与主流语言的定位对比
 
-```mermaid
-flowchart LR
-  New["工程初始化（vitro new / init）"] --> Deps["依赖管理（vitro add / remove / tree）"]
-  Deps --> Agent["语义编辑与格式（vitro edit / fmt）"]
-  Agent --> Check["静态检查（vitro check）"]
-  Check --> Query["查询与文档（vitro query / doc / metadata）"]
-  Query --> Test["VM 与契约测试（vitro test）"]
-  Test --> Replay["确定性轨迹回放（vitro replay）"]
-  Replay --> Build["打包或原生构建（vitro build / install）"]
-  Build -->|"结构化 JSON 诊断与轨迹"| Agent
-```
+每一门主流语言都在为特定的工程权衡服务。Vitro 刻意占据了一个差异化的位置：在后端与系统开发中，最大化**面向 Agent 的局部可读性、显式边界与确定性回放能力**。
 
-### CLI 子命令（共 19 个 Cargo 对齐与开发辅助子命令）
+| 对比维度 | Vitro（`0.0.1`） | Rust | Go | Python | Java | TypeScript |
+| --- | --- | --- | --- | --- | --- | --- |
+| **首要优化目标** | Agent 友好局部推理、显式契约与轨迹回放 | 零成本抽象与极致底层系统控制 | 云原生服务简洁性与极速构建 | 快速原型、脚本与 AI 生态胶水 | 大型企业级 JVM 吞吐与成熟生态 | 全栈 Web 开发体验与渐进式类型 |
+| **副作用可见性** | 编译器在函数边界强制校验副作用声明 | 类型签名不追踪副作用 | 类型签名不追踪副作用 | 语言层面不追踪 | 仅受检异常提供局部覆盖 | 语言层面不追踪 |
+| **局部推理与认知负担** | 极低：零 `null`、零宏、无需手写 `'a` 生命周期 | 中偏高：生命周期、借用规则与宏展开 | 中低：显式风格，但 `nil` 检查普遍 | 局部直观，但动态类型导致全局推理难 | 中偏高：`null`、注解与依赖注入隐式魔法 | 中等：构建在 JS 运行时语义之上的静态层 |
+| **验证速度与运行期执行** | 约 3 ms 检查与打包；支持原生 AOT 生产构建 | 编译检查较重；原生性能处于天花板 | 编译极快；带 GC 的原生二进制 | 零编译启动；类型与边界问题延后到运行期 | 冷启动偏慢；预热后 JIT 长稳吞吐强 | 校验与转译快；依赖 V8 JIT 与 GC |
+| **确定性测试与回放** | 内置能力沙箱覆写与离线轨迹回放 | 需依赖外部 crate 与手写 Trait 隔离 | 基于接口与外部 Mock 工具生成 | 猴子补丁灵活，但易与真实行为脱节 | 依赖 Mock 框架与容器测试底座 | 依赖测试框架模块打桩 |
+| **并发心智模型** | 值隔离任务、通道与 `async`/`await` | 所有权、`Send`/`Sync` 与 `tokio`/线程 | M:N `goroutine` 调度器与通道 | 受 GIL 限制的多线程或 `asyncio` | OS 线程与虚拟线程 | 单线程事件循环与 Worker |
 
-在包含 `vitro.toml` 的目录中执行检查、构建或查询类命令时，省略路径参数默认作用于当前目录 `.`。
+### 诚实定位与实测观察
 
-| 命令 | 用途 |
+- **与 Rust 对比**：当你需要精确的内存布局控制、零拷贝裸指针或操作系统内核级开发时，Rust 依然无可替代。Vitro 有意舍弃手动 `'a` 生命周期参数与过程宏，换取更低的心智负担与快约 10 倍的本地静态检查速度；同时 `--backend native` 在素数计算与 12 核并发计算上仍能追平编译态 Rust（详见[《后端语言深度横评与实测基准报告》](./docs/cookbook/11-backend-benchmark-comparison.md)）。
+- **与 Go 对比**：Go 凭借抢占式 M:N `goroutine` 调度器与网络轮询器，在超高扇出云原生网关中表现极佳。Vitro 将 OS 原生 `kqueue`/`epoll` 非阻塞 TCP 反应堆与有界 M:N 工作池引入后端逻辑，同时提供代数和类型、零 `null` 安全、显式副作用边界与内置契约，但在数万级并发协程调度层面尚未对标 Go 的抢占式绿色线程运行时。
+- **与 Python、TypeScript 对比**：Python 是大模型预训练语料最丰富的语言与 AI 胶水首选，TypeScript 则是 Web 全栈的主力。Vitro 不争抢动态脚本或前端页面场景，而是专注于在编译期消除类型漂移、突破 GIL 多核限制，并在上线前封堵副作用越权。
+- **与 Java 对比**：Java 依托 HotSpot JIT 与庞大的企业级中间件生态占据核心业务系统。Vitro 主动规避反射式依赖注入魔法、运行期空指针与较重的 JVM 内存底噪，以透明签名与轻量产物换取更高的可审查性。
+- **实测数据怎么说（含短板直面）**：在 Apple Silicon 本机实测中，Vitro `0.0.1` 的静态检查与零 `rustc` Bundle 打包仅需 2–4 ms，12 核并发计算加速比与原生 Rust 持平（`21.64 ms` 对比 `21.19 ms`）。与此同时，[第 11 章](./docs/cookbook/11-backend-benchmark-comparison.md)记录的真实 AI Agent 修 Bug 测试也坦诚表明：虽然 Vitro 工具链仅用 `12.44 ms` 就自动拦截了越权写入与枚举漏分支并完成离线回放验证，但由于大模型预训练阶段几乎没见过新语言，总对话轮次与 Token 消耗仍高于 Rust 与 Python——这也正是配套 Agent Skill 与精简 JSON 反馈至关重要的原因。（注：Go、Java 与 TypeScript 仅作架构与工程定位对比，未在本机虚构任何跑分数字。）
+
+---
+
+## 系统级能力与旗舰示例
+
+Vitro `0.0.1` 在纯 `std` 虚拟机与原生 AOT 双后端上进一步补齐了云原生系统栈、交互式调试、特权审计、性能剖析与预编译缓存能力：
+
+- **云原生协议、密码学与可观测性栈**：可变帧构建器 `ByteBuf`、写时复制 `Bytes` 与纯 `bits` 位运算/大端编解码；`crypto`（HMAC-SHA256、`constant_time_eq`、Base64/Base64URL、HS256 JWT、RFC 8439 ChaCha20-Poly1305 AEAD 与 `/dev/urandom` `random_bytes`）；`tls`（`net.tcp` 含双向认证 mTLS）；`proto`（Protobuf v3 变长整数与字段编解码、gRPC 帧封装、RFC 6455 WebSocket 帧编解码）；`compress`（LZ4 块压缩/解压缩与 CRC32）；线性时间 Thompson NFA `regex`；UTC RFC 3339 `time`；以及 `otel`（`obs.trace`）追踪跨度、指标与 JSON 导出。
+- **异步反应堆网络、进程信号与 FFI 原语**：基于 OS 原生非阻塞 `kqueue`（macOS/BSD）/ `epoll`（Linux）/ `poll` 回退反应堆与有界 M:N 工作池驱动 `tcp.{accept_async, read_async, write_async}`（`net.tcp, async.io`），配合阻塞 TCP 与 Unix 域套接字；二进制持久化 `fs` 操作（`read_bytes`、`read_range`、`write_bytes`、`append_bytes`、`sync`）；`sys` 进程 ID（`sys.info`）与 POSIX 信号捕获（`sys.signal`）；`CancelToken` 树状级联取消、`AtomicInt`、`RwCell<T>`、`Channel.recv_timeout` 与 `async_io.{with_timeout, select_index}`；以及显式 `ffi`（`ffi.unsafe`）C 符号/字节缓冲区调用（`call_c`、`call_c_bytes`）和超时插件子进程执行。
+- **增量工具链、预编译 Prelude、DAP 调试与全局包缓存**：SHA-256 增量检查缓存（`vitro check --cache`）、特权副作用调用链审计（`vitro audit [--json]`）、VM 性能剖析与火焰图（`vitro profile [--json | --flamegraph]`）、纯 `std` DAP 调试器（`vitro debug --dap [path]`）、在 `target/vitro-native/prelude-<hash>/` 预编译缓存共享 `libvitro_prelude.rlib` 的多模块增量 `--backend native` 构建（工作区单测实测跨不同源文件冷/热 Prelude 重建从 `1.32s` 降至 `76ms`），以及支持 `--path` / `--url` / `--registry`（含 SHA-256 校验与 `$HOME/.vitro/cache/registry/` 缓存）的 `vitro add`。
+- **可运行旗舰示例**（支持直接执行 `check`、`test`、`audit`、`profile` 以及 VM / `--backend native` 运行）：
+  - [examples/mini_redis.vt](./examples/mini_redis.vt) — Mini Redis RESP2 协议引擎与服务端，串联 `Bytes`、`bits`、二进制 AOF 持久化（`fs.append_bytes`/`read_bytes`/`sync`）、带 TTL 过期的 `RwCell<Map<String, KvEntry>>`、`AtomicInt` 指标、回环 `tcp`、`CancelToken`、`sys.install_signal_trap` 与 `mock` 单测。
+  - [examples/k8s_reconciler.vt](./examples/k8s_reconciler.vt) — Mini Kubernetes Pod 控制器调谐循环，演示 `PodPhase`/`ReconcileAction` 枚举与 `requires`/`ensures` 契约、`Channel.recv_timeout` 工作队列、`CancelToken`、`async_io.select_index`/`with_timeout` 多路复用、`AtomicInt` 计数与 `http` + `json` API 服务及 `mock http` 测试。
+  - [examples/cloud_gateway.vt](./examples/cloud_gateway.vt) — 云原生零信任边缘网关示例，串联 `ByteBuf`、ChaCha20-Poly1305 AEAD、HS256 JWT + HMAC-SHA256、Protobuf/gRPC/WebSocket 帧封装、LZ4 + CRC32、线性时间 `regex` 路由、RFC 3339 `time`、`otel` 追踪/指标、`kqueue`/`epoll` 异步 `tcp`、`CancelToken` 级联关闭以及 `mock` 与契约测试。
+
+---
+
+## 快速入口与仓库文档结构
+
+如果你准备安装独立的 `vitro` 工具链、运行第一个工程或配置编辑器与 Agent 集成，请直接前往**[用户文档](./docs/guide/README.md)**；如果想通过后端实战模式与实测报告系统学习这门语言，请阅读**[14 章《Vitro 实战指南》](./docs/cookbook/README.md)**，或从**[文档总目录](./docs/README.md)**按需浏览。
+
+### 仓库文档体系
+
+| 文档层级 | 职责说明 |
 | --- | --- |
-| `vitro new <dir>` | 一键创建包含 `vitro.toml`（`0.0.1`）、`src/models.vt`、`src/main.vt` 与 `.gitignore` 的多文件工程 |
-| `vitro init [dir]` | 在已有目录（默认 `.`）初始化 `vitro.toml`（`0.0.1`）与 `src/main.vt`（不覆盖已存在的 `src/main.vt`） |
-| `vitro add <name> --path <dir>` | 校验目标目录存在 `vitro.toml`，写入当前工程 `[dependencies]` 并重新生成 `vitro.lock` |
-| `vitro remove <name>` | 从 `./vitro.toml` 移除指定依赖并同步更新 `vitro.lock` |
-| `vitro check [--json] [path...]` | 执行类型、泛型、闭包、副作用（`E2001`）、可变性（`E2004`）、控制流分析（`E2003`/`W3002`）、可见性（`E1003`/`E1004`）与穷尽 `match`（`E2002`）检查 |
-| `vitro build [--release] [--backend bundle\|native] [--emit-rust] [-o <output>] [path]` | 静态检查后构建至 `target/debug/<pkg>` 或 `target/release/<pkg>`（默认 `bundle` 无需 `rustc`；`native` 通过 `rustc -O` 编译） |
-| `vitro run [--release] [--json] [path] [-- <args...>]` | 静态检查后在确定性 VM 中运行 `fn main()`，并将 `-- <args...>` 透传给 `env.args()` |
-| `vitro test [--json] [--trace-dir <dir>] [path...]` | 执行带 `mock` 覆写的 `test` 用例及 24 轮 `SplitMix64` 契约属性测试 |
-| `vitro replay [--json] [--source <path>] <trace.json>` | 离线确定性回放录制的能力轨迹，并检测执行行为偏移 |
-| `vitro fmt [--check] [path...]` | 将 `.vt` 文件格式化为保留 `//` 注释的规范写法，或使用 `--check` 在 CI 中校验格式 |
-| `vitro query [--json] [--impact] [path] [symbol]` | 查询符号精确签名、副作用集合、契约数量、成员列表及调用/类型引用影响面 |
-| `vitro edit [--json] <add-effect\|replace-fn\|add-variant> [--dry-run] <file.vt> <target> <value>` | 执行保留注释的 AST 级语义编辑，并自动完成规范格式化与重检 |
-| `vitro doc [-o <dir>] [path]` | 提取 `pub` 导出项、前置注释、签名、副作用与契约，生成 Markdown API 文档至 `target/doc/`（或 `-o <dir>`） |
-| `vitro tree [--json] [path]` | 输出包依赖与模块导入树（类似 `cargo tree`） |
-| `vitro metadata [--json] [path]` | 输出包清单、依赖、已解析模块与入口元信息（类似 `cargo metadata`） |
-| `vitro clean [path]` | 清理工程 `target/` 构建输出目录（类似 `cargo clean`） |
-| `vitro install [--backend bundle\|native] [--root <dir>] [path]` | 构建并安装可执行产物到 `<root>/bin/<name>`（默认 `$HOME/.vitro`） |
-| `vitro uninstall [--root <dir>] <name>` | 从 `<root>/bin/<name>` 卸载已安装二进制（默认 `$HOME/.vitro`） |
-| `vitro lsp [--stdio]` | 启动纯 `std` JSON-RPC 2.0 stdio 语言服务器协议（LSP）服务端 |
-
-### 工程清单、锁文件与 `target/` 目录布局
-
-- **`vitro.toml`**：声明 `[package]`（`name`、默认 `"0.0.1"` 的 `version`、默认 `"src/main.vt"` 的 `entry`）以及可选 `[dependencies]`（`dep = { path = "../dep" }` 或 `dep = "../dep"`），按 `src/<submod>.vt`、`src/lib.vt`、`src/main.vt` 传递解析依赖。
-- **`vitro.lock`**：由 `vitro add` / `vitro remove` 自动维护，包含 `version = 1` 与多个 `[[package]]` 块，记录依赖的 `name`、`version`、`path` 及基于全部 `.vt` 文件生成的确定性 `checksum = "sha256:..."`。
-- **`target/`**：构建产物与 Cargo 保持一致——默认调试构建输出 `target/debug/<pkg>`，`--release` 输出 `target/release/<pkg>`，`vitro doc` 输出到 `target/doc/`。
+| [README.md](./README.md) / `README.zh-CN.md` | 语言宣言、核心哲学与生态定位总览 |
+| [CHANGELOG.md](./CHANGELOG.md) | 按版本记录用户可感知的功能演进与变更日志 |
+| [docs/roadmap/](./docs/roadmap/README.md) | **需求迭代**：演进里程碑、迭代记录与未来规划 |
+| [docs/architecture/](./docs/architecture/README.md) | **架构设计**：编译器与 VM 架构及正式语言规范 |
+| [docs/cookbook/](./docs/cookbook/README.md) | **Cookbook**：14 章中文实战教材、综合工程与性能横评 |
+| [docs/guide/](./docs/guide/README.md) | **用户文档**：安装指南、CLI 手册、标准库与 Agent 集成 |
+| [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) | 面向编程助手的便携式 Vitro Agent Skill |
 
 ---
 
-## 内建类型、纯函数与标准能力
+## 当前状态与诚实边界（`0.0.1`）
 
-- **类型**：`Int`、`Float`、`Bool`、`String`、`Unit`、`Option<T>`、`Result<T, E>`、`List<T>`、`Map<K, V>`、`Range`、`Fn(P1, ...) -> R`、`Task<T>`、`Channel<T>`、`Future<T>`、`dyn Trait`
-- **纯函数与方法**：
-  - `assert(cond, msg)`、`to_string(x)`、`min(a, b)`、`max(a, b)`、`parse_int(s)`
-  - `String`：`+`、`.len()`、`.contains(s)`、`.starts_with(s)`、`.trim()`、`.to_upper()`、`.to_lower()`、`.split(sep)`、`.replace(from, to)`
-  - `List<T>`（`Arc::make_mut` CoW）：`xs[i]`、`.len()`、`.is_empty()`、`.get(i)`、`.push(v)`、`.map(f)`、`.filter(pred)`、`.fold(init, f)`、`.join(sep)`（限 `List<String>`）
-  - `Map<K, V>`（`Arc::make_mut` CoW）：`Map::new()`、`m[k]`、`.get(k)`、`.set(k, v)`、`.remove(k)`、`.contains_key(k)`、`.len()`
-  - `Task<T>` / `Channel<T>` / `Future<T>`：`task.join() -> Result<T, String>`、`Channel::new()`、`.send(v)`、`.recv()`、`.try_recv()`、`.close()`、`fut.await`、`fut.is_ready()`
-- **标准能力**（隐式内置注册，可被显式 `capability` 声明扩展或覆写）：
-  - `io.println`（`io.write`）
-  - `sys_clock.now_ms`（`clock.now`）
-  - `fs.read_text`、`fs.exists`（`fs.read`），`fs.write_text`（`fs.write`）
-  - `log.info`、`log.warn`（`log.write`）
-  - `env.args`、`env.get`（`env.read`）
-  - `task.sleep_ms`（`clock.sleep`）、`task.spawn`、`task.parallel_map`（`task.spawn`）
-  - `async_io.sleep_ms`、`yield_now`、`read_text`、`write_text`、`http_get`、`http_post`、`http_request`、`http_serve`、`join_all`、`race`、`block_on`（`async.io`）
-  - `json.encode`、`json.encode_pretty`、`json.decode::<T>`、`json.stringify_str`、`json.stringify_int`、`json.pair`、`json.object`、`json.parse_object`、`json.parse_list`、`json.get_str`、`json.get_int`、`json.get_bool`、`json.get_float`、`json.get_path`（纯函数，0 副作用）
-  - `hash.sha256`（纯函数，0 副作用）
-  - `http.get`、`http.post`、`http.request`、`http.respond_once`、`http.serve(port, max_requests, handler)`（支持 HTTPS 与每连接独立 OS 线程并发处理）
-  - `sqlite.query`、`sqlite.query_params`（`db.read`），`sqlite.exec`、`sqlite.exec_params`（`db.write`）
-  - `pg.query`、`pg.query_params`（`db.read`），`pg.exec`、`pg.exec_params`（`db.write`，纯 `std` Wire Protocol v3.0）
-
----
-
-## 仓库结构
-
-```text
-vitro/
-├── Cargo.toml                        # Rust 自举工作区配置（version = "0.0.1"，Edition 2024，零外部依赖）
-├── .gitignore                        # Git 忽略规则
-├── README.md                         # 英文项目说明
-├── README.zh-CN.md                   # 简体中文项目说明（本文件）
-├── docs/
-│   ├── spec-v0.md                    # 初版 Phase 0/1 语言规范
-│   ├── spec-v1.md                    # Vitro v1.0 语言与工具链规范
-│   ├── spec-v2.md                    # Vitro 0.0.1 语言与工具链规范
-│   └── cookbook/                     # 中文实战教材与可运行示例
-├── skills/
-│   └── vitro/SKILL.md                # 面向 AI Coding Agent 的便携 Vitro 0.0.1 Skill
-├── examples/
-│   ├── hello_service.vt              # 完整可运行单文件服务示例（兼容 VM、Bundle/原生构建与测试）
-│   ├── ledger.vt                     # 账本转账示例（Result、契约、Mock 与单元测试）
-│   ├── rate_limit.vt                 # 滑动窗口限流器示例（clock/kv 能力、Mock 与测试）
-│   ├── kv_store.vt                   # WAL 日志 KV 状态机示例（枚举穷尽匹配、Mock 与测试）
-│   ├── concurrent_pipeline.vt        # 多核并发管线示例（`task.parallel_map`、`task.spawn`、`Channel<T>`）
-│   ├── traits_and_async.vt           # Trait 接口、约束泛型（`<T: ...>`）、`async fn`/`.await` 与 `async_io` 示例
-│   ├── p0_p2_showcase.vt             # P0–P2 综合示例（JSON 编解码、SQLite、CoW 集合、默认方法、关联类型与 `dyn Trait`）
-│   └── task_hub/                     # 旗舰多文件工程示例（vitro.toml + models/store/service/main）
-└── crates/
-    ├── vitro-syntax/                 # 词法分析器、Span 行列索引、AST、解析器与保留注释格式化器
-    ├── vitro-check/                  # 项目与依赖加载器、锁文件、类型/CFA/副作用/可见性检查器与查询
-    ├── vitro-vm/                     # 多模块栈式字节码 VM、CoW 集合、零 Rust Bundle 运行时与轨迹回放
-    ├── vitro-codegen/                # 多模块 Rust 代码生成（CoW、Trait、dyn Trait）与可选原生 AOT 编译
-    ├── vitro-edit/                   # 保留注释的 AST 级语义编辑原语（`add-effect`、`replace-fn`、`add-variant`）
-    └── vitro-cli/                    # 独立 Cargo 对齐 `vitro` CLI（19 个子命令含 `vitro lsp` + `__exec` Bundle 执行器）
-```
-
-详细文档参见 [skills/vitro/SKILL.md](./skills/vitro/SKILL.md)、[docs/cookbook/README.md](./docs/cookbook/README.md)、[docs/cookbook/14-production-io-cow-and-lsp.md](./docs/cookbook/14-production-io-cow-and-lsp.md)、[docs/spec-v2.md](./docs/spec-v2.md)、[docs/spec-v1.md](./docs/spec-v1.md)、[docs/spec-v0.md](./docs/spec-v0.md)、[examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml)、[Cargo.toml](./Cargo.toml)、[examples/hello_service.vt](./examples/hello_service.vt)、[examples/ledger.vt](./examples/ledger.vt)、[examples/rate_limit.vt](./examples/rate_limit.vt)、[examples/kv_store.vt](./examples/kv_store.vt)、[examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt)、[examples/traits_and_async.vt](./examples/traits_and_async.vt)、[examples/p0_p2_showcase.vt](./examples/p0_p2_showcase.vt) 与 [README.md](./README.md)。
+- **独立纯 `std` 工具链**：基于零外部依赖的 Rust（`edition = "2024"`）自举实现，提供 22 个 Cargo 对齐子命令（含 `vitro audit`、`vitro profile`、`vitro lsp` 与 `vitro debug --dap`）、内置 JSON-RPC LSP 服务端、纯 `std` DAP 调试器、AST 语义编辑器、结构化 JSON 诊断与增量 `vitro check --cache`，支持零 `rustc` 的写时复制字节码 VM/Bundle 默认后端与预编译缓存 `libvitro_prelude.rlib` 的多模块增量 `--backend native` AOT 编译双模式。
+- **面向后端与系统的核心能力**：已支持基于 `vitro.toml` 与 `vitro.lock` 的多文件工程、泛型与 Trait 接口（默认方法、关联类型、`dyn Trait`）、一等公民闭包、多核结构化并发（`Task<T>`、带 `recv_timeout` 的 `Channel<T>`、`CancelToken`、`AtomicInt`、`RwCell<T>`）、基于 `kqueue`/`epoll` 反应堆与有界 M:N 工作池的 `async`/`await` 异步 I/O（含 `with_timeout` 与 `select_index`）、CoW `Bytes`、`ByteBuf` 与 `bits`、`tcp`（`net.tcp`）与 Unix 套接字、`crypto`（HMAC-SHA256、HS256 JWT、ChaCha20-Poly1305 AEAD、`random_bytes`）、`tls`、`proto`（Protobuf/gRPC/WebSocket）、`compress`（LZ4/CRC32）、Thompson NFA `regex`、RFC 3339 `time`、`otel`、二进制持久化 `fs`、`sys` 信号捕获、显式 `ffi`（`call_c`、`call_c_bytes`、`exec_plugin`）、结构化 JSON 编解码、HTTPS 请求、嵌入式 SQLite 以及纯 `std` PostgreSQL v3 协议客户端。
+- **依赖生态与原生后端的早期边界**：`vitro add` 已支持本地路径及基于 `file://`/`http://`/`https://` 的 `--url` 与 `--registry` 依赖解析（含 SHA-256 校验和与 `$HOME/.vitro/cache/registry/` 本地缓存），但尚未提供官方托管的公共中心注册表；`--backend native` 仍通过生成 Rust 代码调用本地 `rustc` 编译（预编译缓存 `libvitro_prelude.rlib`），尚未直接对接 Cranelift 或 LLVM。
+- **社区生态与并发调度边界**：第三方库与大模型公开预训练语料仍处于起步阶段，异步 I/O 通过 OS `kqueue`/`epoll` 反应堆与有界 M:N 工作池驱动，尚不及 Go 级别抢占式绿色线程调度器的万级扇出吞吐；现阶段推荐配合 [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) 与 `--json` 结构化反馈使用。

@@ -6,6 +6,7 @@ use vitro_syntax::{
     BinOp, Block, Expr, ExprKind, FnDecl, MockDecl, Span, Stmt, TypeExpr, UnaryOp,
 };
 
+use crate::debug::debug_vars_from_slots;
 use crate::error::{RuntimeError, RuntimeErrorKind};
 use crate::value::{Binding, ClosureValue, Value, ValueKey};
 use crate::vm::{Flow, Vm, eval_binary_op};
@@ -756,18 +757,31 @@ pub(crate) fn exec_compiled_fn(
     args: Vec<Value>,
 ) -> Result<Value, RuntimeError> {
     let mut locals = vec![Value::Unit; compiled.num_locals];
+    let debug_enabled = vm.debugger.is_some();
+    let mut slot_initialized = if debug_enabled {
+        vec![false; compiled.num_locals]
+    } else {
+        Vec::new()
+    };
     if compiled.has_self
         && let Some(sv) = self_val
     {
         locals[0] = sv;
+        if debug_enabled {
+            slot_initialized[0] = true;
+        }
     }
     for (slot, val) in compiled.param_slots.iter().zip(args) {
         locals[*slot as usize] = val;
+        if debug_enabled {
+            slot_initialized[*slot as usize] = true;
+        }
     }
 
     let mut stack: Vec<Value> = Vec::with_capacity(16);
     let mut iter_stack: Vec<IterState> = Vec::with_capacity(4);
     let mut ip: usize = 0;
+    let mut last_debug_line: usize = 0;
 
     while ip < compiled.code.len() {
         let span = compiled.spans[ip];
@@ -778,6 +792,21 @@ pub(crate) fn exec_compiled_fn(
                 format!("VM step limit ({}) exceeded", vm.max_steps),
                 span,
             ));
+        }
+
+        if debug_enabled
+            && span.line > 0
+            && span.line != last_debug_line
+            && !matches!(
+                &compiled.code[ip],
+                Op::Return | Op::Jump(_) | Op::Pop | Op::IterPop
+            )
+            && !(ip + 2 == compiled.code.len()
+                && matches!(&compiled.code[ip], Op::Const(cidx) if matches!(compiled.consts[*cidx as usize], ConstVal::Unit)))
+        {
+            last_debug_line = span.line;
+            let vars = debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+            vm.debug_checkpoint_locals(span, vars)?;
         }
 
         match &compiled.code[ip] {
@@ -811,6 +840,9 @@ pub(crate) fn exec_compiled_fn(
             }
             Op::InitLocal(slot) => {
                 locals[*slot as usize] = stack.pop().unwrap();
+                if debug_enabled {
+                    slot_initialized[*slot as usize] = true;
+                }
                 ip += 1;
             }
             Op::InitLocalRefined(slot, ty_expr) => {
@@ -818,6 +850,9 @@ pub(crate) fn exec_compiled_fn(
                 let empty_subst = std::collections::HashMap::new();
                 vm.check_type_refinement_in_module(ty_expr, &val, Some(span), mod_idx, &empty_subst)?;
                 locals[*slot as usize] = val;
+                if debug_enabled {
+                    slot_initialized[*slot as usize] = true;
+                }
                 ip += 1;
             }
             Op::Pop => {
@@ -983,6 +1018,20 @@ pub(crate) fn exec_compiled_fn(
                         Arc::make_mut(&mut list).push(arg);
                         locals[slot_idx] = Value::List(list);
                     }
+                    Value::Bytes(mut bytes) => match arg {
+                        Value::Int(b) => {
+                            Arc::make_mut(&mut bytes).push((b & 0xff) as u8);
+                            locals[slot_idx] = Value::Bytes(bytes);
+                        }
+                        other => {
+                            locals[slot_idx] = Value::Bytes(bytes);
+                            return Err(RuntimeError::with_span(
+                                RuntimeErrorKind::TypeError,
+                                format!("Bytes.push expects Int, found {}", other.type_name()),
+                                span,
+                            ));
+                        }
+                    },
                     other => match vm.eval_method_or_builtin_pub(other.clone(), "push", vec![arg], span) {
                         Ok(new_val) => locals[slot_idx] = new_val,
                         Err(err) => {
@@ -1153,6 +1202,9 @@ pub(crate) fn exec_compiled_fn(
                 };
                 if let Some(v) = next_val {
                     locals[*var_slot as usize] = v;
+                    if debug_enabled {
+                        slot_initialized[*var_slot as usize] = true;
+                    }
                     ip += 1;
                 } else {
                     ip = *cleanup_ip as usize;
@@ -1167,6 +1219,11 @@ pub(crate) fn exec_compiled_fn(
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
                 let callee = locals[*slot as usize].clone();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 let res = vm.invoke_callable_pub(callee, args, span)?;
                 stack.push(res);
                 ip += 1;
@@ -1175,6 +1232,11 @@ pub(crate) fn exec_compiled_fn(
                 let n = *argc as usize;
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 let res = vm.eval_call_named_or_builtin(name, args, span)?;
                 stack.push(res);
                 ip += 1;
@@ -1183,6 +1245,11 @@ pub(crate) fn exec_compiled_fn(
                 let n = *argc as usize;
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 let res = vm.eval_call_path(segments, args, span)?;
                 stack.push(res);
                 ip += 1;
@@ -1196,6 +1263,11 @@ pub(crate) fn exec_compiled_fn(
                 let n = *argc as usize;
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 if let Some(res) = vm.try_eval_cap_ident_call(target, method, type_args, &args, span)? {
                     stack.push(res);
                 } else {
@@ -1210,6 +1282,11 @@ pub(crate) fn exec_compiled_fn(
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
                 let recv = stack.pop().unwrap();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 let res = vm.eval_method_or_builtin_pub(recv, method, args, span)?;
                 stack.push(res);
                 ip += 1;
@@ -1219,6 +1296,11 @@ pub(crate) fn exec_compiled_fn(
                 let n = *argc as usize;
                 let start = stack.len() - n;
                 let args: Vec<Value> = stack.drain(start..).collect();
+                if debug_enabled {
+                    let vars =
+                        debug_vars_from_slots(&compiled.slot_names, &locals, &slot_initialized);
+                    vm.update_top_debug_frame(span, vars);
+                }
                 let res = vm.invoke_callable_pub(callee, args, span)?;
                 stack.push(res);
                 ip += 1;

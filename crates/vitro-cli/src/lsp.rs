@@ -55,7 +55,7 @@ impl LspServer {
 
     fn run<R: BufRead, W: Write>(&mut self, reader: &mut R, writer: &mut W) -> u8 {
         loop {
-            let msg_text = match read_lsp_message(reader) {
+            let msg_text = match read_framed_message(reader) {
                 Ok(Some(text)) => text,
                 Ok(None) => break,
                 Err(_) => return 1,
@@ -596,7 +596,7 @@ fn as_object(val: &JsonValue) -> Option<&BTreeMap<String, JsonValue>> {
     }
 }
 
-fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
+pub(crate) fn read_framed_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     let mut content_length: Option<usize> = None;
     loop {
         let mut line = String::new();
@@ -625,7 +625,10 @@ fn read_lsp_message<R: BufRead>(reader: &mut R) -> io::Result<Option<String>> {
     Ok(Some(text))
 }
 
-fn write_lsp_message<W: Write>(writer: &mut W, payload: &JsonValue) -> io::Result<()> {
+pub(crate) fn write_framed_message<W: Write>(
+    writer: &mut W,
+    payload: &JsonValue,
+) -> io::Result<()> {
     let body = json_encode(payload);
     write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
     writer.flush()
@@ -636,7 +639,7 @@ fn send_response<W: Write>(writer: &mut W, id: JsonValue, result: JsonValue) -> 
     map.insert("jsonrpc".to_string(), JsonValue::String("2.0".to_string()));
     map.insert("id".to_string(), id);
     map.insert("result".to_string(), result);
-    write_lsp_message(writer, &JsonValue::Object(map))
+    write_framed_message(writer, &JsonValue::Object(map))
 }
 
 fn send_error<W: Write>(
@@ -655,7 +658,7 @@ fn send_error<W: Write>(
             ("message", JsonValue::String(message.to_string())),
         ]),
     );
-    write_lsp_message(writer, &JsonValue::Object(map))
+    write_framed_message(writer, &JsonValue::Object(map))
 }
 
 fn publish_diagnostics<W: Write>(
@@ -699,7 +702,7 @@ fn publish_diagnostics<W: Write>(
             ]),
         ),
     ]);
-    write_lsp_message(writer, &payload)
+    write_framed_message(writer, &payload)
 }
 
 fn span_to_lsp_range(span: Span) -> JsonValue {
@@ -1016,7 +1019,7 @@ fn builtin_capability_methods(cap: &str) -> Option<&'static [(&'static str, &'st
     }
 }
 
-fn json_obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
+pub(crate) fn json_obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
     let mut map = BTreeMap::new();
     for (k, v) in entries {
         map.insert(k.to_string(), v);

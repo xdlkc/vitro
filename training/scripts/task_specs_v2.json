@@ -1,0 +1,602 @@
+[
+  {
+    "id": "v2_bytes_01_tlv_packet",
+    "category": "bytes_binary_codecs",
+    "title": "Binary TLV Frame Encoder & Decoder",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::tlv_packet` using `ByteBuf`, `Bytes`, and `bits` to encode and decode Tag-Length-Value binary frames (`u8 tag`, big-endian `u32 length` via `ByteBuf.write_u32_be`/`bits.u32_be`, payload `Bytes`). Validate frame bounds, reject truncated frames with `Err`, and include `requires`/`ensures` contracts plus >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_02_resp2_array",
+    "category": "bytes_binary_codecs",
+    "title": "RESP2 Bulk & Array Codec",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::resp2_codec` using `Bytes` (`.find`, `.slice`, `.concat`, `.to_string`) and `ByteBuf` to encode and decode RESP2 simple strings (`+OK\\r\\n`), integers (`:42\\r\\n`), bulk strings (`$len\\r\\n...\\r\\n`), and null bulk (`$-1\\r\\n`). Include >= 2 unit tests verifying roundtrips and malformed input rejection."
+  },
+  {
+    "id": "v2_bytes_03_bitflags_mask",
+    "category": "bytes_binary_codecs",
+    "title": "Permission Bitmask Header Packing",
+    "prompt": "Implement a Vitro 0.0.1 module `flags::bitmask_hdr` using `bits.and`, `bits.or`, `bits.xor`, `bits.not`, `bits.shl`, `bits.shr`, `bits.put_u32_be`, and `bits.u32_be` to pack/unpack protocol capability flags and sequence headers into 8-byte `Bytes`. Add `requires`/`ensures` contracts and >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_04_hex_ring_record",
+    "category": "bytes_binary_codecs",
+    "title": "Hex-Encoded Binary Journal Record",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::hex_journal` using `Bytes::from_hex`, `.to_hex()`, `ByteBuf::with_capacity`, `.write_u8`, `.write_u32_be`, and `.write_bytes` to serialize and validate binary event records with version tags and roundtrip hex representation. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_05_var_prefix_chunk",
+    "category": "bytes_binary_codecs",
+    "title": "Length-Prefixed Stream Chunker",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::chunk_splitter` using `ByteBuf`, `Bytes` (`.slice`, `.starts_with`, `.len`), and `bits.u32_be` to pack a list of `Bytes` payloads into one length-prefixed stream with a 4-byte magic prefix `VSTR` and unpack all payloads back. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_06_net_header_v4",
+    "category": "bytes_binary_codecs",
+    "title": "Custom Transport Packet Header Parser",
+    "prompt": "Implement a Vitro 0.0.1 module `net::pkt_header` using `Bytes`, `ByteBuf`, and `bits` to pack/parse a 16-byte header (`magic: u32_be`, `stream_id: u32_be`, `flags: u32_be`, `payload_len: u32_be`) with enum `PacketKind` (`Data`, `Ack`, `Ping`, `Reset`) and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_07_cow_byte_slicer",
+    "category": "bytes_binary_codecs",
+    "title": "Zero-Copy Byte Delimiter Scanner",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::delim_scan` using `Bytes::from_string`, `.find(needle)`, `.slice(s, e)`, `.push(byte)`, and `.to_list()` to split binary frames on custom multi-byte separators while keeping empty segment invariants. Include `requires`/`ensures` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_08_mqtt_remaining_hdr",
+    "category": "bytes_binary_codecs",
+    "title": "Binary MQTT-Style Control Header Codec",
+    "prompt": "Implement a Vitro 0.0.1 module `wire::ctrl_packet` using `bits.shl`, `bits.shr`, `bits.and`, `bits.or`, `ByteBuf`, and `Bytes` to encode/decode packet type nibbles, QoS bits, retain flag, and big-endian packet IDs. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_09_mem_slab_page",
+    "category": "bytes_binary_codecs",
+    "title": "Fixed-Stride Binary Page Table",
+    "prompt": "Implement a Vitro 0.0.1 module `storage::page_slot` using `ByteBuf` (`.write_u32_be`, `.write_bytes`, `.freeze`), `Bytes.slice`, and `bits.u32_be` to store and read fixed-slot key/value entries inside a paged binary block with bounds checks. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_bytes_10_binary_bloom_bits",
+    "category": "bytes_binary_codecs",
+    "title": "Compact 64-Bit Feature Bloom Mask",
+    "prompt": "Implement a Vitro 0.0.1 module `index::bitmask_filter` using `bits.shl`, `bits.or`, `bits.and`, `bits.xor`, and `hash.sha256` to build an immutable 2x32-bit membership filter stored as 8-byte `Bytes` with `add_token` and `might_contain`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_01_jwt_session",
+    "category": "crypto_auth_aead",
+    "title": "HS256 JWT Session Issuer & Verifier",
+    "prompt": "Implement a Vitro 0.0.1 module `security::jwt_session` using `crypto.jwt_sign_hs256`, `crypto.jwt_verify_hs256`, and `json.get_str` to issue and verify tenant session tokens with role claims and explicit error rejection for tampered or invalid tokens. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_02_webhook_hmac",
+    "category": "crypto_auth_aead",
+    "title": "Webhook HMAC-SHA256 Signature Verifier",
+    "prompt": "Implement a Vitro 0.0.1 module `security::webhook_sig` using `crypto.hmac_sha256`, `crypto.hmac_sha256_hex`, and `crypto.constant_time_eq` to sign outgoing webhook bodies with timestamp+body canonical strings and reject mismatched or tampered hex signatures. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_03_aead_secret_box",
+    "category": "crypto_auth_aead",
+    "title": "ChaCha20-Poly1305 Secret Box Codec",
+    "prompt": "Implement a Vitro 0.0.1 module `security::secret_box` using `crypto.aead_encrypt`, `crypto.aead_decrypt`, `crypto.hmac_sha256`, `Bytes`, and `ByteBuf` to seal secrets with 12-byte nonces and tenant AAD metadata (validating key/nonce lengths at runtime, not via strict `requires` length equality). Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_04_b64url_ticket",
+    "category": "crypto_auth_aead",
+    "title": "Base64URL Signed Download Ticket",
+    "prompt": "Implement a Vitro 0.0.1 module `security::download_ticket` using `crypto.base64url_encode`, `crypto.base64url_decode`, `crypto.hmac_sha256`, and `crypto.constant_time_eq` to create URL-safe signed resource tickets (`payload_b64.mac_b64`) and verify authenticity. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_05_nonce_rng_token",
+    "category": "crypto_auth_aead",
+    "title": "Random Nonce + Encrypted API Key Mint",
+    "prompt": "Implement a Vitro 0.0.1 module `security::api_key_mint` using `crypto.random_bytes(12)` (`effects [sys.random]`), `crypto.aead_encrypt`, `crypto.aead_decrypt`, and `crypto.base64_encode`/`base64_decode`. Provide a top-level or unit `mock crypto` overriding `random_bytes` deterministically and >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_06_key_rotation",
+    "category": "crypto_auth_aead",
+    "title": "Multi-Key Epoch AEAD Decryption",
+    "prompt": "Implement a Vitro 0.0.1 module `security::key_ring` supporting active and previous 32-byte keys (`crypto.hmac_sha256` key derivation), sealing envelopes tagged with `key_version: u8` (`ByteBuf`/`Bytes`), and verifying decryption across key rotation using `crypto.aead_decrypt`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_07_digest_challenge",
+    "category": "crypto_auth_aead",
+    "title": "Challenge-Response HMAC Authenticator",
+    "prompt": "Implement a Vitro 0.0.1 module `security::challenge_auth` using `crypto.random_bytes` (`effects [sys.random]`), `crypto.hmac_sha256_hex`, and `crypto.constant_time_eq` to generate server nonces and verify client HMAC proofs with `mock crypto` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_08_signed_cookie",
+    "category": "crypto_auth_aead",
+    "title": "Tamper-Proof Base64 Session Cookie",
+    "prompt": "Implement a Vitro 0.0.1 module `security::cookie_jar` using `crypto.base64_encode`, `crypto.base64_decode`, `crypto.hmac_sha256`, `crypto.constant_time_eq`, and `json` to serialize, sign, parse, and verify HTTP session cookies. Include >= 2 unit tests covering valid cookies and forged MAC rejection."
+  },
+  {
+    "id": "v2_crypto_09_encrypted_audit_row",
+    "category": "crypto_auth_aead",
+    "title": "SQLite Encrypted Audit Row Store",
+    "prompt": "Implement a Vitro 0.0.1 module `security::encrypted_audit` combining `crypto.aead_encrypt`/`aead_decrypt`, `crypto.base64_encode`/`base64_decode`, and `sqlite.exec_params`/`query_params` (`effects [db.write, db.read]`). Provide `mock sqlite` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_crypto_10_jwt_rbac_guard",
+    "category": "crypto_auth_aead",
+    "title": "HS256 JWT Claims & Role Gatekeeper",
+    "prompt": "Implement a Vitro 0.0.1 module `security::jwt_rbac` using `crypto.jwt_sign_hs256`, `crypto.jwt_verify_hs256`, `json.get_str`, and an exhaustive `enum AccessRole` (`Viewer`, `Operator`, `Admin`) returning structured authorization decisions (`Allow`, `Deny`). Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_01_varint_wire",
+    "category": "proto_grpc_ws",
+    "title": "Protobuf Varint Pair Stream Codec",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::varint_stream` using `proto.encode_varint` and `proto.decode_varint` to pack a list of non-negative `(key_id, metric_val)` pairs into compact binary `Bytes` and decode the full stream back safely with bounds checks. Include `requires`/`ensures` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_02_pb_telemetry",
+    "category": "proto_grpc_ws",
+    "title": "Protobuf v3 Telemetry Event Serializer",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::telemetry_pb` using `proto.encode_field_varint`, `proto.encode_field_string`, `proto.encode_field_bytes`, and `proto.decode_fields` to serialize and parse a telemetry record (`event_id`, `service`, `payload`) from `Map<String, List<Bytes>>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_03_grpc_unary",
+    "category": "proto_grpc_ws",
+    "title": "gRPC Unary Request Frame Wrapper",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::grpc_unary` using `proto.encode_field_string`, `proto.encode_field_varint`, `proto.decode_fields`, `proto.grpc_frame`, and `proto.grpc_unframe` to wrap and unwrap gRPC method calls and validate missing field errors. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_04_ws_chat_frame",
+    "category": "proto_grpc_ws",
+    "title": "WebSocket Text & Ping Frame Handler",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::ws_session` using `proto.ws_encode_frame` and `proto.ws_decode_frame` (reading `Map<String, String>` keys `opcode`, `fin`, `payload_text`, `consumed`) with an enum `WsAction` (`Broadcast`, `Pong`, `Close`) and exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_05_grpc_batch_mux",
+    "category": "proto_grpc_ws",
+    "title": "Multiplexed Protobuf Envelope Codec",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::pb_envelope` using `proto.encode_field_varint`, `proto.encode_field_string`, `proto.encode_field_bytes`, `proto.decode_fields`, `proto.grpc_frame`, and `proto.grpc_unframe` supporting typed request vs response routing tags. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_06_ws_masked_relay",
+    "category": "proto_grpc_ws",
+    "title": "WebSocket Masked Client-to-Server Relay",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::ws_relay` that accepts masked client WebSocket frames via `proto.ws_decode_frame`, enforces payload size checks, and re-emits unmasked server JSON confirmation frames via `proto.ws_encode_frame`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_07_pb_kv_mutation",
+    "category": "proto_grpc_ws",
+    "title": "Protobuf KV Replication Mutation Log",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::kv_repl_pb` encoding `Put(key, val, seq)` and `Delete(key, seq)` commands using `proto.encode_field_varint`, `proto.encode_field_string`, `proto.decode_fields`, and `proto.decode_varint`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_08_ws_tcp_bridge",
+    "category": "proto_grpc_ws",
+    "title": "Mocked TCP WebSocket Handshake Bridge",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::ws_tcp_pipe` combining `proto.ws_encode_frame`/`ws_decode_frame` with `tcp.connect`/`write`/`read`/`close` (`effects [net.tcp]`). Provide `mock tcp` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_09_grpc_status_map",
+    "category": "proto_grpc_ws",
+    "title": "gRPC Error Status Wire Encoder",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::grpc_status` modeling gRPC status codes (`Ok`, `InvalidArgument`, `NotFound`, `Unavailable`, `Internal`) with exhaustive `match`, encoding error frames via `proto.encode_field_varint`/`encode_field_string`/`grpc_frame` and decoding via `grpc_unframe`/`decode_fields`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_proto_10_pb_schema_guard",
+    "category": "proto_grpc_ws",
+    "title": "Protobuf Required-Field Validator",
+    "prompt": "Implement a Vitro 0.0.1 module `rpc::pb_validator` using `proto.decode_fields`, `proto.decode_varint`, and `proto.encode_field_*` to validate version compatibility (`version == 1`) and required field presence, returning clear `Result<..., String>` diagnostics. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_01_lz4_envelope",
+    "category": "compress_checksum",
+    "title": "LZ4 + CRC32 Verified Data Block",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::lz4_block` using `compress.lz4_compress`, `compress.lz4_decompress`, `compress.crc32`, `ByteBuf`, and `bits.u32_be` to pack (`magic`, `raw_len`, `crc32`, `compressed`) and unpack payloads while rejecting corrupted checksums and oversized `max_size` bombs. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_02_crc_wal_record",
+    "category": "compress_checksum",
+    "title": "CRC32-Protected Snapshot Chunk",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::crc_snapshot` using `compress.crc32`, `ByteBuf.write_u32_be`, `ByteBuf.write_bytes`, `Bytes.slice`, and `bits.u32_be` to verify chunk integrity on decode and catch single-byte corruption. Include `requires`/`ensures` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_03_lz4_log_batch",
+    "category": "compress_checksum",
+    "title": "LZ4 Log Line Batch Compressor",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::log_compactor` joining `List<String>` logs, compressing with `compress.lz4_compress`, tagging with `compress.crc32`, and verifying decompression + CRC32 check via `compress.lz4_decompress`. Include >= 2 unit tests verifying compression ratio on repetitive logs."
+  },
+  {
+    "id": "v2_comp_04_crc_dedup_cache",
+    "category": "compress_checksum",
+    "title": "CRC32 Content-Addressed Block Store",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::cas_store` using `compress.crc32` + `compress.lz4_compress` + CoW `Map<Int, Bytes>` to store compressed deduplicated blocks indexed by CRC32 checksum and retrieve/verify them on read. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_05_lz4_bomb_guard",
+    "category": "compress_checksum",
+    "title": "Safe Bounded LZ4 Decompressor Guard",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::safe_inflate` using `compress.lz4_compress`, `compress.lz4_decompress(data, limit)`, and `compress.crc32` with configurable safety caps (`requires limit >= 1 && limit <= 1048576`) returning typed enum results (`Decoded`, `CorruptCrc`, `LimitExceeded`). Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_06_pb_lz4_archive",
+    "category": "compress_checksum",
+    "title": "Compressed Protobuf Archive Container",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::pb_archive` combining `proto.encode_field_string`/`encode_field_bytes`/`decode_fields` with `compress.lz4_compress`/`lz4_decompress`/`crc32` to store compressed named blobs inside a single binary container. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_07_crc_hex_manifest",
+    "category": "compress_checksum",
+    "title": "JSON Manifest with CRC32 & LZ4 Blob",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::blob_manifest` pairing `json.encode`/`get_int`/`get_str` metadata with `compress.crc32` checksums and `compress.lz4_compress` + `crypto.base64_encode` transport encoding. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_08_lz4_ring_segment",
+    "category": "compress_checksum",
+    "title": "FS Compressed Segment Writer (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::fs_segment` using `compress.lz4_compress`, `compress.crc32`, `fs.write_bytes`, `fs.read_bytes`, and `fs.sync` (`effects [fs.write, fs.read]`). Provide `mock fs` in >= 2 unit tests verifying write+verify roundtrip."
+  },
+  {
+    "id": "v2_comp_09_double_crc_aead",
+    "category": "compress_checksum",
+    "title": "Compress-Then-Encrypt Authenticated Frame",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::seal_payload` performing LZ4 compression (`compress.lz4_compress`), CRC32 checksum (`compress.crc32`), and ChaCha20-Poly1305 AEAD (`crypto.aead_encrypt`/`aead_decrypt`) with roundtrip verification. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_comp_10_adaptive_lz4",
+    "category": "compress_checksum",
+    "title": "Adaptive Compress-Only-If-Smaller Policy",
+    "prompt": "Implement a Vitro 0.0.1 module `pack::adaptive_codec` using `ByteBuf` (writing flag byte `0` for raw or `1` for LZ4-compressed via `compress.lz4_compress`), `compress.crc32`, and `compress.lz4_decompress` when compressed output is smaller than input. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_01_route_matcher",
+    "category": "regex_time_parsing",
+    "title": "Regex HTTP Path Router & Param Extractor",
+    "prompt": "Implement a Vitro 0.0.1 module `text::route_match` using `regex.is_match` and `regex.find` to route paths (`/v1/orders/[0-9]+`, `/v1/users/[a-z0-9_-]+`, `/healthz`) into an exhaustive `enum RouteTarget` (`OrderDetail`, `UserProfile`, `Health`, `NotFound`). Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_02_pii_redactor",
+    "category": "regex_time_parsing",
+    "title": "Log Email & Bearer Token Scrubber",
+    "prompt": "Implement a Vitro 0.0.1 module `text::pii_scrubber` using `regex.replace_all` and `regex.find_all` to mask emails, `Bearer ...` headers, and `api_key=...` query secrets in log strings cleanly and deterministically. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_03_rfc3339_sla",
+    "category": "regex_time_parsing",
+    "title": "RFC 3339 Window & SLA Expiry Evaluator",
+    "prompt": "Implement a Vitro 0.0.1 module `clock::sla_window` using `time.parse_rfc3339`, `time.format_rfc3339`, `time.add_ms`, and `time.diff_ms` to compute deadline RFC 3339 strings, check remaining SLA milliseconds, and classify `OnTime` vs `Breached`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_04_csv_tag_extractor",
+    "category": "regex_time_parsing",
+    "title": "Regex Metric Tag Key-Value Extractor",
+    "prompt": "Implement a Vitro 0.0.1 module `text::tag_extractor` using `regex.find_all`, `regex.is_match`, and `.split(\"=\")` to parse validated `key=val` labels from free-form annotations into a CoW `Map<String, String>`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_05_jwt_exp_window",
+    "category": "regex_time_parsing",
+    "title": "Timestamped Signed Event Expiry Check",
+    "prompt": "Implement a Vitro 0.0.1 module `clock::event_freshness` combining `time.parse_rfc3339`, `time.diff_ms`, `regex.is_match`, and `sys_clock.now_ms()` (`effects [clock.now]`) to accept events within a +/-300_000 ms clock-skew window. Provide `mock sys_clock` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_06_semver_validator",
+    "category": "regex_time_parsing",
+    "title": "Strict SemVer & Artifact Ref Parser",
+    "prompt": "Implement a Vitro 0.0.1 module `text::semver_guard` using `regex.is_match` and `regex.find` + `parse_int` to validate `vMAJOR.MINOR.PATCH` tags, extract major/minor numbers, and compare version ordering. Include `requires`/`ensures` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_07_cron_audit_filter",
+    "category": "regex_time_parsing",
+    "title": "Audit Timestamp Range & Pattern Filter",
+    "prompt": "Implement a Vitro 0.0.1 module `clock::audit_filter` filtering log records (`ts_rfc3339|level|msg`) using `time.parse_rfc3339`, `time.add_ms`, and `regex.is_match` to retain matching entries inside a `[start, end]` window. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_08_slug_normalizer",
+    "category": "regex_time_parsing",
+    "title": "Regex Identifier & URL Slug Normalizer",
+    "prompt": "Implement a Vitro 0.0.1 module `text::slugify` using `.to_lower()`, `.trim()`, `regex.replace_all` (collapsing invalid runs to `-`), and `regex.is_match` validation returning `Result<String, String>` with non-empty `ensures`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_09_sql_inj_detector",
+    "category": "regex_time_parsing",
+    "title": "Regex WAF SQL/Header Anomaly Classifier",
+    "prompt": "Implement a Vitro 0.0.1 module `security::waf_inspect` using `regex.is_match` and `regex.find_all` (linear-time Thompson NFA safe patterns) to classify incoming request strings as `Clean`, `Suspicious`, or `Blocked` via exhaustive `match`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_reg_10_tz_shift_schedule",
+    "category": "regex_time_parsing",
+    "title": "RFC 3339 Maintenance Window Scheduler",
+    "prompt": "Implement a Vitro 0.0.1 module `clock::maint_window` using `time.parse_rfc3339`, `time.format_rfc3339`, `time.add_ms`, and `time.diff_ms` to schedule recurring maintenance intervals and compute overlap duration in ms. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_01_cancel_tree",
+    "category": "sync_concurrency",
+    "title": "Hierarchical CancelToken Shutdown Tree",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::cancel_tree` using `CancelToken::new()`, `.child()`, `.cancel()`, `.is_cancelled()`, and `task.spawn` (`effects [task.spawn]`) so cancelling a root token propagates cleanly to nested worker scopes and updates `AtomicInt` stop counters. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_02_atomic_cas_gate",
+    "category": "sync_concurrency",
+    "title": "AtomicInt Compare-Exchange Leader Claim",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::cas_lease` using `AtomicInt::new(0)`, `.load()`, `.compare_exchange(expected, new)`, and `.fetch_add(1)` alongside `task.spawn` (`effects [task.spawn]`) to guarantee at-most-one winner claims a lease across concurrent workers. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_03_rwcell_registry",
+    "category": "sync_concurrency",
+    "title": "RwCell CoW Service Endpoint Registry",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::rw_registry` wrapping `RwCell<Map<String, String>>` with `.read()`, `.write(...)`, and `.update(|m| m.set(k, v))` so concurrent tasks (`task.spawn`, `effects [task.spawn]`) safely register endpoints without data races. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_04_chan_recv_timeout",
+    "category": "sync_concurrency",
+    "title": "Channel recv_timeout Consumer Pipeline",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::bounded_queue` using `Channel::new()`, `.send()`, `.recv_timeout(ms)`, `.try_recv()`, and `.close()` with `CancelToken` and `task.spawn` (`effects [task.spawn]`) to drain messages cleanly and handle empty timeouts (`None`). Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_05_parallel_map_agg",
+    "category": "sync_concurrency",
+    "title": "Parallel Batch Hashing via parallel_map",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::parallel_digest` using `task.parallel_map` (`effects [task.spawn]`), `hash.sha256`, and `AtomicInt` to process payload batches in parallel and aggregate verified digest counts. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_06_rwcell_rate_state",
+    "category": "sync_concurrency",
+    "title": "Shared In-Memory Circuit State via RwCell",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::shared_breaker` storing failure counts and state (`Open`, `Closed`) inside `RwCell<...>` updated atomically via `.update(...)` plus `AtomicInt` metrics. Include `requires`/`ensures` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_07_fanout_worker_pool",
+    "category": "sync_concurrency",
+    "title": "Channel-Based Multi-Worker Job Dispatcher",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::job_workers` spawning N worker tasks (`task.spawn`, `effects [task.spawn]`) pulling from `Channel::new()` with `.recv_timeout(200)`, respecting `CancelToken::is_cancelled()`, and tallying results via `AtomicInt::fetch_add`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_08_barrier_latch",
+    "category": "sync_concurrency",
+    "title": "Concurrent Readiness Latch with AtomicInt",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::ready_latch` combining `AtomicInt`, `Channel::new()`, `.recv_timeout`, and `task.spawn` (`effects [task.spawn]`) to track shard initialization completion across parallel tasks. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_09_rwcell_metrics_snap",
+    "category": "sync_concurrency",
+    "title": "Atomic Snapshot Histogram via RwCell",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::bucket_hist` storing latency bucket counts in `RwCell<Map<String, Int>>` updated via `.update(...)` and an `AtomicInt` total count, producing deterministic JSON snapshots via `json.encode`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_sync_10_cancel_timeout_loop",
+    "category": "sync_concurrency",
+    "title": "Cooperative Poll Loop with CancelToken",
+    "prompt": "Implement a Vitro 0.0.1 module `conc::poll_supervisor` combining `CancelToken`, `Channel::recv_timeout`, and `AtomicInt` (`effects [task.spawn]`) to process heartbeats until cancelled by parent shutdown signal. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_01_with_timeout",
+    "category": "async_multiplex_tcp",
+    "title": "Async Deadline Guard via with_timeout",
+    "prompt": "Implement a Vitro 0.0.1 module `io_mux::deadline_rpc` using `async fn`, `async_io.http_get`, `async_io.with_timeout(fut, timeout_ms)`, and `async_io.block_on` (`effects [async.io]`). Provide `mock async_io` (remember `async fn` inside `mock async_io` returns `T` directly) and >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_02_select_index",
+    "category": "async_multiplex_tcp",
+    "title": "Multi-Upstream Hedged Request via select_index",
+    "prompt": "Implement a Vitro 0.0.1 module `io_mux::hedged_select` using `async_io.select_index([...]).await` and `async_io.join_all` (`effects [async.io]`) to pick the fastest replica response with fallback handling and `mock async_io` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_03_tcp_client_mock",
+    "category": "async_multiplex_tcp",
+    "title": "TCP Binary Request/Response Client (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::tcp_rpc` using `tcp.connect`, `tcp.write`, `tcp.read`, and `tcp.close` (`effects [net.tcp]`) framing requests with `ByteBuf` + `bits.u32_be`. Provide `mock tcp` in >= 2 unit tests (no live socket dependencies in tests)."
+  },
+  {
+    "id": "v2_async_04_tcp_async_echo",
+    "category": "async_multiplex_tcp",
+    "title": "Async Reactor TCP Handler (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::async_handler` using `tcp.accept_async`, `tcp.read_async`, `tcp.write_async`, and `tcp.close` (`effects [net.tcp, async.io]`) handling framed commands. Provide `mock tcp` with `async fn` mock methods in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_05_tls_mtls_client",
+    "category": "async_multiplex_tcp",
+    "title": "mTLS Zero-Trust Upstream Connector (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::mtls_client` using `tls.connect_mtls`, `tls.connect`, `tls.write`, `tls.read`, and `tls.close` (`effects [net.tcp]`) with strict config validation (`requires host.len() > 0`). Provide `mock tls` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_06_tcp_unix_sock",
+    "category": "async_multiplex_tcp",
+    "title": "Unix Domain Socket Control Client (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::uds_ctl` using `tcp.connect_unix`, `tcp.write`, `tcp.read`, and `tcp.close` (`effects [net.tcp]`) to send JSON control commands to a local daemon socket. Provide `mock tcp` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_07_async_race_fallback",
+    "category": "async_multiplex_tcp",
+    "title": "Async Primary/Backup Failover with race",
+    "prompt": "Implement a Vitro 0.0.1 module `io_mux::failover_fetch` using `async_io.race`, `async_io.with_timeout`, and `async_io.http_post` (`effects [async.io]`) with `mock async_io` testing fast success and timeout fallback paths in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_08_tcp_reconnect_loop",
+    "category": "async_multiplex_tcp",
+    "title": "Bounded TCP Connect Retry & Close Guard",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::tcp_retry` using `tcp.connect`, `tcp.write`, `tcp.read`, `tcp.close` (`effects [net.tcp]`), retry count bounds (`requires max_retries >= 1 && max_retries <= 5`), and `mock tcp` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_09_tls_aead_tunnel",
+    "category": "async_multiplex_tcp",
+    "title": "TLS Session + Encrypted Heartbeat Sender",
+    "prompt": "Implement a Vitro 0.0.1 module `net_proto::tls_heartbeat` combining `tls.connect`, `tls.write`, `tls.read`, `tls.close` (`effects [net.tcp]`) with `crypto.hmac_sha256_hex` signed payloads. Provide `mock tls` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_async_10_async_fan_gather",
+    "category": "async_multiplex_tcp",
+    "title": "Async Fan-Out Webhook Broadcaster",
+    "prompt": "Implement a Vitro 0.0.1 module `io_mux::fanout_hook` using `async_io.join_all`, `async_io.with_timeout`, and `async_io.http_post` (`effects [async.io]`) dispatching signed payloads to multiple endpoints. Provide `mock async_io` and >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_01_binary_wal_append",
+    "category": "durable_fs_sys",
+    "title": "Durable Binary Append-Only Log (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::durable_log` using `fs.append_bytes`, `fs.sync`, `fs.read_bytes`, `compress.crc32`, and `ByteBuf` (`effects [fs.write, fs.read]`). Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_02_range_index_reader",
+    "category": "durable_fs_sys",
+    "title": "Partial File Header & Range Reader (Mocked)",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::range_reader` using `fs.exists`, `fs.read_range(path, offset, len)` (`effects [fs.read]`), and `bits.u32_be` to inspect binary file magic/index headers without loading whole files. Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_03_atomic_snapshot_save",
+    "category": "durable_fs_sys",
+    "title": "CRC-Verified Snapshot Writer with Sync",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::snap_writer` using `fs.write_bytes`, `fs.sync`, `fs.read_bytes` (`effects [fs.write, fs.read]`) and `compress.crc32` to persist and validate state snapshots. Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_04_signal_drain_loop",
+    "category": "durable_fs_sys",
+    "title": "Graceful SIGTERM/SIGUSR1 Signal Daemon Guard",
+    "prompt": "Implement a Vitro 0.0.1 module `runtime::signal_guard` using `sys.pid()` (`effects [sys.info]`), `sys.install_signal_trap`, and `sys.signal_triggered` (`effects [sys.signal]`) to install shutdown traps and flush state cleanly. Provide `mock sys` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_05_pidfile_lock",
+    "category": "durable_fs_sys",
+    "title": "Daemon PID-File & Signal Trap Bootstrap",
+    "prompt": "Implement a Vitro 0.0.1 module `runtime::pidfile_boot` combining `sys.pid()` (`effects [sys.info]`), `sys.install_signal_trap(\"SIGTERM\")` (`effects [sys.signal]`), `fs.exists`/`fs.read_text` (`effects [fs.read]`), and `fs.write_text`/`fs.sync` (`effects [fs.write]`). Provide `mock sys` and `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_06_checkpoint_journal",
+    "category": "durable_fs_sys",
+    "title": "FS Binary Checkpoint + Range Verification",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::ckpt_store` writing length-prefixed binary frames via `fs.write_bytes`/`fs.sync` (`effects [fs.write]`) and reading fixed footer slices via `fs.read_range` (`effects [fs.read]`). Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_07_reload_config_trap",
+    "category": "durable_fs_sys",
+    "title": "SIGHUP Config Hot-Reload Handler",
+    "prompt": "Implement a Vitro 0.0.1 module `runtime::hup_reload` checking `sys.signal_triggered(\"SIGHUP\")` (`effects [sys.signal]`), reloading JSON config via `fs.read_text` (`effects [fs.read]`), and updating `RwCell` state. Provide `mock sys` and `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_08_compaction_writer",
+    "category": "durable_fs_sys",
+    "title": "Compressed Binary Segment File Compactor",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::lz4_compactor` reading segments via `fs.read_bytes` (`effects [fs.read]`), compacting with `compress.lz4_compress` + `compress.crc32`, and writing back via `fs.write_bytes`/`fs.sync` (`effects [fs.write]`). Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_09_audit_bin_log",
+    "category": "durable_fs_sys",
+    "title": "Signed Append-Only Binary Audit Trail",
+    "prompt": "Implement a Vitro 0.0.1 module `disk::signed_audit_log` computing `crypto.hmac_sha256` tags over JSON events, framing with `ByteBuf`, and appending/syncing via `fs.append_bytes` + `fs.sync` (`effects [fs.write]`). Provide `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_fs_10_daemon_status_probe",
+    "category": "durable_fs_sys",
+    "title": "Process PID, Signal & Health Disk Probe",
+    "prompt": "Implement a Vitro 0.0.1 module `runtime::health_probe` collecting `sys.pid()` (`effects [sys.info]`), `sys.signal_triggered` (`effects [sys.signal]`), and `fs.exists` (`effects [fs.read]`) to return a typed `HealthReport`. Provide `mock sys` and `mock fs` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_01_http_span_wrap",
+    "category": "otel_observability",
+    "title": "OpenTelemetry Traced HTTP Call Wrapper",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::traced_http` using `otel.span_start`, `otel.span_end`, `otel.metric_inc`, and `http.get` (`effects [obs.trace, net.http]`), recording OK/ERROR span statuses and returning `otel.export_json()`. Provide `mock http` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_02_sqlite_query_span",
+    "category": "otel_observability",
+    "title": "OTel Instrumented SQLite Query Runner",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::traced_sql` wrapping `sqlite.query_params` (`effects [db.read, obs.trace]`) with `otel.span_start`, `otel.span_end`, `otel.metric_inc`, and `otel.metric_gauge`. Provide `mock sqlite` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_03_gateway_metrics",
+    "category": "otel_observability",
+    "title": "Gateway Latency Gauge & Error Counter",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::gw_telemetry` tracking request outcomes via `otel.span_start`, `otel.span_end`, `otel.metric_inc`, `otel.metric_gauge`, and `otel.export_json()` (`effects [obs.trace]`) using both real in-memory OTel export and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_04_worker_span_batch",
+    "category": "otel_observability",
+    "title": "Batch Job OpenTelemetry Reporter",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::job_reporter` instrumenting a list of jobs with `otel.span_start`, `otel.span_end`, `otel.metric_inc`, and `otel.metric_gauge` (`effects [obs.trace]`), verifying exported span counts via `otel.export_json()` + `json.parse_object` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_05_jwt_auth_trace",
+    "category": "otel_observability",
+    "title": "Traced JWT Auth Audit Middleware",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::auth_trace` verifying HS256 tokens (`crypto.jwt_verify_hs256`) while emitting `otel.span_start`/`span_end`/`metric_inc` (`effects [obs.trace]`) tagged with auth result. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_06_queue_depth_gauge",
+    "category": "otel_observability",
+    "title": "Channel Depth & Throughput OTel Sampler",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::queue_sampler` measuring `Channel` items, updating `otel.metric_gauge` and `otel.metric_inc` (`effects [obs.trace]`), and exporting JSON telemetry. Include `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_07_fs_sync_trace",
+    "category": "otel_observability",
+    "title": "Traced Durable Disk Sync Operation",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::disk_trace` combining `fs.write_bytes`, `fs.sync` (`effects [fs.write]`) with `otel.span_start`, `otel.span_end`, `otel.metric_inc` (`effects [obs.trace]`). Provide `mock fs` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_08_sla_breach_metric",
+    "category": "otel_observability",
+    "title": "RFC 3339 Latency SLA OTel Emitter",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::sla_metrics` computing request duration via `time.diff_ms` and recording `otel.metric_gauge` + `otel.metric_inc` (`effects [obs.trace]`) when SLA latency exceeds a threshold. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_09_tcp_connect_span",
+    "category": "otel_observability",
+    "title": "Traced TCP Healthcheck Prober",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::tcp_probe` wrapping `tcp.connect`/`tcp.close` (`effects [net.tcp, obs.trace]`) with `otel.span_start`/`span_end` and `otel.metric_inc`. Provide `mock tcp` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_otel_10_export_parser",
+    "category": "otel_observability",
+    "title": "In-Process OTel JSON Snapshot Verifier",
+    "prompt": "Implement a Vitro 0.0.1 module `obs::span_snapshot` emitting spans and counters via `otel.span_start`/`span_end`/`metric_inc`/`export_json()` (`effects [obs.trace]`), validating exported JSON via `json.parse_object`. Include >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_01_c_math_guard",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Contract-Guarded C ABI Math Wrapper",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::c_math_bridge` calling `ffi.call_c(lib_path, symbol, args)` (`effects [ffi.unsafe]`) with `requires`/`ensures` guards on input bounds. Provide deterministic `mock ffi` in >= 2 unit tests (never invoke real dynamic libraries in tests)."
+  },
+  {
+    "id": "v2_ffi_02_c_bytes_codec",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Zero-Copy C Buffer Transform Sandbox",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::c_bytes_codec` wrapping `ffi.call_c_bytes(lib_path, sym, payload, out_cap)` (`effects [ffi.unsafe]`) with explicit capacity bounds (`requires out_cap >= 1 && out_cap <= 65536`) and `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_03_plugin_json_rpc",
+    "category": "ffi_plugin_sandboxes",
+    "title": "JSON-Over-Stdin Plugin Subprocess Runner",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::plugin_rpc` encoding JSON requests to `Bytes`, calling `ffi.exec_plugin(bin, stdin_bytes, timeout_ms)` (`effects [ffi.unsafe]`), and decoding JSON responses. Provide `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_04_plugin_hmac_verify",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Authenticated Binary Plugin Output Gate",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::signed_plugin` executing `ffi.exec_plugin` (`effects [ffi.unsafe]`), verifying HMAC-SHA256 output signatures (`crypto.hmac_sha256`, `crypto.constant_time_eq`), and rejecting tampered plugin bytes. Provide `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_05_c_compress_bridge",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Mocked C Filter + CRC32 Checksum Pipeline",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::c_filter_pipe` running `ffi.call_c_bytes` (`effects [ffi.unsafe]`) followed by `compress.crc32` verification and `otel.metric_inc` (`effects [obs.trace]`). Provide `mock ffi` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_06_plugin_timeout_fsm",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Sandboxed Plugin Timeout & Retry Policy",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::plugin_policy` calling `ffi.exec_plugin` (`effects [ffi.unsafe]`) under `requires timeout_ms >= 10 && timeout_ms <= 10000`, mapping results to enum `PluginOutcome` (`Success`, `TimedOut`, `Rejected`) via exhaustive `match`. Provide `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_07_c_hash_ffi_audit",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Traced C ABI Digest Extension",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::c_digest_ext` pairing `ffi.call_c` (`effects [ffi.unsafe]`) with `otel.span_start`/`span_end` (`effects [obs.trace]`) and capability allow-listing via `regex.is_match`. Provide `mock ffi` and `mock otel` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_08_wasm_plugin_stub",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Protobuf-Framed Subprocess Plugin Host",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::pb_plugin_host` framing input with `proto.encode_field_string`/`encode_field_bytes`, calling `ffi.exec_plugin` (`effects [ffi.unsafe]`), and decoding response fields via `proto.decode_fields`. Provide `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_09_ffi_rate_limiter",
+    "category": "ffi_plugin_sandboxes",
+    "title": "Quota-Gated FFI Native Call Guard",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::ffi_quota` using `AtomicInt` budget counters before invoking `ffi.call_c` (`effects [ffi.unsafe]`), returning `Err` cleanly when budget is exhausted. Provide `mock ffi` in >= 2 unit tests."
+  },
+  {
+    "id": "v2_ffi_10_c_bytes_regex_san",
+    "category": "ffi_plugin_sandboxes",
+    "title": "FFI Transform + Regex Sanitization Filter",
+    "prompt": "Implement a Vitro 0.0.1 module `sandbox::c_text_sanitizer` running `ffi.call_c_bytes` (`effects [ffi.unsafe]`), converting result `Bytes.to_string()`, and sanitizing control secrets with `regex.replace_all`. Provide `mock ffi` in >= 2 unit tests."
+  }
+]

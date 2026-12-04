@@ -1,5 +1,7 @@
+pub mod batch;
 pub mod result;
 
+pub use batch::{BatchOp, apply_batch_edits, parse_batch_ops_json};
 pub use result::EditResult;
 pub use vitro_check;
 pub use vitro_check::{Diagnostic, Fix, Severity};
@@ -7,6 +9,8 @@ pub use vitro_syntax;
 pub use vitro_syntax::SyntaxError;
 
 use vitro_syntax::{EffectRef, EnumDecl, FnDecl, Item, Module};
+
+type EditStepError = (String, Vec<Diagnostic>);
 
 /// Parses `source` and returns its canonically formatted Vitro representation.
 pub fn format_source(source: &str) -> Result<String, Vec<SyntaxError>> {
@@ -18,23 +22,23 @@ pub fn format_source(source: &str) -> Result<String, Vec<SyntaxError>> {
 /// formats canonically, and immediately re-runs `vitro_check::check_source`.
 pub fn apply_add_effect(file: &str, source: &str, fn_name: &str, effect: &str) -> EditResult {
     const OP: &str = "add_effect";
-    let mut module = match parse_source_or_err(file, source, OP) {
-        Ok(m) => m,
-        Err(res) => return *res,
-    };
+    match add_effect_formatted(file, source, fn_name, effect) {
+        Ok(formatted) => finish_checked_edit(file, OP, formatted),
+        Err((msg, diags)) => failed_edit(file, OP, msg, diags),
+    }
+}
 
-    let effect_ref = match parse_effect_ref(effect) {
-        Ok(eff) => eff,
-        Err(msg) => return failed_edit(file, OP, msg, Vec::new()),
-    };
+pub(crate) fn add_effect_formatted(
+    file: &str,
+    source: &str,
+    fn_name: &str,
+    effect: &str,
+) -> Result<String, EditStepError> {
+    let mut module = parse_module_step(file, source)?;
+    let effect_ref = parse_effect_ref(effect).map_err(|msg| (msg, Vec::new()))?;
 
     let Some(func) = find_fn_mut(&mut module, fn_name) else {
-        return failed_edit(
-            file,
-            OP,
-            format!("function `{fn_name}` not found"),
-            Vec::new(),
-        );
+        return Err((format!("function `{fn_name}` not found"), Vec::new()));
     };
 
     if !func
@@ -45,7 +49,7 @@ pub fn apply_add_effect(file: &str, source: &str, fn_name: &str, effect: &str) -
         func.effects.push(effect_ref);
     }
 
-    finalize_edit(file, OP, &module)
+    Ok(vitro_syntax::format_module(&module))
 }
 
 /// Parses `new_body_src` (either `{ ... }` or statements/tail expression wrapped in a block),
@@ -58,23 +62,23 @@ pub fn replace_fn_body(
     new_body_src: &str,
 ) -> EditResult {
     const OP: &str = "replace_fn_body";
-    let mut module = match parse_source_or_err(file, source, OP) {
-        Ok(m) => m,
-        Err(res) => return *res,
-    };
+    match replace_fn_body_formatted(file, source, fn_name, new_body_src) {
+        Ok(formatted) => finish_checked_edit(file, OP, formatted),
+        Err((msg, diags)) => failed_edit(file, OP, msg, diags),
+    }
+}
 
-    let new_body_block = match parse_fn_body_block_src(new_body_src) {
-        Ok(block) => block,
-        Err(msg) => return failed_edit(file, OP, msg, Vec::new()),
-    };
+pub(crate) fn replace_fn_body_formatted(
+    file: &str,
+    source: &str,
+    fn_name: &str,
+    new_body_src: &str,
+) -> Result<String, EditStepError> {
+    let mut module = parse_module_step(file, source)?;
+    let new_body_block = parse_fn_body_block_src(new_body_src).map_err(|msg| (msg, Vec::new()))?;
 
     let Some(func) = find_fn_mut(&mut module, fn_name) else {
-        return failed_edit(
-            file,
-            OP,
-            format!("function `{fn_name}` not found"),
-            Vec::new(),
-        );
+        return Err((format!("function `{fn_name}` not found"), Vec::new()));
     };
 
     let body_span = func.body.span;
@@ -85,11 +89,8 @@ pub fn replace_fn_body(
     updated.push_str(&new_body_block);
     updated.push_str(&source[body_span.end..]);
 
-    let updated_module = match parse_source_or_err(file, &updated, OP) {
-        Ok(m) => m,
-        Err(res) => return *res,
-    };
-    finalize_edit(file, OP, &updated_module)
+    let updated_module = parse_module_step(file, &updated)?;
+    Ok(vitro_syntax::format_module(&updated_module))
 }
 
 /// Parses `variant_src` (unit, tuple, or struct variant), appends it to `enum_name`
@@ -102,23 +103,24 @@ pub fn add_enum_variant(
     variant_src: &str,
 ) -> EditResult {
     const OP: &str = "add_enum_variant";
-    let mut module = match parse_source_or_err(file, source, OP) {
-        Ok(m) => m,
-        Err(res) => return *res,
-    };
+    match add_enum_variant_formatted(file, source, enum_name, variant_src) {
+        Ok(formatted) => finish_checked_edit(file, OP, formatted),
+        Err((msg, diags)) => failed_edit(file, OP, msg, diags),
+    }
+}
 
-    let (variant_name, variant_snippet) = match parse_single_enum_variant_snippet(variant_src) {
-        Ok(parsed) => parsed,
-        Err(msg) => return failed_edit(file, OP, msg, Vec::new()),
-    };
+pub(crate) fn add_enum_variant_formatted(
+    file: &str,
+    source: &str,
+    enum_name: &str,
+    variant_src: &str,
+) -> Result<String, EditStepError> {
+    let mut module = parse_module_step(file, source)?;
+    let (variant_name, variant_snippet) =
+        parse_single_enum_variant_snippet(variant_src).map_err(|msg| (msg, Vec::new()))?;
 
     let Some(enum_decl) = find_enum_mut(&mut module, enum_name) else {
-        return failed_edit(
-            file,
-            OP,
-            format!("enum `{enum_name}` not found"),
-            Vec::new(),
-        );
+        return Err((format!("enum `{enum_name}` not found"), Vec::new()));
     };
 
     if enum_decl
@@ -126,22 +128,18 @@ pub fn add_enum_variant(
         .iter()
         .any(|existing| existing.name == variant_name)
     {
-        return failed_edit(
-            file,
-            OP,
+        return Err((
             format!("variant `{variant_name}` already exists in enum `{enum_name}`"),
             Vec::new(),
-        );
+        ));
     }
 
     let rbrace_pos = enum_decl.span.end.saturating_sub(1);
     if source.as_bytes().get(rbrace_pos) != Some(&b'}') {
-        return failed_edit(
-            file,
-            OP,
+        return Err((
             format!("internal error locating closing brace of enum `{enum_name}`"),
             Vec::new(),
-        );
+        ));
     }
 
     let comma_insert_pos = enum_decl.variants.last().and_then(|last| {
@@ -167,11 +165,8 @@ pub fn add_enum_variant(
     updated.push('\n');
     updated.push_str(&source[rbrace_pos..]);
 
-    let updated_module = match parse_source_or_err(file, &updated, OP) {
-        Ok(m) => m,
-        Err(res) => return *res,
-    };
-    finalize_edit(file, OP, &updated_module)
+    let updated_module = parse_module_step(file, &updated)?;
+    Ok(vitro_syntax::format_module(&updated_module))
 }
 
 fn has_comma_between(source: &str, start: usize, end: usize) -> bool {
@@ -196,24 +191,17 @@ fn has_comma_between(source: &str, start: usize, end: usize) -> bool {
     false
 }
 
-fn parse_source_or_err(
-    file: &str,
-    source: &str,
-    operation: &str,
-) -> Result<Module, Box<EditResult>> {
+pub(crate) fn parse_module_step(file: &str, source: &str) -> Result<Module, EditStepError> {
     vitro_syntax::parse_module(source).map_err(|errs| {
         let diagnostics = syntax_errors_to_diagnostics(file, &errs);
         let msg = format!("failed to parse `{file}`: {}", format_syntax_errors(&errs));
-        Box::new(failed_edit(file, operation, msg, diagnostics))
+        (msg, diagnostics)
     })
 }
 
-fn finalize_edit(file: &str, operation: &str, module: &Module) -> EditResult {
-    let formatted = vitro_syntax::format_module(module);
+fn finish_checked_edit(file: &str, operation: &str, formatted: String) -> EditResult {
     let diagnostics = vitro_check::check_source(file, &formatted);
-    let ok = diagnostics
-        .iter()
-        .all(|d| d.severity != Severity::Error);
+    let ok = diagnostics.iter().all(|d| d.severity != Severity::Error);
     EditResult {
         ok,
         applied: true,
@@ -225,7 +213,7 @@ fn finalize_edit(file: &str, operation: &str, module: &Module) -> EditResult {
     }
 }
 
-fn failed_edit(
+pub(crate) fn failed_edit(
     file: &str,
     operation: &str,
     error: String,
@@ -985,6 +973,139 @@ async fn run(j: Job) -> String {
         );
         assert!(body_res.applied);
         assert!(body_res.ok, "expected ok after replace_fn_body: {:?}", body_res.diagnostics);
+    }
+
+    #[test]
+    fn edit_result_json_compact_omits_formatted_source() {
+        let src = r#"
+module app::compact
+
+fn greet() -> Unit {
+  io.println("hi")
+}
+"#;
+        let res = apply_add_effect("compact.vt", src, "greet", "io.write");
+        assert!(res.applied && res.ok);
+        let full = res.to_json();
+        let compact = res.to_json_compact();
+        validate_json(&full).expect("full json valid");
+        validate_json(&compact).expect("compact json valid");
+        assert!(full.contains("\"formatted_source\":"));
+        assert!(!compact.contains("\"formatted_source\""));
+        assert!(compact.contains("\"ok\": true"));
+        assert!(compact.contains("\"applied\": true"));
+        assert!(compact.contains("\"operation\": \"add_effect\""));
+    }
+
+    #[test]
+    fn parse_batch_ops_json_handles_valid_and_invalid_inputs() {
+        let raw = r#"[
+          {"op": "add-variant", "target": "OrderState", "value": "Refunded"},
+          {"op": "add_effect", "target": "notify", "value": "io.write"},
+          {"op": "replace-fn", "target": "code", "value": "{\n  \"ok\"\n}"}
+        ]"#;
+        let ops = parse_batch_ops_json(raw).expect("valid batch json");
+        assert_eq!(ops.len(), 3);
+        assert_eq!(
+            ops[0],
+            BatchOp::AddVariant {
+                target: "OrderState".to_string(),
+                value: "Refunded".to_string()
+            }
+        );
+        assert_eq!(
+            ops[1],
+            BatchOp::AddEffect {
+                target: "notify".to_string(),
+                value: "io.write".to_string()
+            }
+        );
+        assert_eq!(
+            ops[2],
+            BatchOp::ReplaceFn {
+                target: "code".to_string(),
+                value: "{\n  \"ok\"\n}".to_string()
+            }
+        );
+
+        assert!(parse_batch_ops_json("[]").is_err());
+        assert!(parse_batch_ops_json("{}").is_err());
+        assert!(parse_batch_ops_json(r#"[{"op":"nope","target":"a","value":"b"}]"#).is_err());
+        assert!(parse_batch_ops_json(r#"[{"op":"add-effect","target":"a"}]"#).is_err());
+        assert!(parse_batch_ops_json(r#"[{"op":"add-effect","target":"a","value":"b"}] trailing"#).is_err());
+    }
+
+    #[test]
+    fn apply_batch_edits_is_atomic_and_preserves_comments() {
+        let src = r#"module app::order
+
+// Order lifecycle
+enum OrderState {
+  Pending,
+  Paid,
+}
+
+fn state_code(s: OrderState) -> String {
+  match s {
+    OrderState::Pending => "PENDING",
+    OrderState::Paid => "PAID",
+  }
+}
+
+// Notify operator
+fn log_refund(id: Int) -> Unit {
+  io.println("refund " + to_string(id))
+}
+"#;
+        let ops = vec![
+            BatchOp::AddVariant {
+                target: "OrderState".to_string(),
+                value: "Refunded".to_string(),
+            },
+            BatchOp::AddEffect {
+                target: "log_refund".to_string(),
+                value: "io.write".to_string(),
+            },
+            BatchOp::ReplaceFn {
+                target: "state_code".to_string(),
+                value: r#"{
+  match s {
+    OrderState::Pending => "PENDING",
+    OrderState::Paid => "PAID",
+    OrderState::Refunded => "REFUNDED",
+  }
+}"#
+                .to_string(),
+            },
+        ];
+        let res = apply_batch_edits("order.vt", src, &ops);
+        assert!(res.applied, "batch should apply: {:?}", res.error);
+        assert!(res.ok, "expected 0 check errors: {:?}", res.diagnostics);
+        assert_eq!(res.operation, "batch(3)");
+        let out = res.formatted_source.as_ref().expect("formatted source");
+        assert!(out.contains("Refunded"));
+        assert!(out.contains("effects [io.write]"));
+        assert!(out.contains("OrderState::Refunded => \"REFUNDED\""));
+        assert!(out.contains("// Order lifecycle"));
+        assert!(out.contains("// Notify operator"));
+
+        // Step 2 fails -> atomic rollback (`applied: false`, `formatted_source: None`)
+        let bad_ops = vec![
+            BatchOp::AddVariant {
+                target: "OrderState".to_string(),
+                value: "Refunded".to_string(),
+            },
+            BatchOp::ReplaceFn {
+                target: "missing_fn".to_string(),
+                value: "{ 1 }".to_string(),
+            },
+        ];
+        let fail_res = apply_batch_edits("order.vt", src, &bad_ops);
+        assert!(!fail_res.applied);
+        assert!(!fail_res.ok);
+        assert!(fail_res.formatted_source.is_none());
+        let err = fail_res.error.as_deref().unwrap_or("");
+        assert!(err.contains("step 2/2"), "unexpected error: {err}");
     }
 
     /// Minimal strict RFC 8259 JSON validator so tests verify `to_json()` without external deps.

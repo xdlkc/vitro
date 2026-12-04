@@ -331,11 +331,15 @@ fn expr_pure_or_mocked(
                         | "http"
                         | "env"
                         | "hash"
+                        | "bits"
+                        | "tcp"
+                        | "sys"
+                        | "ffi"
                         | "task"
                         | "async_io"
                 );
                 if is_user_cap || is_std_cap {
-                    if matches!(cap_name.as_str(), "json" | "hash" | "io" | "log") {
+                    if matches!(cap_name.as_str(), "json" | "hash" | "bits" | "io" | "log") {
                         return true;
                     }
                     let key = program.resolve_capability_key(mod_idx, cap_name, method);
@@ -663,6 +667,30 @@ fn gen_value(
                 rng.gen_usize(17)
             };
             Some(Value::String(gen_string_len(rng, len)))
+        }
+        "Bytes" => {
+            let len = if rng.gen_usize(6) == 0 {
+                0
+            } else {
+                rng.gen_usize(17)
+            };
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push(rng.gen_usize(256) as u8);
+            }
+            Some(Value::bytes(bytes))
+        }
+        "ByteBuf" => {
+            let len = if rng.gen_usize(6) == 0 {
+                0
+            } else {
+                rng.gen_usize(17)
+            };
+            let mut bytes = Vec::with_capacity(len);
+            for _ in 0..len {
+                bytes.push(rng.gen_usize(256) as u8);
+            }
+            Some(Value::byte_buf(bytes))
         }
         "Unit" => Some(Value::Unit),
         "Option" if args.len() == 1 => {

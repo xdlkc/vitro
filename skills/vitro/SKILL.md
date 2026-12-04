@@ -8,134 +8,80 @@ description: >-
 
 # Vitro Coding Agent Skill (`vitro 0.0.1`)
 
-Vitro is a statically typed, value-semantics backend language with explicit side effects (`effects [...]`), algebraic data types, exhaustive `match`, first-class `requires`/`ensures` contracts, deterministic sandbox replay, and AST-level semantic editing.
+Statically typed, value-semantics backend language with explicit `effects [...]`, ADTs, exhaustive `match`, `requires`/`ensures` contracts, sandbox `mock`/`replay`, and AST edits.
 
-## 1. Agent-First CLI Workflow
+## 1. Agent-First Workflow (Minimize Turns & Tokens)
 
-Prefer machine-readable `--json` diagnostics and AST-level `vitro edit` over blind text guessing:
+1. **Batch AST edits in 1 call** instead of sequential edits (`add-variant`, `add-effect`, `replace-fn`):
+   `vitro edit --json batch <file.vt> --ops '[{"op":"add-variant","target":"OrderState","value":"Refunded"},{"op":"replace-fn","target":"can_refund","value":"{ ... }"}]'`
+   (`--ops-file <path|->` also accepted).
+2. **Compact JSON & safe `&&` chaining**: `vitro edit --json` omits `formatted_source` by default (add `--include-source` only if needed) and exits `0` whenever edits apply cleanly—even if follow-up `E2002`/`E2001` diagnostics remain (check `"ok"`/`"diagnostics"`; pass `--strict-exit` for CI).
+3. **Combine verification in 1 shell call**:
+   ```bash
+   vitro check --json --cache <path> && vitro audit --json <path> && vitro test --json --trace-dir traces <path>
+   vitro replay --json --source <file.vt> traces/<trace>.json
+   ```
+4. **Other essentials**: `vitro query --json [--impact] <path> [sym]`, `vitro run [--json] <path>`, `vitro profile [--json | --flamegraph] <path>`, `vitro build [--release] [--backend bundle|native] <path>`, `vitro add <name> (--path|--url|--registry [--version]) [--sha256]`, `vitro fmt <path>`, `vitro lsp [--stdio]`, `vitro debug --dap [path]`.
 
-```bash
-# 1. Static check (types, exhaustive match E2002, missing effects E2001, mutability E2004)
-vitro check --json <path>
+## 2. Exact `.vt` Syntax & Semantics
 
-# 2. Inspect module symbols, signatures, effects, and downstream impact
-vitro query --json <path> [symbol]
-vitro query --json --impact <path> <symbol>
-
-# 3. Apply AST-safe semantic edits (auto-formats & re-checks!)
-vitro edit --json add-effect <file.vt> <fn_name> <effect>
-vitro edit --json add-variant <file.vt> <enum_name> <variant_decl>
-vitro edit --json replace-fn <file.vt> <fn_name> '<new_body>'
-
-# 4. Run unit + 24-iteration SplitMix64 property contract tests & record traces
-vitro test --json --trace-dir traces <path>
-
-# 5. Deterministically replay a recorded trace offline (zero real I/O)
-vitro replay --json --source <file.vt> <traces/trace_....json>
-
-# 6. Format canonically (preserves `//` comments), run, build, or start LSP
-vitro fmt <path>
-vitro run [--json] <path>
-vitro build [--release] [--backend bundle|native] <path>
-vitro lsp [--stdio]
-```
-
-## 2. Exact `.vt` Syntax Quick Reference
-
-Every `.vt` file **must** begin with `module <name>` (e.g., `module order::service`). Semicolons are optional.
-
-### Visibility, Imports, Types, Structs, Enums
+Every `.vt` file **must** begin with `module <name>` (e.g., `module app::service`). Semicolons optional.
+Function header clause order is strictly:
+`[pub] [async] fn name<T: Bound>(params) -> Ret effects [...] requires <cond> ensures |r| <cond> { body }`
 
 ```text
 module app::models
-
 import store::{save_order, OrderRecord}
 
 pub type OrderId = Int(1..)
 pub type Tag = String(len >= 1)
+pub struct Order { id: OrderId, amount: Int }
+pub enum OrderState { Pending, Paid, Cancelled, Refunded }
 
-pub struct Order {
-  id: OrderId,
-  amount: Int,
-}
+capability audit_db { fn record(id: Int, net: Int) -> Unit effects [db.write] }
 
-pub enum OrderState {
-  Pending,
-  Paid,
-  Cancelled,
-  Refunded,
-}
-
-pub struct Page<T> {
-  items: List<T>,
-  total: Int,
-}
-```
-
-### Capabilities, Functions, Effects & Contracts
-
-Clause order in function headers is strictly:
-`fn name(params) -> ReturnType effects [...] requires <cond> ensures |res| <cond> { body }`
-
-```text
-capability audit_db {
-  fn record(order_id: Int, net: Int) -> Unit effects [db.write]
-}
-
-fn calc_net(amount: Int) -> Int
-  requires amount > 0
-  ensures |net| net > 0
-{
+fn calc_net(amount: Int) -> Int requires amount > 0 ensures |net| net > 0 {
   amount - amount / 20
 }
 ```
 
-### Control Flow, Error Handling, Traits & Concurrency
+- **No `null`**: `Option<T>` (`Some(v)`, `None`) and `Result<T, E>` (`Ok(v)`, `Err(e)`) with `?` propagation and exhaustive `match`; always qualify enum variants (`OrderState::Paid`, never bare `Paid`).
+- **Immutability & CoW**: `let` is immutable (`E2004` on reassign; use `let mut`). `List<T>` (`xs = xs.push(v)`) and `Map<K, V>` (`m = m.set(k, v)`) use `Arc::make_mut` CoW value semantics.
+- **Control flow & closures**: `while cond { ... }`, `for x in xs { ... }`, `for i in 0..n { ... }`, `break`/`continue`; closures `|x| x * 2`, `|x: Int| x + 1`, `|| run()`.
+- **Traits & `dyn Trait`**: `trait Show { type Out; fn fmt(self) -> Self::Out; fn tag(self) -> String { "x" } }`, `impl Show for T { type Out = String; ... }`, `<T: A + B>`, `List<dyn Drawable>` (object-safe `dyn Trait` forbids assoc types and `Self` in signatures: `E2003`).
+- **Concurrency & sync primitives**: `task.spawn(|| ...)->Task<T>`, `.join()->Result<T,String>`, `task.parallel_map(xs, f)`, `Channel::new()` (`.send`/`.recv`/`.recv_timeout(ms)`/`.try_recv`/`.close`), `CancelToken::new()` (`.cancel`/`.is_cancelled`/`.child`), `AtomicInt::new(v)` (`.load`/`.store`/`.fetch_add`/`.compare_exchange`), `RwCell::new(v)` (`.read`/`.write`/`.update(f)`). `async fn` returns `Future<T>`; unwrap with `fut.await` (or `await fut`), poll `fut.is_ready()`, or run via `async_io.block_on(fut)`. In `mock async_io` or `mock tcp` (`accept_async`/`read_async`/`write_async`), `async fn` already wraps its return type in `Future<...>`.
 
-- **No `null`**: use `Option<T>` (`Some(v)`, `None`) and `Result<T, E>` (`Ok(v)`, `Err(e)`) with `?` propagation and exhaustive `match` (`Enum::Variant` required in both expressions and `match` patterns).
-- **Mutability**: `let` bindings are immutable (`E2004` on reassign); use `let mut x = 0` for local mutable variables.
-- **Value-semantics collections**: `List.push` returns a new list, so write `xs = xs.push(v)`.
-- **Loops**: `while cond { ... }`, `for x in xs { ... }`, `for i in 0..n { ... }`, `break`, `continue`.
-- **Closures**: `|x| x * 2`, `|x: Int| x + 1`, `|| compute()`.
-- **Traits, Assoc Types & `dyn Trait`**: declare `[pub] trait Name { type Item; fn method(self) -> Self::Item; fn describe(self) -> String { ... } }` (`Self` is the implementing type; default methods are inherited if omitted), implement via `impl Name for Type { type Item = Concrete; ... }`, constrain generics with `<T: TraitA + TraitB>` (returning/accepting `T::Assoc`), or use object-safe `dyn Trait` (`List<dyn Drawable>`) for dynamic dispatch. Note that object-safe `dyn Trait` forbids associated types and `Self` in method params/return types (`E2003`).
-- **CoW Value Semantics**: `List<T>` (`xs = xs.push(v)`) and `Map<K, V>` (`m = m.set(k, v)`) preserve value semantics with `Arc::make_mut` Copy-on-Write in both the bytecode VM and native Rust codegen.
-- **Concurrency (`effects [task.spawn]`)**: `task.spawn(|| ...) -> Task<T>`, `t.join() -> Result<T, String>`, `task.parallel_map(xs, |x| ...) -> List<R>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`.
-- **Async I/O (`effects [async.io]`)**: `async fn name(...) -> T` returns `Future<T>`; unwrap futures via postfix `fut.await` (canonical) or prefix `await fut` inside `async fn` / `test`, check completion with `fut.is_ready()`, or block synchronously with `async_io.block_on(fut)`. Standard async capabilities: `async_io.sleep_ms`, `yield_now`, `read_text`, `write_text`, `http_get`, `http_serve`, `join_all`, `race`. In `mock async_io`, remember `async fn` already wraps its return type in `Future<...>`.
-
-### Mocks & Tests
-
-`mock <cap> { ... }` can appear at top level or inline inside `test "name" { ... }`:
+### Inline `mock` & `test`
 
 ```text
-test "process refund succeeds for paid order" {
+test "refund paid order" {
   mock audit_db {
-    fn record(order_id: Int, net: Int) -> Unit effects [db.write] {
-      assert(order_id > 0 && net > 0, "valid audit args")
+    fn record(id: Int, net: Int) -> Unit effects [db.write] {
+      assert(id > 0 && net > 0, "valid args")
     }
   }
-  let res = process_refund(101, 2000, OrderState::Paid)
-  match res {
-    Ok(net) => assert(net == 1900, "5% fee deducted"),
+  match process_refund(101, 2000, OrderState::Paid) {
+    Ok(net) => assert(net == 1900, "5% fee"),
     Err(_) => assert(false, "expected Ok"),
   }
 }
 ```
 
-## 3. Built-In Functions, Methods & Standard Capabilities
+## 3. Built-ins & Standard Capabilities
 
-| Category | API & Signature / Effect |
-| --- | --- |
-| **Pure Built-ins** | `assert(cond: Bool, msg: String)`, `to_string(x)`, `min(a, b)`, `max(a, b)`, `parse_int(s) -> Result<Int, String>` |
-| **`String`** | `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)` |
-| **`List<T>`** | `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(f)`, `.fold(init, f)`, `.join(sep)` |
-| **`Map<K, V>`** | `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()` |
-| **Standard Capabilities** | `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.read_text`/`exists` (`fs.read`), `fs.write_text` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `http.get`/`post`/`request`/`respond_once`/`serve` (`net.connect`/`net.bind`/`net.http`, supports HTTPS), `sqlite.query`/`query_params` (`db.read`) & `exec`/`exec_params` (`db.write`), `pg.query`/`query_params` (`db.read`) & `exec`/`exec_params` (`db.write`), `async_io.sleep_ms`/`yield_now`/`read_text`/`write_text`/`http_get`/`http_post`/`http_request`/`http_serve`/`join_all`/`race`/`block_on` (`async.io`), pure `json.{encode, encode_pretty, decode::<T>, parse_object, parse_list, get_str, get_int, get_bool, get_float, get_path}`, pure `hash.sha256` |
+- **Pure**: `assert(cond, msg)`, `to_string(x)`, `min(a,b)`, `max(a,b)`, `parse_int(s)->Result<Int,String>`, `hash.sha256(s)`, `bits.{and, or, xor, not, shl, shr, u32_be, put_u32_be}`, `compress.{lz4_compress, lz4_decompress, crc32}`, `regex.{is_match, find, find_all, replace_all}`, `time.{format_rfc3339, parse_rfc3339, add_ms, diff_ms}`, `proto.{encode_varint, decode_varint, encode_field_varint, encode_field_bytes, encode_field_string, decode_fields, grpc_frame, grpc_unframe, ws_encode_frame, ws_decode_frame}`, `crypto.{hmac_sha256, hmac_sha256_hex, constant_time_eq, base64_encode, base64_decode, base64url_encode, base64url_decode, jwt_sign_hs256, jwt_verify_hs256, aead_encrypt, aead_decrypt}` (`mock`-able)
+- **`String`**: `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)`
+- **`Bytes` (pure CoW) & `ByteBuf` (mutable builder)**: `Bytes::{new, from_string, from_list, from_hex}`, `.len()`, `.is_empty()`, `.get(i)`, `.slice(s, e)`, `.concat(b)`, `.push(byte)`, `.to_string()`, `.to_hex()`, `.to_list()`, `.starts_with(p)`, `.find(n)`; `ByteBuf::{new, with_capacity}`, `.write_bytes(b)`, `.write_string(s)`, `.write_u8(v)`, `.write_u32_be(v)`, `.len()`, `.clear()`, `.freeze()`
+- **`List<T>`**: `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(f)`, `.fold(init, f)`, `.join(sep)`
+- **`Map<K, V>`**: `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()`
+- **`json` (pure)**: `encode(v)`, `encode_pretty(v)`, `decode::<T>(s)`, `parse_object(s)`, `parse_list(s)`, `get_str`/`get_int`/`get_bool`/`get_float`/`get_path`
+- **Effects**: `io.println` (`io.write`), `sys_clock.now_ms` (`clock.now`), `fs.{read_text, exists, read_bytes, read_range}` (`fs.read`), `fs.{write_text, write_bytes, append_bytes, sync}` (`fs.write`), `log.info`/`warn` (`log.write`), `env.args`/`get` (`env.read`), `crypto.random_bytes` (`sys.random`), `otel.{span_start, span_end, metric_inc, metric_gauge, export_json}` (`obs.trace`), `sys.pid` (`sys.info`), `sys.{install_signal_trap, signal_triggered}` (`sys.signal`), `task.sleep_ms` (`clock.sleep`), `task.spawn`/`parallel_map` (`task.spawn`), `tcp.{listen, local_addr, accept, connect, read, write, close, listen_unix, connect_unix}` & `tls.{connect, connect_mtls, read, write, close}` (`net.tcp`), `tcp.{accept_async, read_async, write_async}` (`net.tcp, async.io`), `http.{get, post, request, respond_once, serve}` (`net.connect`/`net.bind`/`net.http`, HTTPS), `sqlite.*` & `pg.*` (`db.read`/`db.write`), `async_io.{sleep_ms, yield_now, read_text, write_text, http_get, http_post, http_request, http_serve, join_all, race, with_timeout, select_index, block_on}` (`async.io`), `ffi.{call_c, call_c_bytes, exec_plugin}` (`ffi.unsafe`)
 
-## 4. Common Pitfalls & Diagnostic Codes
+## 4. Diagnostic Codes
 
-- `E0001`: Missing `module <name>` at top of file, or placing `requires`/`ensures` before `effects [...]`.
-- `E1001`: Using bare `Pending` instead of `OrderState::Pending` in expressions or `match` arms.
-- `E2001`: Calling a capability or effectful function without declaring its effect in `effects [...]`. Fix immediately with `vitro edit --json add-effect <file.vt> <fn_name> <effect>`.
-- `E2002`: Non-exhaustive `match` (for example after adding a new enum variant via `vitro edit add-variant`). Cover every variant explicitly or add `_ => ...`.
-- `E2004`: Assigning to a `let` variable without `mut`.
-- `W3001` / `W3002`: Unused declared effect / unreachable statement after `return`/`break`/`continue`.
+- `E0001`: Syntax/module header missing or wrong header clause order (`requires`/`ensures` before `effects`).
+- `E1001`: Unqualified enum variant (`Pending` vs `OrderState::Pending`) or missing symbol/module.
+- `E2001`: Undeclared effect -> fix via `add-effect` (in `batch` or single `edit`).
+- `E2002`: Non-exhaustive `match` -> cover every variant or add `_ => ...`.
+- `E2004`: Reassignment to non-`mut` `let`.
+- `W3001` / `W3002`: Unused declared effect / unreachable code after `return`/`break`/`continue`.

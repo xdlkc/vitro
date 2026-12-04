@@ -8,17 +8,17 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, OnceLock};
 
 pub use vitro_check;
 pub use vitro_syntax;
 
-pub use emit::{emit_program_rust, emit_rust};
-use vitro_check::LoadedProgram;
+pub use emit::{
+    EmittedProgramFiles, emit_module_files, emit_prelude_rust, emit_program_files,
+    emit_program_rust, emit_rust,
+};
+use vitro_check::{LoadedModule, LoadedProgram};
 use vitro_syntax::Module;
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodegenError {
@@ -37,36 +37,82 @@ impl Error for CodegenError {}
 pub struct BuildReport {
     pub output_path: PathBuf,
     pub emitted_rust_bytes: usize,
-}
-
-struct TempFileGuard {
-    path: PathBuf,
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    pub cached: bool,
+    pub prelude_cached: bool,
+    pub cache_dir: Option<PathBuf>,
 }
 
 pub fn build_native_binary(
     module: &Module,
     output_path: &Path,
 ) -> Result<BuildReport, CodegenError> {
-    let rust_src = emit_rust(module)?;
-    compile_rust_to_binary(&rust_src, output_path)
+    let synthetic = LoadedProgram {
+        manifest: None,
+        root_dir: PathBuf::new(),
+        entry_module: module.path.clone(),
+        modules: vec![LoadedModule {
+            path: module.path.clone(),
+            file: String::new(),
+            source: String::new(),
+            module: module.clone(),
+        }],
+        dependencies: Vec::new(),
+        import_edges: vec![Default::default()],
+    };
+    build_program_binary(&synthetic, output_path)
 }
 
 pub fn build_program_binary(
     program: &LoadedProgram,
     output_path: &Path,
 ) -> Result<BuildReport, CodegenError> {
-    let rust_src = emit_program_rust(program)?;
-    compile_rust_to_binary(&rust_src, output_path)
-}
+    if program.modules.is_empty() {
+        return Err(CodegenError {
+            message: "cannot build native binary for empty LoadedProgram".to_string(),
+        });
+    }
 
-fn compile_rust_to_binary(rust_src: &str, output_path: &Path) -> Result<BuildReport, CodegenError> {
-    let emitted_rust_bytes = rust_src.len();
+    let (rustc_bin, rustc_version) = resolve_rustc_with_version()?;
+    let prelude_rs = emit_prelude_rust();
+    let prelude_digest = compute_prelude_digest(&prelude_rs, &rustc_version);
+    let prelude_hash = &prelude_digest[..24];
+
+    let input_digest = compute_program_digest(program, &prelude_digest);
+    let output_hash = compute_output_path_hash(output_path);
+    let dir_hash_full = sha256_hex(format!("{input_digest}:{output_hash}").as_bytes());
+    let dir_hash = &dir_hash_full[..24];
+
+    let base_target = if program.manifest.is_some() && !program.root_dir.as_os_str().is_empty() {
+        program.root_dir.join("target").join("vitro-native")
+    } else {
+        PathBuf::from("target").join("vitro-native")
+    };
+    let raw_prelude_dir = base_target.join(format!("prelude-{prelude_hash}"));
+    let prelude_dir = std::path::absolute(&raw_prelude_dir).unwrap_or(raw_prelude_dir);
+    let prelude_rlib_path = prelude_dir.join("libvitro_prelude.rlib");
+    let prelude_stamp_path = prelude_dir.join(".prelude_stamp");
+
+    let raw_cache_dir = base_target.join(dir_hash);
+    let cache_dir = std::path::absolute(&raw_cache_dir).unwrap_or(raw_cache_dir);
+    let stamp_path = cache_dir.join(".build_stamp");
+
+    if output_path.is_file()
+        && cache_dir.join("main.rs").is_file()
+        && let Some(emitted_rust_bytes) = read_matching_stamp(&stamp_path, &input_digest, &output_hash)
+    {
+        let prelude_ready = prelude_rlib_path.is_file()
+            && read_matching_prelude_stamp(&prelude_stamp_path, &prelude_digest);
+        return Ok(BuildReport {
+            output_path: output_path.to_path_buf(),
+            emitted_rust_bytes,
+            cached: true,
+            prelude_cached: prelude_ready,
+            cache_dir: Some(cache_dir),
+        });
+    }
+
+    let emitted = emit_program_files(program)?;
+    let emitted_rust_bytes = emitted.total_bytes();
 
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
@@ -79,23 +125,38 @@ fn compile_rust_to_binary(rust_src: &str, output_path: &Path) -> Result<BuildRep
         })?;
     }
 
-    let tmp_path = unique_temp_rs_path();
-    fs::write(&tmp_path, rust_src).map_err(|e| CodegenError {
+    let (_, prelude_cached) = ensure_prelude_rlib(
+        &prelude_dir,
+        &prelude_rs,
+        &prelude_digest,
+        &rustc_bin,
+    )?;
+
+    let incremental_dir = cache_dir.join("incremental");
+    fs::create_dir_all(&incremental_dir).map_err(|e| CodegenError {
         message: format!(
-            "failed to write temporary Rust source `{}`: {e}",
-            tmp_path.display()
+            "failed to create native build cache directory `{}`: {e}",
+            incremental_dir.display()
         ),
     })?;
-    let _guard = TempFileGuard {
-        path: tmp_path.clone(),
-    };
 
-    let rustc_bin = resolve_rustc()?;
+    let _ = fs::remove_file(&stamp_path);
+
+    for (mod_file, mod_src) in &emitted.modules {
+        write_if_changed(&cache_dir.join(mod_file), mod_src)?;
+    }
+    let main_rs_path = cache_dir.join("main.rs");
+    write_if_changed(&main_rs_path, &emitted.main_rs)?;
+
     let output = Command::new(&rustc_bin)
         .arg("--edition")
         .arg("2024")
         .arg("-O")
-        .arg(&tmp_path)
+        .arg("-C")
+        .arg(format!("incremental={}", incremental_dir.display()))
+        .arg("--extern")
+        .arg(format!("vitro_prelude={}", prelude_rlib_path.display()))
+        .arg(&main_rs_path)
         .arg("-o")
         .arg(output_path)
         .output()
@@ -114,38 +175,277 @@ fn compile_rust_to_binary(rust_src: &str, output_path: &Path) -> Result<BuildRep
         });
     }
 
+    let stamp_body = format!("{input_digest}\n{output_hash}\n{emitted_rust_bytes}\n");
+    fs::write(&stamp_path, stamp_body).map_err(|e| CodegenError {
+        message: format!(
+            "failed to write native build stamp `{}`: {e}",
+            stamp_path.display()
+        ),
+    })?;
+
     Ok(BuildReport {
         output_path: output_path.to_path_buf(),
         emitted_rust_bytes,
+        cached: false,
+        prelude_cached,
+        cache_dir: Some(cache_dir),
     })
 }
 
-fn unique_temp_rs_path() -> PathBuf {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    env::temp_dir().join(format!(
-        "vitro_codegen_{}_{}_{}.rs",
-        std::process::id(),
-        seq,
-        nanos
-    ))
-}
+fn ensure_prelude_rlib(
+    prelude_dir: &Path,
+    prelude_rs: &str,
+    prelude_digest: &str,
+    rustc_bin: &Path,
+) -> Result<(PathBuf, bool), CodegenError> {
+    static PRELUDE_BUILD_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PRELUDE_BUILD_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
 
-fn resolve_rustc() -> Result<PathBuf, CodegenError> {
-    match Command::new("rustc").arg("--version").output() {
-        Ok(out) if out.status.success() => return Ok(PathBuf::from("rustc")),
-        Ok(_) => {}
-        Err(err) if err.kind() != io::ErrorKind::NotFound => {}
-        Err(_) => {}
+    let prelude_rs_path = prelude_dir.join("prelude.rs");
+    let prelude_rlib_path = prelude_dir.join("libvitro_prelude.rlib");
+    let prelude_stamp_path = prelude_dir.join(".prelude_stamp");
+
+    if prelude_rlib_path.is_file()
+        && prelude_rs_path.is_file()
+        && read_matching_prelude_stamp(&prelude_stamp_path, prelude_digest)
+    {
+        return Ok((prelude_rlib_path, true));
     }
 
+    fs::create_dir_all(prelude_dir).map_err(|e| CodegenError {
+        message: format!(
+            "failed to create prelude cache directory `{}`: {e}",
+            prelude_dir.display()
+        ),
+    })?;
+    let _ = fs::remove_file(&prelude_stamp_path);
+    write_if_changed(&prelude_rs_path, prelude_rs)?;
+
+    let tmp_rlib = prelude_dir.join(format!(
+        "libvitro_prelude.rlib.tmp.{}",
+        std::process::id()
+    ));
+    let output = Command::new(rustc_bin)
+        .arg("--edition")
+        .arg("2024")
+        .arg("--crate-type=rlib")
+        .arg("--crate-name=vitro_prelude")
+        .arg("-O")
+        .arg(&prelude_rs_path)
+        .arg("-o")
+        .arg(&tmp_rlib)
+        .output()
+        .map_err(|e| CodegenError {
+            message: format!("failed to invoke `{}` for prelude rlib: {e}", rustc_bin.display()),
+        })?;
+
+    if !output.status.success() {
+        let _ = fs::remove_file(&tmp_rlib);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(CodegenError {
+            message: format!(
+                "rustc prelude compilation failed ({}): {}",
+                output.status,
+                stderr.trim()
+            ),
+        });
+    }
+
+    fs::rename(&tmp_rlib, &prelude_rlib_path).map_err(|e| CodegenError {
+        message: format!(
+            "failed to finalize prelude rlib `{}`: {e}",
+            prelude_rlib_path.display()
+        ),
+    })?;
+    fs::write(&prelude_stamp_path, format!("{prelude_digest}\n")).map_err(|e| CodegenError {
+        message: format!(
+            "failed to write prelude stamp `{}`: {e}",
+            prelude_stamp_path.display()
+        ),
+    })?;
+
+    Ok((prelude_rlib_path, false))
+}
+
+fn read_matching_prelude_stamp(stamp_path: &Path, prelude_digest: &str) -> bool {
+    fs::read_to_string(stamp_path)
+        .map(|s| s.trim() == prelude_digest)
+        .unwrap_or(false)
+}
+
+fn compute_prelude_digest(prelude_rs: &str, rustc_version: &str) -> String {
+    let mut buf = String::with_capacity(prelude_rs.len() + rustc_version.len() + 32);
+    buf.push_str("vitro-prelude-rlib-v1\0");
+    buf.push_str(rustc_version);
+    buf.push('\0');
+    buf.push_str(prelude_rs);
+    sha256_hex(buf.as_bytes())
+}
+
+fn write_if_changed(path: &Path, content: &str) -> Result<(), CodegenError> {
+    if let Ok(existing) = fs::read_to_string(path)
+        && existing == content
+    {
+        return Ok(());
+    }
+    fs::write(path, content).map_err(|e| CodegenError {
+        message: format!("failed to write Rust source `{}`: {e}", path.display()),
+    })
+}
+
+fn read_matching_stamp(stamp_path: &Path, input_digest: &str, output_hash: &str) -> Option<usize> {
+    let raw = fs::read_to_string(stamp_path).ok()?;
+    let mut lines = raw.lines();
+    let recorded_input = lines.next()?;
+    let recorded_output = lines.next()?;
+    let recorded_bytes: usize = lines.next()?.parse().ok()?;
+    if recorded_input == input_digest && recorded_output == output_hash {
+        Some(recorded_bytes)
+    } else {
+        None
+    }
+}
+
+fn compute_output_path_hash(output_path: &Path) -> String {
+    let abs = std::path::absolute(output_path).unwrap_or_else(|_| output_path.to_path_buf());
+    sha256_hex(abs.to_string_lossy().as_bytes())
+}
+
+fn compute_program_digest(program: &LoadedProgram, prelude_digest: &str) -> String {
+    let mut buf = String::new();
+    buf.push_str("vitro-native-v2\0");
+    buf.push_str(prelude_digest);
+    buf.push('\0');
+    buf.push_str(&program.entry_module.join("::"));
+    buf.push('\0');
+    if let Some(m) = &program.manifest {
+        buf.push_str(&format!("manifest:{}:{}:{}\0", m.name, m.version, m.entry));
+    }
+    for lm in &program.modules {
+        buf.push_str("mod:");
+        buf.push_str(&lm.path.join("::"));
+        buf.push('\0');
+        if !lm.source.is_empty() {
+            buf.push_str(&lm.source);
+        } else {
+            buf.push_str(&format!("{:?}", lm.module));
+        }
+        buf.push('\0');
+    }
+    sha256_hex(buf.as_bytes())
+}
+
+fn sha256_hex(input: &[u8]) -> String {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let mut data = input.to_vec();
+    let bit_len = (data.len() as u64) * 8;
+    data.push(0x80);
+    while data.len() % 64 != 56 {
+        data.push(0);
+    }
+    data.extend_from_slice(&bit_len.to_be_bytes());
+    let (chunks, _) = data.as_chunks::<64>();
+    for chunk in chunks {
+        let mut w = [0u32; 64];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let temp1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let temp2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(temp1);
+            d = c;
+            c = b;
+            b = a;
+            a = temp1.wrapping_add(temp2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    format!(
+        "{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}{:08x}",
+        h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]
+    )
+}
+
+#[cfg(test)]
+fn resolve_rustc() -> Result<PathBuf, CodegenError> {
+    resolve_rustc_with_version().map(|(p, _)| p)
+}
+
+fn resolve_rustc_with_version() -> Result<(PathBuf, String), CodegenError> {
+    static CACHED: OnceLock<(PathBuf, String)> = OnceLock::new();
+    if let Some(pair) = CACHED.get() {
+        return Ok(pair.clone());
+    }
+
+    let mut candidates = vec![PathBuf::from("rustc")];
     if let Some(home) = env::var_os("HOME") {
         let cargo_rustc = PathBuf::from(home).join(".cargo/bin/rustc");
         if cargo_rustc.is_file() {
-            return Ok(cargo_rustc);
+            candidates.push(cargo_rustc);
+        }
+    }
+
+    for candidate in candidates {
+        match Command::new(&candidate).arg("--version").output() {
+            Ok(out) if out.status.success() => {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let pair = (candidate, ver);
+                let _ = CACHED.set(pair.clone());
+                return Ok(pair);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() != io::ErrorKind::NotFound => {}
+            Err(_) => {}
         }
     }
 
@@ -158,8 +458,22 @@ fn resolve_rustc() -> Result<PathBuf, CodegenError> {
 mod tests {
     use super::*;
     use std::process::Output;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
     use vitro_check::check_source;
     use vitro_syntax::parse_module;
+
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    struct TempFileGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempFileGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
 
     fn unique_test_path(name: &str) -> PathBuf {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -192,8 +506,10 @@ mod tests {
         };
         let report =
             build_native_binary(&module, &bin_path).unwrap_or_else(|e| panic!("{e}\n\n{rust}"));
+        let _cache_guard = report.cache_dir.clone().map(|path| TempDirGuard { path });
         assert_eq!(report.output_path, bin_path);
-        assert_eq!(report.emitted_rust_bytes, rust.len());
+        assert!(!report.cached);
+        assert!(report.emitted_rust_bytes > 0);
         assert!(bin_path.exists());
 
         Command::new(&bin_path)
@@ -1079,7 +1395,20 @@ fn main() -> Result<Unit, String> effects [io.write] {
         let build_report = build_program_binary(&program, &bin_path)
             .unwrap_or_else(|e| panic!("{e}\n\n{rust_src}"));
         assert_eq!(build_report.output_path, bin_path);
-        assert_eq!(build_report.emitted_rust_bytes, rust_src.len());
+        assert!(!build_report.cached);
+        assert!(build_report.emitted_rust_bytes > 0);
+        let cache_dir = build_report.cache_dir.expect("cache_dir should be set");
+        assert!(cache_dir.join("main.rs").is_file());
+        assert!(cache_dir.join("incremental").is_dir());
+        let base_vitro_native = cache_dir.parent().expect("base target dir");
+        let has_prelude_rlib = fs::read_dir(base_vitro_native)
+            .expect("read target/vitro-native")
+            .filter_map(|e| e.ok())
+            .any(|e| {
+                e.file_name().to_string_lossy().starts_with("prelude-")
+                    && e.path().join("libvitro_prelude.rlib").is_file()
+            });
+        assert!(has_prelude_rlib, "expected precompiled libvitro_prelude.rlib");
 
         let out = Command::new(&bin_path).output().expect("run multi binary");
         assert!(
@@ -1854,6 +2183,774 @@ fn main() -> Int effects [io.write] {
         assert_eq!(
             String::from_utf8_lossy(&out.stdout).trim(),
             "46|area=12,circle:12,area=10,area=12|7|container"
+        );
+    }
+
+    #[test]
+    fn multi_module_incremental_native_build_caches_and_invalidates_on_edit() {
+        let proj_dir = unique_test_path("inc_cache_proj");
+        fs::create_dir_all(proj_dir.join("src")).expect("create src");
+        let _dir_guard = TempDirGuard {
+            path: proj_dir.clone(),
+        };
+
+        fs::write(
+            proj_dir.join("vitro.toml"),
+            "[package]\nname = \"inc_demo\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write manifest");
+
+        fs::write(
+            proj_dir.join("src/util.vt"),
+            r#"module util
+
+pub fn tag(s: String) -> String {
+  "v1:" + s
+}
+"#,
+        )
+        .expect("write util.vt");
+
+        fs::write(
+            proj_dir.join("src/main.vt"),
+            r#"module main
+
+import util
+
+fn main() -> Unit effects [io.write] {
+  io.println(util::tag("ok"))
+}
+"#,
+        )
+        .expect("write main.vt");
+
+        let program1 = vitro_check::load_program(&proj_dir).expect("load_program 1");
+        let rep1_check = vitro_check::check_program(&program1);
+        assert!(rep1_check.is_ok(), "check 1 failed: {}", rep1_check.to_human());
+
+        let bin_path = proj_dir.join("target/inc_demo_bin");
+        let report1 = build_program_binary(&program1, &bin_path).expect("build 1");
+        assert!(!report1.cached, "first build must not be cached");
+        assert!(!report1.prelude_cached, "first build compiles prelude rlib");
+        assert!(report1.emitted_rust_bytes > 0);
+        let cache_dir1 = report1.cache_dir.clone().expect("cache_dir1");
+        assert!(cache_dir1.starts_with(proj_dir.join("target/vitro-native")));
+        assert!(cache_dir1.join("main.rs").is_file());
+        assert!(cache_dir1.join("incremental").is_dir());
+        let prelude_dirs: Vec<_> = fs::read_dir(proj_dir.join("target/vitro-native"))
+            .expect("read target/vitro-native")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("prelude-"))
+            .collect();
+        assert_eq!(prelude_dirs.len(), 1, "expected 1 prelude-<hash> dir");
+        assert!(prelude_dirs[0].path().join("prelude.rs").is_file());
+        assert!(prelude_dirs[0].path().join("libvitro_prelude.rlib").is_file());
+        let main_rs = fs::read_to_string(cache_dir1.join("main.rs")).expect("read main.rs");
+        assert!(main_rs.contains("extern crate vitro_prelude;"), "main.rs: {main_rs}");
+        assert!(main_rs.contains("mod m_0_"), "main.rs: {main_rs}");
+        assert!(main_rs.contains("mod m_1_"), "main.rs: {main_rs}");
+        let mod_files: Vec<_> = fs::read_dir(&cache_dir1)
+            .expect("read cache_dir1")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("m_") && n.ends_with(".rs"))
+            .collect();
+        assert_eq!(mod_files.len(), 2, "expected 2 per-module .rs files: {mod_files:?}");
+
+        let out1 = Command::new(&bin_path).output().expect("run bin 1");
+        assert!(out1.status.success());
+        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "v1:ok");
+
+        // Second build with unchanged inputs & existing output binary must hit cache.
+        let report2 = build_program_binary(&program1, &bin_path).expect("build 2");
+        assert!(report2.cached, "second build must hit cache");
+        assert!(report2.prelude_cached, "second build must hit prelude rlib cache");
+        assert_eq!(report2.cache_dir, report1.cache_dir);
+        assert_eq!(report2.emitted_rust_bytes, report1.emitted_rust_bytes);
+
+        // Editing a module invalidates the digest and produces a fresh binary while reusing prelude rlib.
+        fs::write(
+            proj_dir.join("src/util.vt"),
+            r#"module util
+
+pub fn tag(s: String) -> String {
+  "v2:" + s
+}
+"#,
+        )
+        .expect("update util.vt");
+
+        let program2 = vitro_check::load_program(&proj_dir).expect("load_program 2");
+        let report3 = build_program_binary(&program2, &bin_path).expect("build 3");
+        assert!(!report3.cached, "edited module must trigger rebuild");
+        assert!(
+            report3.prelude_cached,
+            "edited module rebuild must reuse cached libvitro_prelude.rlib"
+        );
+        assert_ne!(report3.cache_dir, report1.cache_dir);
+
+        let out3 = Command::new(&bin_path).output().expect("run bin 3");
+        assert!(out3.status.success());
+        assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "v2:ok");
+    }
+
+    #[test]
+    fn compiles_and_runs_bytes_and_bits_cow_parity() {
+        let src = r#"
+module demo::bytes_bits
+
+fn main() -> Result<Unit, String> effects [io.write] {
+  let empty = Bytes::new()
+  assert(empty.is_empty() && empty.len() == 0, "empty")
+
+  let b1 = Bytes::from_string("hello")
+  let b2 = b1.push(33)
+  assert(b1.len() == 5 && b2.len() == 6, "cow push")
+  assert(b1.to_string()? == "hello", "b1 unchanged")
+  assert(b2.to_string()? == "hello!", "b2 pushed")
+
+  let b3 = Bytes::from_list([65, 66, 67])
+  assert(b3.to_hex() == "414243", "to_hex")
+  let b4 = Bytes::from_hex("41424344")?
+  assert(b4.starts_with(b3), "starts_with")
+  assert(b4.get(3) == Some(68) && b4.get(99) == None, "get")
+  let sl = b4.slice(1, 3)
+  assert(sl.to_string()? == "BC", "slice")
+  let cat = b1.concat(sl)
+  assert(cat.find(Bytes::from_string("loB")) == Some(3), "find")
+  assert(cat.find(Bytes::from_string("zzz")) == None, "find missing")
+  assert(b4.to_list().len() == 4, "to_list")
+
+  match Bytes::from_hex("abc") {
+    Ok(_) => assert(false, "odd hex must fail"),
+    Err(_) => {}
+  }
+
+  let masked = bits.and(bits.or(12, 3), 10)
+  let xored = bits.xor(masked, 3)
+  let shifted = bits.shr(bits.shl(1, 8), 4)
+  assert(masked == 10 && xored == 9 && shifted == 16, "bits ops")
+  assert(bits.not(0) == -1, "bits not")
+
+  let be = bits.put_u32_be(16909060)
+  assert(be.to_hex() == "01020304", "put_u32_be")
+  let decoded = bits.u32_be(be, 0)?
+  assert(decoded == 16909060, "u32_be")
+
+  io.println(cat.to_string()? + "|" + to_string(decoded))
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "bytes_bits");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "helloBC|16909060");
+    }
+
+    #[test]
+    fn compiles_and_runs_tcp_unix_sockets_and_fs_binary_ops() {
+        let tmp_dir = unique_test_path("tcp_fs_dir");
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        let _dir_guard = TempDirGuard {
+            path: tmp_dir.clone(),
+        };
+        let file_path = tmp_dir.join("wal.bin");
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let sock_path = PathBuf::from(format!("/tmp/vt_u_{}_{}.sock", std::process::id(), seq));
+        let _sock_guard = TempFileGuard {
+            path: sock_path.clone(),
+        };
+
+        let file_lit = file_path.display();
+        let sock_lit = sock_path.display();
+        let src = format!(
+            r#"
+module demo::tcp_fs
+
+fn main() -> Result<Unit, String> effects [net.tcp, task.spawn, fs.write, fs.read, io.write] {{
+  let p = "{file_lit}"
+  fs.write_bytes(p, Bytes::from_string("ABCD"))?
+  fs.append_bytes(p, Bytes::from_string("EFGH"))?
+  fs.sync(p)?
+  let full = fs.read_bytes(p)?
+  let part = fs.read_range(p, 2, 4)?
+  assert(full.to_string()? == "ABCDEFGH", "full bytes")
+  assert(part.to_string()? == "CDEF", "range bytes")
+
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+  let srv = task.spawn(|| {{
+    let conn = tcp.accept(lid, 3000)
+    match conn {{
+      Ok(cid) => {{
+        let req = tcp.read(cid, 64)
+        let _ = match req {{
+          Ok(b) => {{
+            let _ = tcp.write(cid, b.concat(Bytes::from_string("!")))
+            0
+          }}
+          Err(_) => 1
+        }}
+        let _ = tcp.close(cid)
+        "ok"
+      }}
+      Err(e) => "err:" + e
+    }}
+  }})
+
+  let cid = tcp.connect(addr, 3000)?
+  let _ = tcp.write(cid, Bytes::from_string("ping"))?
+  let resp = tcp.read(cid, 64)?
+  tcp.close(cid)?
+  tcp.close(lid)?
+  let srv_res = srv.join()?
+  assert(srv_res == "ok", "srv ok")
+  assert(resp.to_string()? == "ping!", "tcp echo")
+
+  let ulid = tcp.listen_unix("{sock_lit}")?
+  let usrv = task.spawn(|| {{
+    match tcp.accept(ulid, 3000) {{
+      Ok(uc) => {{
+        let _ = match tcp.read(uc, 64) {{
+          Ok(b) => tcp.write(uc, b.concat(Bytes::from_string("-unix"))),
+          Err(e) => Err(e),
+        }}
+        let _ = tcp.close(uc)
+        "unix-ok"
+      }}
+      Err(e) => "unix-err:" + e
+    }}
+  }})
+  let uc = tcp.connect_unix("{sock_lit}", 3000)?
+  let _ = tcp.write(uc, Bytes::from_string("hi"))?
+  let uresp = tcp.read(uc, 64)?
+  tcp.close(uc)?
+  tcp.close(ulid)?
+  assert(usrv.join()? == "unix-ok", "unix srv ok")
+  assert(uresp.to_string()? == "hi-unix", "unix echo")
+
+  io.println(part.to_string()? + "|" + resp.to_string()? + "|" + uresp.to_string()?)
+  Ok(())
+}}
+"#
+        );
+
+        let out = compile_and_run(&src, "tcp_fs");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "CDEF|ping!|hi-unix"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_systems_concurrency_primitives() {
+        let src = r#"
+module demo::sys_conc
+
+struct CounterState {
+  count: Int,
+  label: String,
+}
+
+async fn main() -> Result<Unit, String> effects [task.spawn, async.io, io.write] {
+  let root = CancelToken::new()
+  let child = root.child()
+  let grand = child.child()
+  let independent = root.child()
+  assert(!root.is_cancelled() && !child.is_cancelled() && !grand.is_cancelled(), "init false")
+  grand.cancel()
+  assert(grand.is_cancelled() && !child.is_cancelled() && !root.is_cancelled(), "child does not cancel parent")
+  root.cancel()
+  assert(root.is_cancelled() && child.is_cancelled() && independent.is_cancelled(), "parent cancels descendants")
+  let late_child = root.child()
+  assert(late_child.is_cancelled(), "post-cancel child starts cancelled")
+
+  let atom = AtomicInt::new(10)
+  assert(atom.load() == 10, "load")
+  let prev = atom.fetch_add(5)
+  assert(prev == 10 && atom.load() == 15, "fetch_add")
+  assert(atom.compare_exchange(15, 20) && !atom.compare_exchange(15, 30), "cas")
+  atom.store(42)
+  assert(atom.load() == 42, "store")
+
+  let cell = RwCell::new(CounterState { count: 1, label: "init" })
+  let updated = cell.update(|s| CounterState { count: s.count + 9, label: s.label + "+upd" })
+  assert(updated.count == 10 && cell.read().label == "init+upd", "rwcell update")
+  cell.write(CounterState { count: 99, label: "done" })
+  assert(cell.read().count == 99, "rwcell write")
+
+  let ch: Channel<Int> = Channel::new()
+  assert(ch.recv_timeout(15) == None, "recv_timeout empty")
+  ch.send(77)?
+  assert(ch.recv_timeout(200) == Some(77), "recv_timeout item")
+
+  let slow = async_io.sleep_ms(200)
+  let timed = await async_io.with_timeout(slow, 15)
+  let timed_err = match timed {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(timed_err, "with_timeout expires")
+
+  let fast = async_io.sleep_ms(5)
+  let ok_res = await async_io.with_timeout(fast, 1000)
+  let ok_flag = match ok_res {
+    Ok(_) => true,
+    Err(_) => false,
+  }
+  assert(ok_flag, "with_timeout succeeds")
+
+  let s0 = async_io.sleep_ms(250)
+  let s1 = async_io.sleep_ms(5)
+  let winner = await async_io.select_index([s0, s1])
+  assert(winner == 1, "select_index picks ready future")
+
+  io.println(to_string(atom.load()) + "|" + to_string(cell.read().count) + "|" + to_string(winner))
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "sys_conc");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "42|99|1");
+    }
+
+    #[test]
+    fn compiles_and_runs_sys_and_ffi_capabilities() {
+        #[cfg(target_os = "macos")]
+        let libc_path = "/usr/lib/libSystem.B.dylib";
+        #[cfg(target_os = "linux")]
+        let libc_path = "libc.so.6";
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+        let libc_path = "";
+
+        let src = format!(
+            r#"
+module demo::sys_ffi
+
+fn main() -> Result<Unit, String> effects [sys.info, sys.signal, ffi.unsafe, io.write] {{
+  let p = sys.pid()
+  assert(p > 0, "pid > 0")
+  sys.install_signal_trap("SIGUSR1")?
+  assert(!sys.signal_triggered("SIGUSR1"), "not triggered yet")
+
+  let abs_val = ffi.call_c("{libc_path}", "labs", [-123])?
+  assert(abs_val == 123, "ffi.call_c labs")
+
+  let plugin_out = ffi.exec_plugin("/bin/cat", Bytes::from_string("vitro-ffi"), 2000)?
+  assert(plugin_out.to_string()? == "vitro-ffi", "exec_plugin cat")
+
+  let timed = ffi.exec_plugin("/bin/sh", Bytes::from_string("sleep 2\n"), 30)
+  let timed_err = match timed {{
+    Ok(_) => false,
+    Err(e) => e.contains("timed out"),
+  }}
+  assert(timed_err, "exec_plugin timeout")
+
+  io.println(to_string(abs_val) + "|" + plugin_out.to_string()?)
+  Ok(())
+}}
+
+test "mock tcp and ffi skipped cleanly in AOT build" {{
+  mock tcp {{
+    fn listen(addr: String) -> Result<Int, String> {{ Ok(1) }}
+  }}
+  mock ffi {{
+    fn call_c(lib_path: String, symbol: String, args: List<Int>) -> Result<Int, String> {{ Ok(99) }}
+  }}
+  assert(tcp.listen("x") == Ok(1), "mock tcp")
+}}
+"#
+        );
+        let out = compile_and_run(&src, "sys_ffi");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "123|vitro-ffi"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_bytebuf_and_async_tcp_reactor() {
+        let src = r#"
+module demo::bytebuf_async_tcp
+
+async fn main() -> Result<Unit, String> effects [net.tcp, async.io, task.spawn, io.write] {
+  let buf = ByteBuf::with_capacity(32)
+  buf.write_u8(65)
+  buf.write_u32_be(16909060)
+  buf.write_string("hi")
+  buf.write_bytes(Bytes::from_list([33]))
+  assert(buf.len() == 8, "bytebuf len")
+  let frozen = buf.freeze()
+  assert(frozen.to_hex() == "4101020304686921", "bytebuf freeze hex")
+  buf.clear()
+  assert(buf.len() == 0, "bytebuf clear")
+
+  let b2 = ByteBuf::new()
+  b2.write_string("ok")
+  assert(b2.freeze().to_string()? == "ok", "bytebuf new")
+
+  let lid = tcp.listen("127.0.0.1:0")?
+  let addr = tcp.local_addr(lid)?
+  let srv = async_io.sleep_ms(1)
+  let _ = await srv
+
+  let accept_fut = tcp.accept_async(lid)
+  let cli = task.spawn(|| {
+    let cid = tcp.connect(addr, 3000)
+    match cid {
+      Ok(c) => {
+        let _ = tcp.write(c, Bytes::from_string("async-ping"))
+        let resp = tcp.read(c, 64)
+        let _ = tcp.close(c)
+        match resp {
+          Ok(b) => b.to_string(),
+          Err(e) => Err(e),
+        }
+      }
+      Err(e) => Err(e),
+    }
+  })
+
+  let srv_conn = (await accept_fut)?
+  let req = (await tcp.read_async(srv_conn, 64))?
+  assert(req.to_string()? == "async-ping", "read_async payload")
+  let n = (await tcp.write_async(srv_conn, req.concat(Bytes::from_string("!"))))?
+  assert(n == 11, "write_async len")
+  tcp.close(srv_conn)?
+  tcp.close(lid)?
+
+  let cli_out = cli.join()??
+  assert(cli_out == "async-ping!", "cli roundtrip")
+  io.println(frozen.to_hex() + "|" + cli_out)
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "bytebuf_async_tcp");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "4101020304686921|async-ping!"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_crypto_aead_jwt_hmac_base64_random() {
+        let src = r#"
+module demo::crypto_suite
+
+fn main() -> Result<Unit, String> effects [sys.random, io.write] {
+  // RFC 4231 Test Case 2: Key = "Jefe", Data = "what do ya want for nothing?"
+  let key = Bytes::from_string("Jefe")
+  let msg = Bytes::from_string("what do ya want for nothing?")
+  let mac_hex = crypto.hmac_sha256_hex(key, msg)
+  assert(mac_hex == "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843", "rfc4231 hmac")
+  let mac = crypto.hmac_sha256(key, msg)
+  assert(crypto.constant_time_eq(mac, Bytes::from_hex(mac_hex)?), "constant_time_eq match")
+  assert(!crypto.constant_time_eq(mac, Bytes::from_string("wrong")), "constant_time_eq diff")
+
+  let b64 = crypto.base64_encode(Bytes::from_string("hello?"))
+  assert(b64 == "aGVsbG8/", "base64_encode")
+  assert(crypto.base64_decode(b64)?.to_string()? == "hello?", "base64_decode")
+  let b64u = crypto.base64url_encode(Bytes::from_string("hello?"))
+  assert(b64u == "aGVsbG8_", "base64url_encode")
+  assert(crypto.base64url_decode(b64u)?.to_string()? == "hello?", "base64url_decode")
+
+  let tok = crypto.jwt_sign_hs256("{\"sub\":\"agent-1\",\"role\":\"admin\"}", "top-secret")?
+  let verified = crypto.jwt_verify_hs256(tok, "top-secret")?
+  assert(verified.contains("agent-1"), "jwt verified")
+  let bad_jwt = match crypto.jwt_verify_hs256(tok, "wrong-secret") {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bad_jwt, "jwt wrong secret must fail")
+
+  // RFC 8439 Section 2.8.2 AEAD ChaCha20-Poly1305 test vector
+  let aead_key = Bytes::from_hex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+  let aead_nonce = Bytes::from_hex("070000004041424344454647")?
+  let aead_aad = Bytes::from_hex("50515253c0c1c2c3c4c5c6c7")?
+  let aead_pt = Bytes::from_string("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+  let sealed = crypto.aead_encrypt(aead_key, aead_nonce, aead_aad, aead_pt)?
+  let expected_sealed = "d31a8d34648e60db7b86afbc53ef7ec2a4aded51296e08fea9e2b5a736ee62d63dbea45e8ca9671282fafb69da92728b1a71de0a9e060b2905d6a5b67ecd3b3692ddbd7f2d778b8c9803aee328091b58fab324e4fad675945585808b4831d7bc3ff4def08e4b7a9de576d26586cec64b61161ae10b594f09e26a7e902ecbd0600691"
+  assert(sealed.to_hex() == expected_sealed, "rfc8439 aead_encrypt exact vector")
+  let opened = crypto.aead_decrypt(aead_key, aead_nonce, aead_aad, sealed)?
+  assert(opened.to_string()? == aead_pt.to_string()?, "rfc8439 aead_decrypt")
+  let bad_aad = match crypto.aead_decrypt(aead_key, aead_nonce, Bytes::from_string("tamper"), sealed) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bad_aad, "tampered aad must fail")
+
+  let rnd = crypto.random_bytes(16)?
+  assert(rnd.len() == 16, "random_bytes len")
+  io.println(mac_hex)
+  Ok(())
+}
+"#;
+        let out = compile_and_run(src, "crypto_suite");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_proto_compress_regex_time_otel_tls() {
+        let src = r#"
+module demo::cloud_stdlib
+
+fn main() -> Result<Unit, String> effects [obs.trace, net.tcp, io.write] {
+  // Protobuf + gRPC + WebSocket
+  let v = proto.encode_varint(300)
+  assert(v.to_hex() == "ac02", "varint 300")
+  let dv = proto.decode_varint(v, 0)?
+  assert(dv[0] == 300 && dv[1] == 2, "decode_varint")
+  let msg = proto.encode_field_varint(1, 42).concat(proto.encode_field_string(2, "vitro"))
+  let fields = proto.decode_fields(msg)?
+  let f1 = match fields.get("1") { Some(xs) => xs, None => [] }
+  let f2 = match fields.get("2") { Some(xs) => xs, None => [] }
+  assert(proto.decode_varint(f1[0], 0)?[0] == 42, "field 1 varint")
+  assert(f2[0].to_string()? == "vitro", "field 2 string")
+  let gf = proto.grpc_frame(msg)
+  assert(proto.grpc_unframe(gf)?.to_hex() == msg.to_hex(), "grpc frame roundtrip")
+  let ws = proto.ws_encode_frame(1, Bytes::from_string("ws-hi"), true)
+  let ws_dec = proto.ws_decode_frame(ws)?
+  assert(ws_dec["fin"] == Some("true") && ws_dec["opcode"] == Some("1") && ws_dec["payload_text"] == Some("ws-hi"), "ws frame")
+
+  // Compress (LZ4 + CRC32)
+  let raw = Bytes::from_string("hello-vitro-hello-vitro-hello-vitro-hello-vitro-hello-vitro!")
+  let z = compress.lz4_compress(raw)
+  let uz = compress.lz4_decompress(z, 1024)?
+  assert(uz.to_string()? == raw.to_string()?, "lz4 roundtrip")
+  let bomb = match compress.lz4_decompress(z, 8) {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(bomb, "lz4 max_size guard")
+  assert(compress.crc32(Bytes::from_string("123456789")) == 3421780262, "crc32 vector")
+
+  // Linear-time Thompson NFA regex (including pathological a?^28 a^28)
+  assert(regex.is_match("^v[0-9]+\\.[a-z]+$", "v2.alpha")?, "regex match")
+  assert(!regex.is_match("^(foo|bar)+$", "baz")?, "regex non-match")
+  assert(regex.find("\\d+", "port=8080,id=9")? == Some("8080"), "regex find")
+  assert(regex.find_all("\\w+", "a-b_1 c")? == ["a", "b_1", "c"], "regex find_all")
+  assert(regex.replace_all("[0-9]+", "v1-v22", "X")? == "vX-vX", "regex replace_all")
+  let patho_pat = "a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?a?aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  let patho_txt = "aaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  assert(regex.is_match(patho_pat, patho_txt)?, "thompson nfa pathological linear time")
+
+  // Time RFC 3339
+  let iso = time.format_rfc3339(1700000000123)
+  assert(iso == "2023-11-14T22:13:20.123Z", "format_rfc3339 ms")
+  assert(time.parse_rfc3339(iso)? == 1700000000123, "parse_rfc3339 ms")
+  assert(time.format_rfc3339(0) == "1970-01-01T00:00:00Z", "epoch zero")
+  assert(time.add_ms(1000, 250) == 1250 && time.diff_ms(1250, 1000) == 250, "time math")
+
+  // OTel
+  let sp = otel.span_start("gateway.handle", Map::new().set("route", "/grpc"))
+  otel.metric_inc("req.count", 1, Map::new().set("code", "200"))
+  otel.metric_gauge("mem.mb", 42.5, Map::new())
+  otel.span_end(sp, "OK")
+  let otel_json = otel.export_json()
+  assert(otel_json.contains("gateway.handle") && otel_json.contains("req.count"), "otel json")
+
+  // TLS invalid port fails cleanly
+  let tls_bad = match tls.connect("127.0.0.1", 0, "") {
+    Ok(_) => false,
+    Err(_) => true,
+  }
+  assert(tls_bad, "tls invalid port fails")
+
+  io.println("stdlib-ok")
+  Ok(())
+}
+
+test "mock tls and otel skipped cleanly in AOT" {
+  mock tls {
+    fn connect(host: String, port: Int, ca_cert_path: String) -> Result<Int, String> { Ok(1) }
+  }
+  mock otel {
+    fn span_start(name: String, attrs: Map<String, String>) -> Int { 7 }
+  }
+  assert(true, "ok")
+}
+"#;
+        let out = compile_and_run(src, "cloud_stdlib");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "stdlib-ok");
+    }
+
+    #[test]
+    fn builds_and_caches_prelude_rlib_across_distinct_programs() {
+        let root_dir = unique_test_path("prelude_cache_proj");
+        let src_dir = root_dir.join("src");
+        fs::create_dir_all(&src_dir).expect("create src_dir");
+        let _dir_guard = TempDirGuard {
+            path: root_dir.clone(),
+        };
+
+        fs::write(
+            root_dir.join("vitro.toml"),
+            "[package]\nname = \"prelude_bench\"\nversion = \"0.1.0\"\n",
+        )
+        .expect("write vitro.toml");
+
+        fs::write(
+            src_dir.join("main.vt"),
+            r#"module main
+
+fn main() -> Unit effects [io.write] {
+  let b = ByteBuf::new()
+  b.write_string("first")
+  io.println(crypto.hmac_sha256_hex(Bytes::from_string("k"), b.freeze()))
+}
+"#,
+        )
+        .expect("write main.vt 1");
+
+        let prog1 = vitro_check::load_program(&root_dir).expect("load prog1");
+        assert!(vitro_check::check_program(&prog1).is_ok());
+        let bin1 = root_dir.join("target/bin1");
+        let t1 = std::time::Instant::now();
+        let rep1 = build_program_binary(&prog1, &bin1).expect("build prog1");
+        let cold_elapsed = t1.elapsed();
+        assert!(!rep1.cached);
+        assert!(!rep1.prelude_cached, "first build must compile prelude rlib");
+
+        // Now build a completely different source file under the same target/vitro-native root
+        fs::write(
+            src_dir.join("main.vt"),
+            r#"module main
+
+fn main() -> Unit effects [io.write] {
+  io.println(time.format_rfc3339(1700000000000))
+}
+"#,
+        )
+        .expect("write main.vt 2");
+
+        let prog2 = vitro_check::load_program(&root_dir).expect("load prog2");
+        assert!(vitro_check::check_program(&prog2).is_ok());
+        let bin2 = root_dir.join("target/bin2");
+        let t2 = std::time::Instant::now();
+        let rep2 = build_program_binary(&prog2, &bin2).expect("build prog2");
+        let warm_prelude_elapsed = t2.elapsed();
+        assert!(!rep2.cached, "different source file must rebuild user binary");
+        assert!(
+            rep2.prelude_cached,
+            "different source file must reuse precompiled libvitro_prelude.rlib"
+        );
+
+        let out2 = Command::new(&bin2).output().expect("run bin2");
+        assert!(out2.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).trim(),
+            "2023-11-14T22:13:20Z"
+        );
+        eprintln!(
+            "prelude cold build: {:?}, warm prelude rebuild (different source): {:?}",
+            cold_elapsed, warm_prelude_elapsed
+        );
+    }
+
+    #[test]
+    fn compiles_and_runs_ffi_call_c_bytes_with_real_shared_lib() {
+        let tmp_dir = unique_test_path("ffi_c_bytes");
+        fs::create_dir_all(&tmp_dir).expect("create tmp_dir");
+        let _dir_guard = TempDirGuard {
+            path: tmp_dir.clone(),
+        };
+
+        let c_src = tmp_dir.join("xor_plugin.c");
+        #[cfg(target_os = "macos")]
+        let so_path = tmp_dir.join("libxor_plugin.dylib");
+        #[cfg(not(target_os = "macos"))]
+        let so_path = tmp_dir.join("libxor_plugin.so");
+
+        fs::write(
+            &c_src,
+            r#"#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+ssize_t vt_xor(const uint8_t* inp, size_t in_len, uint8_t* out, size_t out_cap) {
+    if (in_len > out_cap) return -1;
+    for (size_t i = 0; i < in_len; ++i) {
+        out[i] = inp[i] ^ 0x5A;
+    }
+    return (ssize_t)in_len;
+}
+"#,
+        )
+        .expect("write C plugin");
+
+        let cc_out = Command::new("cc")
+            .arg("-shared")
+            .arg("-fPIC")
+            .arg(&c_src)
+            .arg("-o")
+            .arg(&so_path)
+            .output();
+
+        let Ok(cc_res) = cc_out else {
+            return;
+        };
+        if !cc_res.status.success() {
+            return;
+        }
+
+        let so_lit = so_path.display();
+        let src = format!(
+            r#"
+module demo::ffi_bytes
+
+fn main() -> Result<Unit, String> effects [ffi.unsafe, io.write] {{
+  let inp = Bytes::from_string("ABC")
+  let res = ffi.call_c_bytes("{so_lit}", "vt_xor", inp, 64)?
+  let back = ffi.call_c_bytes("{so_lit}", "vt_xor", res, 64)?
+  assert(back.to_string()? == "ABC", "double xor roundtrip")
+  io.println(res.to_hex() + "|" + back.to_string()?)
+  Ok(())
+}}
+"#
+        );
+        let out = compile_and_run(&src, "ffi_bytes");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "1b1819|ABC"
         );
     }
 }

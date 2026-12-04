@@ -1,0 +1,722 @@
+[
+  {
+    "id": "grpo_v2_001",
+    "category": "grpo_hard_systems",
+    "title": "Signed Compressed Audit Batch Serializer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::audit_batch` combining `ByteBuf`, `compress.lz4_compress`/`lz4_decompress`/`crc32`, and `crypto.hmac_sha256`/`constant_time_eq` to encode tagged batches of JSON audit records into verified binary envelopes (`VAB1` + u32_be crc + mac + sealed LZ4 bytes). Enforce `requires`/`ensures` contracts and include >= 2 deterministic `test` blocks covering roundtrip verification and MAC tampering rejection."
+  },
+  {
+    "id": "grpo_v2_002",
+    "category": "grpo_hard_systems",
+    "title": "JWT + Regex Path + OTel Edge Authorizer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::edge_authz` combining `crypto.jwt_sign_hs256`/`jwt_verify_hs256`, `json.get_str`, `regex.is_match`, `otel.span_start`/`span_end`/`metric_inc` (`effects [obs.trace]`), and an exhaustive `enum AuthDecision` (`Grant`, `Forbidden`, `InvalidToken`). Include `mock otel` and >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_003",
+    "category": "grpo_hard_systems",
+    "title": "Protobuf + Time SLA Event Dispatcher",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sla_pb_router` combining `proto.encode_field_varint`/`encode_field_string`/`encode_field_bytes`/`decode_fields`, `time.parse_rfc3339`/`diff_ms`/`format_rfc3339`, and `requires`/`ensures` contracts to serialize deadline events and reject expired payloads. Include >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_004",
+    "category": "grpo_hard_systems",
+    "title": "CancelToken + RwCell + AtomicInt Worker Supervisor",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::task_supervisor` combining `CancelToken::new()` (`.child()`, `.cancel()`, `.is_cancelled()`), `RwCell<Map<String, String>>` (`.update`), `AtomicInt`, `Channel::new()` (`.recv_timeout`), and `task.spawn` (`effects [task.spawn]`) to coordinate graceful worker shutdown and status snapshots. Include >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_005",
+    "category": "grpo_hard_systems",
+    "title": "Mocked Durable FS WAL + Bitmask Flags + OTel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::journal_sync` combining `bits.{or, and, put_u32_be, u32_be}`, `compress.crc32`, `fs.append_bytes`/`fs.sync`/`fs.read_range` (`effects [fs.write, fs.read]`), and `otel.metric_inc` (`effects [obs.trace]`). Provide `mock fs` and `mock otel` and >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_006",
+    "category": "grpo_hard_systems",
+    "title": "SQLite + HTTP + Crypto Signed Webhook Outbox",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::signed_outbox` reading pending outbox rows via `sqlite.query_params` (`effects [db.read]`), signing payloads with `crypto.hmac_sha256_hex`, delivering via `http.post` (`effects [net.http]`), and marking sent via `sqlite.exec_params` (`effects [db.write]`). Provide `mock sqlite`, `mock http`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_007",
+    "category": "grpo_hard_systems",
+    "title": "Mocked TLS + AEAD + WebSocket Tunnel Client",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tls_ws_tunnel` combining `crypto.aead_encrypt`/`aead_decrypt`, `proto.ws_encode_frame`/`ws_decode_frame`, and `tls.connect`/`write`/`read`/`close` (`effects [net.tcp]`). Provide `mock tls` and >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_008",
+    "category": "grpo_hard_systems",
+    "title": "Mocked FFI Transform + Regex Scrubber + Trait Pipeline",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ffi_filter_chain` combining a `trait FilterStage` with `ffi.call_c_bytes` (`effects [ffi.unsafe]`), `regex.replace_all`, and `requires`/`ensures` contracts on buffer sizes. Provide `mock ffi` and >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_009",
+    "category": "grpo_hard_systems",
+    "title": "Async Multiplexed Upstream Quorum Fetcher",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::quorum_fetch` using `async_io.select_index`, `async_io.with_timeout`, `async_io.http_get`, and `async_io.block_on` (`effects [async.io]`) with `json.get_int` quorum consensus checks and exhaustive `match`. Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_010",
+    "category": "grpo_hard_systems",
+    "title": "Signal-Aware Daemon Config Reload & PID Guard",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::daemon_reloader` combining `sys.pid()` (`effects [sys.info]`), `sys.install_signal_trap`/`signal_triggered` (`effects [sys.signal]`), `fs.read_text` (`effects [fs.read]`), `RwCell`, and `json.parse_object`. Provide `mock sys` and `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_011",
+    "category": "grpo_hard_systems",
+    "title": "Hex Frame + Varint + CRC32 Telemetry Decoder",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::hex_telemetry` converting hex frames with `Bytes::from_hex`, decoding headers with `proto.decode_varint`, checking `compress.crc32`, and returning an exhaustive `enum DecodeOutcome` (`OkPacket`, `BadHex`, `BadChecksum`, `Truncated`). Include `requires`/`ensures` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_012",
+    "category": "grpo_hard_systems",
+    "title": "Multi-Tenant Encrypted Rate Quota Store",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sealed_quota` storing signed per-tenant quotas inside `RwCell<Map<String, Bytes>>`, using `crypto.base64url_encode`/`base64url_decode`, `crypto.hmac_sha256`, and `sys_clock.now_ms()` (`effects [clock.now]`). Provide `mock sys_clock` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_013",
+    "category": "grpo_hard_systems",
+    "title": "gRPC Streaming Ack + OTel Tracer (Mocked TCP)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::grpc_ack_pipe` wrapping `proto.grpc_frame`/`grpc_unframe`, `tcp.accept_async`/`read_async`/`write_async`/`close` (`effects [net.tcp, async.io]`), and `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock tcp` and `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_014",
+    "category": "grpo_hard_systems",
+    "title": "Dynamic Trait Routing Table with Regex & Contracts",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::dyn_route_table` defining an object-safe `trait RouteRule` (`List<dyn RouteRule>`) combined with `regex.is_match` matching, priority sorting or selection, and `requires`/`ensures` contracts. Include >= 2 deterministic `test` blocks."
+  },
+  {
+    "id": "grpo_v2_015",
+    "category": "grpo_hard_systems",
+    "title": "Binary Cache Snapshot with Random Salt & AEAD",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::snap_cipher` generating 12-byte nonces with `crypto.random_bytes(12)` (`effects [sys.random]`), compressing payloads with `compress.lz4_compress`, encrypting with `crypto.aead_encrypt`, and encoding `VSNP` binary headers with `ByteBuf`. Provide `mock crypto` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_016",
+    "category": "grpo_hard_systems",
+    "title": "Time-Windowed Log Anomaly Counter",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::log_window_agg` parsing RFC 3339 prefixes via `regex.find` + `time.parse_rfc3339`, bucketing error counts per 60s window via `time.diff_ms`, and updating `RwCell<Map<Int, Int>>` + `AtomicInt`. Include `requires`/`ensures` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_017",
+    "category": "grpo_hard_systems",
+    "title": "CAS Lease Engine with SQLite Fallback (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::hybrid_lease` guarding local contention with `AtomicInt.compare_exchange`, persisting lease ownership in SQLite (`effects [db.write, db.read]`), and recording lock duration with `sys_clock.now_ms()` (`effects [clock.now]`). Provide `mock sqlite`, `mock sys_clock`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_018",
+    "category": "grpo_hard_systems",
+    "title": "WebSocket Control FSM with HMAC Handshake",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ws_ctrl_fsm` modeling connection states (`Connecting`, `Authenticated`, `Streaming`, `Closing`, `Closed`), verifying HMAC challenge responses via `crypto.hmac_sha256` + `crypto.constant_time_eq`, and encoding/decoding frames via `proto.ws_encode_frame`/`ws_decode_frame`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_019",
+    "category": "grpo_hard_systems",
+    "title": "Plugin Subprocess Healthcheck with Signal & OTel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::plugin_watchdog` calling `ffi.exec_plugin` (`effects [ffi.unsafe]`), checking `sys.signal_triggered` (`effects [sys.signal]`), and reporting latency/failures to `otel.metric_gauge`/`metric_inc` (`effects [obs.trace]`). Provide `mock ffi`, `mock sys`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_020",
+    "category": "grpo_hard_systems",
+    "title": "Unix Socket + ByteBuf Admin Wire Protocol",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::uds_admin` encoding admin commands (`Status`, `Reload`, `Drain`) with `ByteBuf.write_u8`/`write_u32_be`/`write_bytes` and dispatching via `tcp.connect_unix`/`write`/`read`/`close` (`effects [net.tcp]`). Provide `mock tcp` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_021",
+    "category": "grpo_hard_systems",
+    "title": "Dual-Hash Merkle Leaf Digest Builder",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::merkle_leaf` building canonical binary leaf packets (`ByteBuf`), hashing via `hash.sha256` + `crypto.hmac_sha256_hex`, and attaching `compress.crc32` trailers with `requires`/`ensures` contracts. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_022",
+    "category": "grpo_hard_systems",
+    "title": "Async Timeout + Circuit Breaker Guard",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::async_breaker` pairing `RwCell<Int>` failure counts with `async_io.with_timeout(async_io.http_post(...), ms)` (`effects [async.io]`) and transitioning cleanly between `Closed`/`Open` states. Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_023",
+    "category": "grpo_hard_systems",
+    "title": "Encrypted FS Snapshot Compactor (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::enc_compactor` reading chunks via `fs.read_range` (`effects [fs.read]`), compressing with `compress.lz4_compress`, encrypting with `crypto.aead_encrypt`, and writing/syncing via `fs.write_bytes`/`fs.sync` (`effects [fs.write]`). Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_024",
+    "category": "grpo_hard_systems",
+    "title": "Deterministic Contract-Verified Token Bucket Codec",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::bucket_wire` storing token-bucket state into compact 16-byte `Bytes` (`ByteBuf.write_u32_be` + `bits.u32_be` + `compress.crc32`) and applying refill/consume transitions guarded by `requires`/`ensures` invariants. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_025",
+    "category": "grpo_hard_systems",
+    "title": "Parallel Regex Scanner across Log Batches",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::par_log_scan` scanning log chunks across worker threads via `task.parallel_map` (`effects [task.spawn]`), counting severity matches with `regex.find_all` and `AtomicInt`, and redacting secrets via `regex.replace_all`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_026",
+    "category": "grpo_hard_systems",
+    "title": "mTLS + JWT Upstream Gateway Forwarder (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::mtls_forwarder` minting short-lived tokens with `crypto.jwt_sign_hs256`, connecting via `tls.connect_mtls` (`effects [net.tcp]`), sending framed requests, and recording spans with `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock tls`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_027",
+    "category": "grpo_hard_systems",
+    "title": "Protobuf + Base64URL URL-Safe RPC Query Token",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::rpc_query_tok` packing structured search filters with `proto.encode_field_string`/`encode_field_varint`, signing with `crypto.hmac_sha256`, encoding URL tokens with `crypto.base64url_encode`, and verifying roundtrip decoding. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_028",
+    "category": "grpo_hard_systems",
+    "title": "Bounded Memory Ring with Channel Backpressure",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ring_backpressure` combining `Channel::new()` (`.send`, `.try_recv`, `.recv_timeout`), `AtomicInt` dropped-counter, and `CancelToken` (`effects [task.spawn]`) to implement a non-blocking producer/consumer telemetry buffer. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_029",
+    "category": "grpo_hard_systems",
+    "title": "Associated-Type Codec Trait + LZ4/Raw Implementations",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::codec_traits` defining a `trait WireCodec { type Output; fn encode_msg(self, data: Bytes) -> Self::Output; }` implemented for `RawCodec` and `Lz4CrcCodec` (`compress.lz4_compress` + `compress.crc32`), plus generic helper functions with `<C: WireCodec>` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_030",
+    "category": "grpo_hard_systems",
+    "title": "RFC 3339 Key Expiry Vault with Key Rotation",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::expiry_vault` encrypting credentials with `crypto.aead_encrypt`, embedding RFC 3339 expiry timestamps (`time.format_rfc3339`/`parse_rfc3339`), rejecting expired reads via `sys_clock.now_ms()` (`effects [clock.now]`), and supporting key epochs. Provide `mock sys_clock` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_031",
+    "category": "grpo_hard_systems",
+    "title": "RESP2 Subset Command Dispatcher + RwCell KV",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::resp_kv_engine` parsing RESP2 commands from `Bytes` (`.find`, `.slice`, `.to_string`), updating `RwCell<Map<String, String>>` with `SET`/`GET`/`DEL`, incrementing `AtomicInt` hit counters, and encoding replies via `ByteBuf`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_032",
+    "category": "grpo_hard_systems",
+    "title": "C ABI Compression Hook + Audit Log (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::c_hook_audit` delegating transform calls to `ffi.call_c_bytes` (`effects [ffi.unsafe]`), verifying SHA-256 digests (`hash.sha256`), and writing audit entries via `sqlite.exec_params` (`effects [db.write]`). Provide `mock ffi`, `mock sqlite`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_033",
+    "category": "grpo_hard_systems",
+    "title": "Hedged Async DB-or-HTTP Config Resolver",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::hedged_cfg` racing two `async_io.http_get` mirrors via `async_io.select_index` + `async_io.with_timeout` (`effects [async.io]`), caching winner payloads in `RwCell<Map<String, String>>`, and validating JSON keys with `json.get_str`. Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_034",
+    "category": "grpo_hard_systems",
+    "title": "Signal Trap + FS Append Checkpointer (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sig_checkpoint` installing `SIGUSR1` via `sys.install_signal_trap` (`effects [sys.signal]`), formatting checkpoint records with `time.format_rfc3339`, and flushing binary bytes via `fs.append_bytes` + `fs.sync` (`effects [fs.write]`). Provide `mock sys`, `mock fs`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_035",
+    "category": "grpo_hard_systems",
+    "title": "Bitpacked Permission Policy + JWT Verifier",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::bit_acl_jwt` packing permission bits (`bits.or`, `bits.and`, `bits.shl`) inside `crypto.jwt_sign_hs256` JSON claims, verifying via `crypto.jwt_verify_hs256`, and enforcing read/write/admin bitmasks with `requires`/`ensures`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_036",
+    "category": "grpo_hard_systems",
+    "title": "WebSocket + LZ4 + CRC32 Compressed Frame Codec",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ws_lz4_codec` compressing outgoing payloads via `compress.lz4_compress`, wrapping CRC32 headers (`ByteBuf.write_u32_be`), framing via `proto.ws_encode_frame`/`ws_decode_frame`, and verifying decompression limits. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_037",
+    "category": "grpo_hard_systems",
+    "title": "Multi-Shard Reconciler FSM with Contracts",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::shard_reconcile` modeling shard placement states (`Unassigned`, `Syncing`, `Ready`, `Draining`, `Evicted`), computing transition plans with `requires`/`ensures` contracts and exhaustive `match`, and recording metrics via `otel.metric_inc` (`effects [obs.trace]`). Provide `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_038",
+    "category": "grpo_hard_systems",
+    "title": "Custom Capability Audit Sink + Bytes Digest",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::cap_digest_sink` declaring custom `capability sink` (`effects [log.write]`), framing event records with `ByteBuf` + `hash.sha256` + `compress.crc32`, validating contracts, and testing with top-level `mock sink` across >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_039",
+    "category": "grpo_hard_systems",
+    "title": "Regex Header Parser + Canonical HMAC Signer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sigv4_mini` validating request headers with `regex.is_match` / `regex.find_all`, canonicalizing sorted key=val lines, and signing/verifying with `crypto.hmac_sha256_hex` + `crypto.constant_time_eq`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_040",
+    "category": "grpo_hard_systems",
+    "title": "Async TCP Batch Collector with CancelToken (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tcp_batch_srv` reading framed chunks via `tcp.accept_async`/`read_async`/`write_async`/`close` (`effects [net.tcp, async.io]`), honoring `CancelToken.is_cancelled()`, and checking `bits.u32_be` lengths. Provide `mock tcp` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_041",
+    "category": "grpo_hard_systems",
+    "title": "SQLite Encrypted KV Secrets Store (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sqlite_secrets` sealing secret values with `crypto.aead_encrypt` (`Bytes`) + `crypto.base64_encode`, storing/fetching via `sqlite.exec_params`/`query_params` (`effects [db.write, db.read]`), and verifying AAD tenant isolation. Provide `mock sqlite` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_042",
+    "category": "grpo_hard_systems",
+    "title": "Varint Delta-Encoded Time Series Compressor",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ts_delta_codec` delta-encoding monotonic timestamp lists (`requires` non-decreasing invariants), packing varints via `proto.encode_varint`/`decode_varint`, wrapping `compress.crc32`, and roundtrip decoding. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_043",
+    "category": "grpo_hard_systems",
+    "title": "Channel Worker Fanout with OTel Latency Gauges",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::otel_worker_fan` dispatching tasks across `task.spawn` (`effects [task.spawn]`) over `Channel::new()`, recording `otel.span_start`/`span_end`/`metric_gauge` (`effects [obs.trace]`), and aggregating via `AtomicInt`. Provide `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_044",
+    "category": "grpo_hard_systems",
+    "title": "Mocked Plugin Binary Validator + Sandbox FSM",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::plugin_gate` checking plugin paths with `regex.is_match`, enforcing timeout contracts, executing `ffi.exec_plugin` (`effects [ffi.unsafe]`), and checking `compress.crc32` output integrity. Provide `mock ffi` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_045",
+    "category": "grpo_hard_systems",
+    "title": "Base64 + AEAD + RFC 3339 Password Reset Token",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::reset_token` generating nonces via `crypto.random_bytes(12)` (`effects [sys.random]`), formatting expiry with `time.add_ms`/`format_rfc3339`, sealing with `crypto.aead_encrypt`, and validating expiration via `sys_clock.now_ms()` (`effects [clock.now]`). Provide `mock crypto`, `mock sys_clock`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_046",
+    "category": "grpo_hard_systems",
+    "title": "Binary Index Header + FS Range Lookup (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::idx_range_seek` validating a `VIDX` header via `fs.read_range` (`effects [fs.read]`), decoding offsets via `bits.u32_be`, and loading value slices cleanly. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_047",
+    "category": "grpo_hard_systems",
+    "title": "gRPC Healthcheck Probe + TLS Dialer (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::grpc_tls_probe` encoding a gRPC health check via `proto.encode_field_string`/`grpc_frame`, sending over `tls.connect`/`write`/`read`/`close` (`effects [net.tcp]`), and decoding response status. Provide `mock tls` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_048",
+    "category": "grpo_hard_systems",
+    "title": "Regex Template Substitutor with Contracts",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tmpl_sub` scanning `{{var}}` placeholders via `regex.find_all`, substituting from a CoW `Map<String, String>` via `regex.replace_all`, and verifying no unresolved placeholders remain using `regex.is_match`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_049",
+    "category": "grpo_hard_systems",
+    "title": "Multi-Stage Byte Pipeline using ByteBuf & Bits",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::net_encap` encapsulating L2/L3-style metadata headers with `bits.or`/`shl`/`put_u32_be`/`u32_be`, framing payloads via `ByteBuf`, and stripping headers cleanly with bounds validation. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_050",
+    "category": "grpo_hard_systems",
+    "title": "Lock-Free CAS Sequence Allocator & Batch Flusher",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::seq_allocator` reserving contiguous sequence ID blocks via `AtomicInt.compare_exchange`, tagging Protobuf records (`proto.encode_field_varint`), and writing to `fs.append_bytes`/`fs.sync` (`effects [fs.write]`). Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_051",
+    "category": "grpo_hard_systems",
+    "title": "JSON Schema-Lite Validator + Regex + Contracts",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::cfg_lint` parsing JSON via `json.parse_object`/`get_str`/`get_int`, validating host/port patterns via `regex.is_match`, enforcing integer bounds, and returning exhaustive `enum ValidationResult`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_052",
+    "category": "grpo_hard_systems",
+    "title": "OTel + SQLite + HTTP Saga Coordinator (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::saga_traced` persisting saga steps in SQLite (`effects [db.write]`), calling downstream webhook (`effects [net.http]`), and wrapping each phase in `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock sqlite`, `mock http`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_053",
+    "category": "grpo_hard_systems",
+    "title": "Cancelable Async Retry Backoff Executor",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::async_retry_cancel` polling `CancelToken.is_cancelled()`, bounding retries (`requires max_attempts >= 1 && max_attempts <= 5`), sleeping with `async_io.sleep_ms`, and guarding calls with `async_io.with_timeout` (`effects [async.io]`). Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_054",
+    "category": "grpo_hard_systems",
+    "title": "Encrypted Cache Entry Codec + CoW Eviction",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::enc_cow_cache` storing bounded encrypted cache blobs (`crypto.aead_encrypt`/`aead_decrypt`) inside a CoW `Map<String, Bytes>` + FIFO `List<String>` key list with `requires`/`ensures` size invariants. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_055",
+    "category": "grpo_hard_systems",
+    "title": "C FFI Signature + Base64 Envelope Checker (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ffi_sig_gate` decoding incoming `crypto.base64_decode` blobs, passing them through `ffi.call_c_bytes` (`effects [ffi.unsafe]`), and verifying `crypto.hmac_sha256` + `constant_time_eq`. Provide `mock ffi` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_056",
+    "category": "grpo_hard_systems",
+    "title": "Compressed Binary KV Dump Exporter/Importer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::kv_snapshot_bin` serializing ordered KV entries with `ByteBuf`, compressing via `compress.lz4_compress`, tagging with `compress.crc32`, and restoring into a CoW `Map<String, String>` after CRC/decompression checks. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_057",
+    "category": "grpo_hard_systems",
+    "title": "Bitmask Circuit Telemetry & RwCell Health Map",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::node_health_map` packing node status flags (`bits.or`, `bits.and`), maintaining cluster state inside `RwCell<Map<String, Int>>`, and exporting healthy node ratios via `otel.metric_gauge` (`effects [obs.trace]`). Provide `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_058",
+    "category": "grpo_hard_systems",
+    "title": "TCP Framed Heartbeat Responder (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tcp_keepalive` decoding `PING`/`DATA` frames via `bits.u32_be` + `Bytes.slice`, replying over `tcp.write`/`tcp.read` (`effects [net.tcp]`), and tracking heartbeats via `AtomicInt`. Provide `mock tcp` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_059",
+    "category": "grpo_hard_systems",
+    "title": "RFC 3339 Lease Renewal + SQLite + Clock (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::rfc_lease_mgr` issuing leases formatted with `time.add_ms` + `time.format_rfc3339`, persisting in `sqlite.exec_params` (`effects [db.write, db.read]`), and validating TTL via `sys_clock.now_ms()` (`effects [clock.now]`). Provide `mock sqlite`, `mock sys_clock`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_060",
+    "category": "grpo_hard_systems",
+    "title": "Trait-Based Plugin Pipeline with Dynamic Dispatch",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::dyn_pipeline` defining an object-safe `trait PacketHook` operating on `Bytes`, composing `List<dyn PacketHook>` hooks (redaction, CRC check, prefix tag), and validating via >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_061",
+    "category": "grpo_hard_systems",
+    "title": "HMAC-Signed Protobuf Command Bus",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::signed_cmd_bus` packing `(seq, action, payload)` with `proto.encode_field_varint`/`encode_field_string`/`encode_field_bytes`, signing with `crypto.hmac_sha256`, verifying with `crypto.constant_time_eq`, and rejecting replay/tampering. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_062",
+    "category": "grpo_hard_systems",
+    "title": "Async Race Telemetry + OTel Span Logger",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::race_telemetry` racing two async collectors via `async_io.race` (`effects [async.io]`), emitting `otel.span_start`/`span_end` (`effects [obs.trace]`), and returning structured results. Provide `mock async_io`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_063",
+    "category": "grpo_hard_systems",
+    "title": "FS Atomic Swap + Backup Verifier (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::fs_safe_rotate` checking `fs.exists` (`effects [fs.read]`), writing compressed snapshots via `compress.lz4_compress` + `fs.write_bytes`/`fs.sync` (`effects [fs.write]`), and reading back CRC headers via `fs.read_range`. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_064",
+    "category": "grpo_hard_systems",
+    "title": "Sys Signal + Channel Shutdown Coordinator",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::signal_drain_ctl` checking `sys.pid()` (`effects [sys.info]`) and `sys.signal_triggered` (`effects [sys.signal]`), triggering `CancelToken.cancel()`, and draining `Channel::new().recv_timeout(100)` (`effects [task.spawn]`). Provide `mock sys` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_065",
+    "category": "grpo_hard_systems",
+    "title": "Zero-Copy RESP2 Bulk Splitter & Command Validator",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::resp_bulk_val` parsing bulk commands with `Bytes.find`/`slice`, verifying command names against `regex.is_match`, and enforcing length contracts (`requires`/`ensures`). Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_066",
+    "category": "grpo_hard_systems",
+    "title": "JWT + Base64URL Tenant Impersonation Guard",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::impersonation_guard` issuing scoped delegate tokens (`crypto.jwt_sign_hs256`), decoding actor/subject claims (`json.get_str`), and blocking privilege escalation via exhaustive `enum RoleTier` matching. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_067",
+    "category": "grpo_hard_systems",
+    "title": "Mocked C Bitwise Hasher + Fallback Pure Path",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ffi_hash_router` routing payloads to `ffi.call_c` (`effects [ffi.unsafe]`) when flagged native, or pure `compress.crc32` otherwise, and verifying invariants in >= 2 `test` blocks with `mock ffi`."
+  },
+  {
+    "id": "grpo_v2_068",
+    "category": "grpo_hard_systems",
+    "title": "Async Parallel Batch Uploader with HTTP Mock",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::batch_http_upload` packing payloads with `compress.lz4_compress` + `crypto.base64_encode`, dispatching concurrently with `async_io.join_all` + `async_io.http_post` (`effects [async.io]`), and tallying success counts. Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_069",
+    "category": "grpo_hard_systems",
+    "title": "SQLite Migration Runner with Checksum & OTel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sql_migrator` hashing migration SQL via `hash.sha256`, verifying version order in `sqlite.query_params`/`exec_params` (`effects [db.read, db.write]`), and wrapping steps in `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock sqlite`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_070",
+    "category": "grpo_hard_systems",
+    "title": "WebSocket + JSON Event Multiplexer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ws_json_mux` decoding WebSocket text frames (`proto.ws_decode_frame`), parsing JSON type discriminators (`json.get_str`), routing through exhaustive `match` handlers, and encoding masked/unmasked ack frames. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_071",
+    "category": "grpo_hard_systems",
+    "title": "Fixed Header + AEAD + Hex Wire Verifier",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::hex_aead_wire` decoding hex wire packets (`Bytes::from_hex`), slicing fixed 12B nonces and tags, decrypting via `crypto.aead_decrypt`, and re-encoding confirmations cleanly. Include `requires`/`ensures` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_072",
+    "category": "grpo_hard_systems",
+    "title": "RwCell Dynamic Route Weights & Atomic Counter",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::canary_weights` storing canary route weights in `RwCell<Map<String, Int>>`, atomically validating total weight sums == 100 on update, and tracking dispatched requests via `AtomicInt`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_073",
+    "category": "grpo_hard_systems",
+    "title": "gRPC Metadata + Regex Tenant Header Filter",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::grpc_meta_filter` decoding gRPC protobuf frames (`proto.grpc_unframe`, `proto.decode_fields`), checking tenant slugs with `regex.is_match`, and verifying HMAC signatures (`crypto.hmac_sha256_hex`). Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_074",
+    "category": "grpo_hard_systems",
+    "title": "Durable WAL Segment Recovery & CRC Audit (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::wal_recovery` reading WAL frames from `fs.read_bytes` (`effects [fs.read]`), verifying `bits.u32_be` lengths and `compress.crc32` checksums, and separating valid vs corrupt tail entries. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_075",
+    "category": "grpo_hard_systems",
+    "title": "TLS Session Pool Descriptor + Health Probe (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tls_pool_probe` establishing `tls.connect` / `tls.connect_mtls` (`effects [net.tcp]`), exchanging ping bytes via `tls.write`/`tls.read`/`tls.close`, and tracking pool health in `RwCell<Map<String, Bool>>`. Provide `mock tls` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_076",
+    "category": "grpo_hard_systems",
+    "title": "RFC 3339 Sliding-Window Quota Enforcer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::rfc_rate_guard` tracking RFC 3339 event strings, parsing via `time.parse_rfc3339` and pruning stale entries older than `window_ms` via `time.diff_ms`, returning `Allow`/`Throttle` decisions with contracts. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_077",
+    "category": "grpo_hard_systems",
+    "title": "OTel + Crypto Random Trace-ID Generator (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::trace_id_gen` generating 16-byte trace IDs via `crypto.random_bytes(16)` (`effects [sys.random]`), hex-encoding `.to_hex()`, and starting spans via `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock crypto`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_078",
+    "category": "grpo_hard_systems",
+    "title": "Plugin Exec + Time SLA Timeout Guard (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::plugin_sla` calling `ffi.exec_plugin` (`effects [ffi.unsafe]`), measuring duration via `sys_clock.now_ms()` (`effects [clock.now]`) + `time.diff_ms`, and emitting warnings via `log.warn` (`effects [log.write]`). Provide `mock ffi`, `mock sys_clock`, `mock log`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_079",
+    "category": "grpo_hard_systems",
+    "title": "Compact Binary Ledger Block with Contracts",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::bin_ledger` encoding double-entry transfers (`from_id`, `to_id`, `cents > 0`) via `ByteBuf.write_u32_be` + `hash.sha256`, enforcing `requires`/`ensures` invariants, and parsing blocks via `bits.u32_be`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_080",
+    "category": "grpo_hard_systems",
+    "title": "TCP Async Client + Timeout Wrapper (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tcp_timeout_rpc` combining `tcp.connect` / `tcp.write_async` / `tcp.read_async` / `tcp.close` (`effects [net.tcp, async.io]`) with `async_io.with_timeout` to bound RPC calls cleanly. Provide `mock tcp`, `mock async_io`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_081",
+    "category": "grpo_hard_systems",
+    "title": "Regex Redacted JSON Audit Formatter",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::safe_json_audit` scrubbing secrets via `regex.replace_all`, attaching `time.format_rfc3339` timestamps, computing `hash.sha256` fingerprints, and encoding via `json.encode_pretty`. Include `requires`/`ensures` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_082",
+    "category": "grpo_hard_systems",
+    "title": "Channel Select-Like Poll Multiplexer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::chan_mux_poll` polling high-priority and low-priority `Channel<String>` queues with `.try_recv()` and `.recv_timeout(20)`, prioritizing high-priority work across worker threads (`task.spawn`, `effects [task.spawn]`). Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_083",
+    "category": "grpo_hard_systems",
+    "title": "Encrypted Config Drop-In Loader (Mocked FS)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::enc_cfg_loader` checking `fs.exists`, reading sealed config bytes via `fs.read_bytes` (`effects [fs.read]`), decrypting via `crypto.aead_decrypt`, and parsing fields via `json.parse_object`. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_084",
+    "category": "grpo_hard_systems",
+    "title": "gRPC + LZ4 + AEAD Zero-Trust Payload Pipe",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::zero_trust_pipe` chaining `proto.encode_field_string`, `compress.lz4_compress`, `crypto.aead_encrypt`, and `proto.grpc_frame` on send, and full verified inverse unpacking on receive. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_085",
+    "category": "grpo_hard_systems",
+    "title": "Parallel Contract-Verified Chunk Checksummer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::par_crc_verify` splitting a `Bytes` blob into chunks, verifying CRC32 + SHA-256 across workers via `task.parallel_map` (`effects [task.spawn]`), and returning an exhaustive summary. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_086",
+    "category": "grpo_hard_systems",
+    "title": "OTel Instrumented Rate Limiter with RwCell",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::traced_limiter` managing per-client quotas in `RwCell<Map<String, Int>>`, recording allow/deny metrics via `otel.metric_inc` + `otel.span_start`/`span_end` (`effects [obs.trace]`), and enforcing `requires quota > 0`. Provide `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_087",
+    "category": "grpo_hard_systems",
+    "title": "Mocked C Compression FFI vs Pure LZ4 Parity Check",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ffi_parity_chk` comparing output digests from `ffi.call_c_bytes` (`effects [ffi.unsafe]`) and pure `compress.lz4_compress` + `compress.crc32`, emitting `enum ParityStatus` (`Match`, `Mismatch`, `FfiError`). Provide `mock ffi` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_088",
+    "category": "grpo_hard_systems",
+    "title": "Signed Cookie + SQLite Session Revocation (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::revoked_sessions` verifying `crypto.base64url_decode` + `crypto.hmac_sha256` session cookies and checking revocation lists in `sqlite.query_params` (`effects [db.read]`). Provide `mock sqlite` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_089",
+    "category": "grpo_hard_systems",
+    "title": "Bitwise Packet ACL & Port Range Matcher",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::net_acl_bits` encoding IPv4 octets into 32-bit `Int` via `bits.shl`/`bits.or`, checking CIDR masks via `bits.and`, and classifying flows via `enum FlowVerdict` (`Allow`, `Drop`, `Audit`). Include `requires`/`ensures` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_090",
+    "category": "grpo_hard_systems",
+    "title": "Async Multi-Step Webhook Pipeline with CancelToken",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::async_hook_chain` executing two sequential `async_io.http_post` stages wrapped in `async_io.with_timeout` (`effects [async.io]`), checking `CancelToken.is_cancelled()` between stages. Provide `mock async_io` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_091",
+    "category": "grpo_hard_systems",
+    "title": "Protobuf Dynamic Extension Envelope Registry",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::pb_ext_reg` packing extension messages with `proto.encode_field_varint`/`encode_field_bytes`/`decode_fields` and dispatching registered handlers via a CoW `Map<String, String>` + `enum ExtStatus`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_092",
+    "category": "grpo_hard_systems",
+    "title": "FS + Sys Signal + HTTP Drain Notifier (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::drain_notifier` detecting `SIGTERM` via `sys.signal_triggered` (`effects [sys.signal]`), notifying control plane via `http.post` (`effects [net.http]`), and writing a drain marker via `fs.write_text`/`fs.sync` (`effects [fs.write]`). Provide `mock sys`, `mock http`, `mock fs`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_093",
+    "category": "grpo_hard_systems",
+    "title": "Regex CLI Arg & Flag Canonicalizer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::arg_canon` validating CLI `--key=val` flags via `regex.is_match` and `.split(\"=\")`, normalizing keys via `.to_lower()`, and enforcing allow-listed flag names into a CoW `Map<String, String>`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_094",
+    "category": "grpo_hard_systems",
+    "title": "Cancelable Worker Lease Renewer with Channel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::lease_keeper` spawning a background renewal loop (`task.spawn`, `effects [task.spawn]`) checking `CancelToken.is_cancelled()` and `Channel.recv_timeout(25)`, incrementing `AtomicInt` renewal counts. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_095",
+    "category": "grpo_hard_systems",
+    "title": "ByteBuf Zero-Copy Binary Tar-Header Stub",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::archive_entry` building fixed binary archive entry headers (`ByteBuf` + `bits.put_u32_be` + `compress.crc32`), verifying names via `regex.is_match`, and slicing entries cleanly with `Bytes.slice`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_096",
+    "category": "grpo_hard_systems",
+    "title": "OTel + Sys Clock Latency Histogram Recorder",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::latency_otel` computing request elapsed time via `sys_clock.now_ms()` (`effects [clock.now]`) + `time.diff_ms`, emitting `otel.metric_gauge`/`metric_inc` (`effects [obs.trace]`), and exporting JSON telemetry. Provide `mock sys_clock`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_097",
+    "category": "grpo_hard_systems",
+    "title": "WebSocket + Base64URL Challenge Auth Relay",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ws_chal_relay` generating challenges (`crypto.random_bytes`, `effects [sys.random]`), base64url encoding (`crypto.base64url_encode`), framing with `proto.ws_encode_frame`/`ws_decode_frame`, and verifying HMAC proofs. Provide `mock crypto` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_098",
+    "category": "grpo_hard_systems",
+    "title": "Multi-Tenant SQLite + LZ4 Blob Archive (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sql_lz4_blobs` compressing payloads with `compress.lz4_compress`, encoding via `crypto.base64_encode`, storing in `sqlite.exec_params` (`effects [db.write, db.read]`), and decoding cleanly with size guards. Provide `mock sqlite` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_099",
+    "category": "grpo_hard_systems",
+    "title": "FFI C Buffer Validator + Contract Bounds (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ffi_bounds_chk` enforcing `requires out_cap >= 16 && out_cap <= 4096` before invoking `ffi.call_c_bytes` (`effects [ffi.unsafe]`), verifying returned lengths and hex digests via `.to_hex()`. Provide `mock ffi` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_100",
+    "category": "grpo_hard_systems",
+    "title": "TCP + TLS Dual-Mode Client Abstraction (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::dual_dialer` switching between plain `tcp.connect`/`write`/`read`/`close` and encrypted `tls.connect`/`write`/`read`/`close` (`effects [net.tcp]`) using an exhaustive `enum DialMode` (`Plain`, `Tls`, `MutualTls`). Provide `mock tcp`, `mock tls`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_101",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Contract-Verified Merkle WAL Writer",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::merkle_wal` chaining `ByteBuf`, `hash.sha256`, `compress.crc32`, `fs.append_bytes`/`fs.sync` (`effects [fs.write]`), and `requires`/`ensures` monotonic sequence invariants. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_102",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Contract-Verified Auth Token Vault",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::token_vault` pairing `crypto.jwt_sign_hs256`/`jwt_verify_hs256`, `crypto.aead_encrypt`/`aead_decrypt`, and `RwCell<Map<String, Bytes>>` with strict tenant scoping contracts. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_103",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Circuit-Broken Async HTTP + OTel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::resilient_http` combining `RwCell` failure tracking, `async_io.with_timeout(async_io.http_get(...), ms)` (`effects [async.io]`), and `otel.span_start`/`span_end`/`metric_inc` (`effects [obs.trace]`). Provide `mock async_io`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_104",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Regex WAF + Protobuf Dispatch Engine",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::waf_pb_dispatch` inspecting string fields decoded from `proto.decode_fields` using `regex.is_match`, rejecting unsafe payloads via exhaustive `match`, and encoding gRPC status responses (`proto.grpc_frame`). Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_105",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Parallel Worker Pool + Signal Shutdown",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sig_worker_pool` monitoring `sys.signal_triggered(\"SIGTERM\")` (`effects [sys.signal]`), propagating `CancelToken`, draining `Channel::new().recv_timeout(50)` across `task.spawn` workers (`effects [task.spawn]`), and counting completions via `AtomicInt`. Provide `mock sys` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_106",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Sandboxed FFI Plugin + Time Quota + OTel",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sandbox_runner` enforcing `AtomicInt` call quotas, executing `ffi.exec_plugin` (`effects [ffi.unsafe]`), measuring runtime via `time.diff_ms`, and logging `otel.span_start`/`span_end` (`effects [obs.trace]`). Provide `mock ffi`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_107",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Generic Codec Pipeline + CRC + AEAD",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::sealed_generic_pipe` defining `trait EnvelopeStep { type Out; fn apply(self, b: Bytes) -> Self::Out; }` and chaining LZ4 (`compress.lz4_compress`), CRC32, and ChaCha20-Poly1305 (`crypto.aead_encrypt`) with full roundtrip verification in >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_108",
+    "category": "grpo_hard_composite",
+    "title": "Composite: SQLite Audit + RFC3339 + HMAC Integrity",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::tamper_evident_db` writing timestamped (`time.format_rfc3339`) and HMAC-chained (`crypto.hmac_sha256_hex`) audit events into `sqlite.exec_params` (`effects [db.write, db.read]`). Provide `mock sqlite` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_109",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Async TCP Frame Proxy with Select Timeout",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::async_tcp_mux` pairing `tcp.accept_async`/`read_async`/`write_async`/`close` (`effects [net.tcp, async.io]`) with `async_io.with_timeout` and `bits.u32_be` length validation. Provide `mock tcp`, `mock async_io`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_110",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Bitmask Feature Rollout + JWT + RwCell",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::feature_flag_jwt` storing tenant feature bitmasks (`bits.or`, `bits.and`) in `RwCell<Map<String, Int>>`, issuing signed feature tokens via `crypto.jwt_sign_hs256`, and verifying flags cleanly. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_111",
+    "category": "grpo_hard_composite",
+    "title": "Composite: LZ4-Compressed FS Log + Regex Query (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::compressed_log_grep` writing LZ4 batches via `fs.write_bytes`/`fs.sync` (`effects [fs.write, fs.read]`), inflating via `compress.lz4_decompress`, and filtering lines via `regex.is_match`. Provide `mock fs` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_112",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Object-Safe Dyn Sink + OTel + Redaction",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::dyn_telemetry_sink` defining an object-safe `trait LogSink` used in `List<dyn LogSink>`, scrubbing PII with `regex.replace_all`, and recording counters via `otel.metric_inc` (`effects [obs.trace]`). Provide `mock otel` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_113",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Multi-Key mTLS Rotation Policy (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::mtls_rotator` selecting active/standby certificates with exhaustive `match`, connecting via `tls.connect_mtls` (`effects [net.tcp]`), verifying health bytes, and rotating keys on failure. Provide `mock tls` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_114",
+    "category": "grpo_hard_composite",
+    "title": "Composite: CAS Atomic Sequence + Varint Snapshot",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::cas_varint_snap` coordinating monotonic IDs via `AtomicInt.compare_exchange`, encoding snapshots via `proto.encode_varint` + `compress.crc32`, and verifying monotonic `ensures` contracts across concurrent `task.spawn` calls (`effects [task.spawn]`). Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_115",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Refined Types + CoW Orderbook Engine",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::limit_book` defining refined `PriceCents = Int(1..)` and `Qty = Int(1..)`, matching limit orders across CoW `Map`/`List` structures with `requires`/`ensures` conservation invariants and exhaustive `enum MatchOutcome`. Include >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_116",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Binary RPC Frame Router + Custom Capability",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::cap_bin_router` decoding Protobuf fields (`proto.decode_fields`), checking CRC32 (`compress.crc32`), forwarding via custom `capability transport` (`effects [net.tcp]`), and testing with top-level `mock transport` across >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_117",
+    "category": "grpo_hard_composite",
+    "title": "Composite: WebSocket Auth + RFC 3339 Session Timeout",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::ws_session_ttl` validating session expiry (`time.parse_rfc3339` vs `sys_clock.now_ms()`, `effects [clock.now]`), parsing WS text/ping/close frames (`proto.ws_decode_frame`), and rejecting stale sessions cleanly. Provide `mock sys_clock` and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_118",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Durable FS + FFI Checksum Offload (Mocked)",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::fs_ffi_verify` reading block ranges via `fs.read_range` (`effects [fs.read]`), invoking C accelerator via `ffi.call_c_bytes` (`effects [ffi.unsafe]`), and comparing against `compress.crc32`. Provide `mock fs`, `mock ffi`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_119",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Hedged Async Selector + Base64URL Proof",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::hedged_proof` selecting the fastest `async_io.http_get` response via `async_io.select_index` (`effects [async.io]`), verifying HMAC proof in `crypto.base64url_decode` + `constant_time_eq`, and recording spans (`effects [obs.trace]`). Provide `mock async_io`, `mock otel`, and >= 2 `test` blocks."
+  },
+  {
+    "id": "grpo_v2_120",
+    "category": "grpo_hard_composite",
+    "title": "Composite: Full-Stack Edge Telemetry Packet Processor",
+    "prompt": "Write a self-contained Vitro 0.0.1 module `grpo::edge_ingest` parsing incoming `grpc_unframe` -> `aead_decrypt` -> `lz4_decompress` -> `decode_fields` pipelines, verifying RFC 3339 timestamps (`time.parse_rfc3339`), scrubbing logs (`regex.replace_all`), and emitting OTel metrics (`effects [obs.trace]`). Provide `mock otel` and >= 2 `test` blocks."
+  }
+]

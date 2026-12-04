@@ -622,6 +622,33 @@ pub fn value_to_json(val: &Value) -> JsonValue {
             obj.insert("kind".into(), JsonValue::String("Future".into()));
             obj.insert("id".into(), JsonValue::Int(fut.id as i64));
         }
+        Value::Bytes(bytes) => {
+            obj.insert("kind".into(), JsonValue::String("Bytes".into()));
+            obj.insert(
+                "hex".into(),
+                JsonValue::String(crate::stdlib::hex_lower(bytes)),
+            );
+        }
+        Value::ByteBuf(buf) => {
+            let guard = buf.lock().unwrap_or_else(|p| p.into_inner());
+            obj.insert("kind".into(), JsonValue::String("ByteBuf".into()));
+            obj.insert(
+                "hex".into(),
+                JsonValue::String(crate::stdlib::hex_lower(&guard)),
+            );
+        }
+        Value::CancelToken(tok) => {
+            obj.insert("kind".into(), JsonValue::String("CancelToken".into()));
+            obj.insert("id".into(), JsonValue::Int(tok.id as i64));
+        }
+        Value::AtomicInt(a) => {
+            obj.insert("kind".into(), JsonValue::String("AtomicInt".into()));
+            obj.insert("id".into(), JsonValue::Int(a.id as i64));
+        }
+        Value::RwCell(cell) => {
+            obj.insert("kind".into(), JsonValue::String("RwCell".into()));
+            obj.insert("id".into(), JsonValue::Int(cell.id as i64));
+        }
     }
     JsonValue::Object(obj)
 }
@@ -840,6 +867,33 @@ pub fn json_to_value(json: &JsonValue) -> Result<Value, RuntimeError> {
                 })?
                 .to_string();
             Ok(Value::Function { module_idx, name })
+        }
+        "Bytes" => {
+            let hex = json
+                .get("hex")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    RuntimeError::new(RuntimeErrorKind::InvalidTrace, "missing Bytes hex")
+                })?;
+            let decoded = crate::stdlib::hex_decode(hex).map_err(|msg| {
+                RuntimeError::new(RuntimeErrorKind::InvalidTrace, format!("invalid Bytes hex: {msg}"))
+            })?;
+            Ok(Value::bytes(decoded))
+        }
+        "ByteBuf" => {
+            let hex = json
+                .get("hex")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| {
+                    RuntimeError::new(RuntimeErrorKind::InvalidTrace, "missing ByteBuf hex")
+                })?;
+            let decoded = crate::stdlib::hex_decode(hex).map_err(|msg| {
+                RuntimeError::new(
+                    RuntimeErrorKind::InvalidTrace,
+                    format!("invalid ByteBuf hex: {msg}"),
+                )
+            })?;
+            Ok(Value::byte_buf(decoded))
         }
         other => Err(RuntimeError::new(
             RuntimeErrorKind::InvalidTrace,
@@ -1307,6 +1361,7 @@ mod tests {
             Value::Float(3.5),
             Value::Bool(true),
             Value::String("hello\t\"world\"".into()),
+            Value::bytes(vec![0x00, 0x7f, 0x80, 0xff]),
             Value::Unit,
             Value::list(vec![Value::Int(1), Value::Int(2)]),
             Value::map(map),

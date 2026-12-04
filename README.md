@@ -2,255 +2,109 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-> **Status: Vitro 0.0.1** — Standalone Cargo-parity toolchain (`19` subcommands including built-in `vitro lsp`), `vitro.toml` `[dependencies]` & `vitro.lock`, zero-`rustc` default bundle backend (`--backend bundle`) on a stack bytecode VM with `Arc::make_mut` Copy-on-Write collections alongside AOT native builds (`--backend native`), `target/debug` & `target/release` layout, multi-file `import`/`pub` modules, generics & Traits (`trait`/`impl`/default methods/associated types/`dyn Trait`), first-class `Fn` closures, structured multi-core concurrency (`Task<T>`, `Channel<T>`, `task.parallel_map`, concurrent `http.serve`), async I/O (`async`/`await`, `Future<T>`, `async_io`), structured JSON encode/`decode::<T>`, HTTPS `http.request`, embedded SQLite & pure-`std` PostgreSQL v3, CFA (`W3002`), comment-preserving formatter, deterministic sandbox replay, and AST semantic edit protocol across 6 pure-`std` Rust bootstrap crates (`edition = "2024"`, zero external dependencies).
+**Vitro (`0.0.1`)** is an open-source backend and systems programming language designed from the ground up for AI Coding Agents—optimizing for transparent local reasoning, explicit side effects, first-class contracts, millisecond verification, and deterministic offline replay.
 
-**Vitro** is a backend and systems programming language designed specifically for AI coding agents — prioritizing transparent local reasoning, explicit side effects, first-class contracts, millisecond incremental verification, deterministic sandbox replay, and fast standalone or native builds.
+The name comes from Latin *vitrum* (glass) and *in vitro* (controlled, observable execution inside glass): every external capability is visible at the function boundary, and every failure can be reproduced deterministically inside an isolated sandbox.
 
-The name comes from Latin *vitrum* (glass) and *in vitro* (controlled, observable execution inside glass): every effect is visible at the boundary, and every failure can be reproduced deterministically.
-
-> **Scope & Non-Goals**:
-> - Vitro targets reliable backend services, storage/network infrastructure, CLI tools, parsers, and system components.
-> - Rust is **only the bootstrap host language** used to build the `vitro` compiler and VM binary; once installed, `vitro` operates as a standalone Cargo-parity toolchain whose default `vitro build` (`--backend bundle`) requires **zero `rustc`** at build or runtime.
-> - Vitro is **not** a dynamic glue/scripting language, **not** an LLM orchestration framework, and does **not** optimize for implicit syntactic sugar or metaprogramming magic at the expense of local reasoning.
+> **Scope & Non-Goals**
+> - Vitro targets reliable backend services, storage and network tooling, CLI utilities, parsers, and system components.
+> - Rust is **only the bootstrap host language** for the compiler and VM toolchain; once installed, `vitro` operates as a standalone toolchain whose default build (`--backend bundle`) requires **zero `rustc`** at build or runtime.
+> - Vitro is **not** a dynamic scripting or glue language, **not** an LLM orchestration framework, and does **not** trade local reasoning for implicit syntactic sugar or metaprogramming magic.
 
 ---
 
-## Documentation & Cookbook
+## Why Build a New Language?
 
-- **[Vitro Cookbook (Chinese Textbook)](./docs/cookbook/README.md)** — Practical 14-chapter guide covering syntax, algebraic types, generics & closures, effects, contracts, *In Vitro* mocking & trace replay, multi-file modules & stdlib, bundle/native builds, the `task_hub` capstone project, the [Backend Comparative Benchmark Report (Ch. 11)](./docs/cookbook/11-backend-benchmark-comparison.md), [Structured Concurrency & Multi-Core Channels (Ch. 12)](./docs/cookbook/12-concurrency.md), [Trait Interfaces, Bounded Generics & `async`/`await` Async I/O (Ch. 13)](./docs/cookbook/13-traits-and-async-io.md), and [Production I/O, CoW VM, `dyn Trait` & `vitro lsp` (Ch. 14)](./docs/cookbook/14-production-io-cow-and-lsp.md).
-- **[Vitro 0.0.1 Language Specification](./docs/spec-v2.md)** — Complete `0.0.1` specification (`vitro.toml` `[dependencies]`, `vitro.lock`, `import`/`pub`, generics & Traits with default methods/associated types/`dyn Trait`, `Fn` closures, `Task<T>`/`Channel<T>`/`task.parallel_map`, `async`/`await`/`Future<T>`/`async_io`, structured `json`/`http`/`sqlite`/`pg`, CoW stack bytecode VM, CFA `W3002`, comment-preserving `fmt`, and 19 CLI subcommands including `vitro lsp`).
-- Earlier historical specs: [Vitro v1.0 Specification](./docs/spec-v1.md) | [Vitro v0.1 Specification](./docs/spec-v0.md).
+Mainstream programming languages were designed over decades for human ergonomics—maximizing terseness, relying on a developer's mental cache across large codebases, convention-driven wiring, or manual low-level ownership control. When AI Coding Agents read, edit, and verify software in tight automated loops, they collide with four structural friction walls:
 
----
+1. **Invisible Side Effects**: File I/O, network requests, database writes, and clock reads are buried deep inside call chains. An agent cannot know whether editing or calling a function is safe without tracing transitive dependencies across dozens of files.
+2. **Non-Local Reasoning**: Implicit type coercions, `null` pointers, hidden global mutable state, opaque macro expansions, manual lifetime/borrow puzzles, and annotation-based dependency injection break the ability to understand a module in isolation.
+3. **Slow or Noisy Verification Loops**: Heavy native toolchains impose multi-second feedback penalties on every incremental edit, while dynamic languages push type and boundary failures all the way to runtime.
+4. **Non-Deterministic External Dependencies**: Failures coupled to live clocks, networks, filesystems, or remote databases are expensive to reproduce, leaving agents with flaky logs instead of deterministic, offline-testable counterexamples.
 
-## Quick Start
-
-### 1. One-Time Install (`vitro`)
-
-Bootstrapping `vitro` from source requires Rust (`cargo` / `rustc`, Edition 2024) once:
-
-```bash
-export PATH="$HOME/.cargo/bin:$PATH"
-
-# Verify the bootstrap compiler workspace
-cargo test --workspace
-
-# Install the standalone `vitro` binary and place it in $HOME/.vitro/bin
-cargo install --path crates/vitro-cli --force
-mkdir -p "$HOME/.vitro/bin" && cp "$HOME/.cargo/bin/vitro" "$HOME/.vitro/bin/vitro"
-export PATH="$HOME/.vitro/bin:$PATH"
-
-vitro --version
-# vitro 0.0.1
-```
-
-Once installed, all day-to-day Vitro development uses `vitro` directly (no `cargo` wrapper needed, and default `vitro build` needs zero `rustc`).
-
-### 2. Cargo-Parity Project Workflow
-
-```bash
-# 1. Scaffold a runnable multi-file project (vitro.toml version = "0.0.1" + src/ + .gitignore)
-vitro new target/my_app
-vitro check target/my_app
-
-# Or initialize an existing directory in place (`cd my_dir && vitro init`)
-mkdir -p target/existing_app && vitro init target/existing_app
-
-# 2. Add a local path dependency (updates [dependencies] in vitro.toml and writes vitro.lock)
-cd target/my_app
-vitro add shared_lib --path ../existing_app
-vitro tree
-vitro metadata --json
-cd ../..
-
-# 3. Check all examples (standalone .vt files AND multi-file `examples/task_hub`)
-vitro check examples/
-
-# 4. Query symbol signatures, impact references, and generate Markdown API docs (`target/doc/`)
-vitro query --json examples/ledger.vt transfer
-vitro query --impact examples/task_hub/src/models.vt Task
-vitro doc examples/task_hub
-
-# 5. Run unit tests + seeded 24-iteration property contract tests
-vitro test examples/
-
-# 6. Execute inside the deterministic VM (and forward CLI args via `-- <args...>`)
-vitro run examples/task_hub -- --env prod
-
-# 7. Default bundle build (`--backend bundle`, zero rustc) -> target/debug/ & target/release/
-vitro build examples/task_hub
-./examples/task_hub/target/debug/task_hub
-
-# Optional: release native AOT build via `rustc -O`
-vitro build --release --backend native examples/task_hub
-./examples/task_hub/target/release/task_hub
-
-# 8. Check comment-preserving canonical formatting, dry-run an AST edit, or clean `target/`
-vitro fmt --check examples/
-vitro edit --json add-effect --dry-run examples/hello_service.vt main io.write
-vitro clean target/my_app
-```
+Vitro exists because prompting alone cannot fix language-level ambiguity. Rather than wrapping legacy ecosystems in external linters, Vitro makes **machine-verifiable clarity** the foundation of the language itself.
 
 ---
 
-## Core Design Principles
+## The Vitro Philosophy: Agent-First by Design
 
-1. **Transparent Local Reasoning (Zero Magic)**
-   No implicit type coercions, no hidden global mutable state, no convention-based auto-wiring, and no opaque macro expansion. Functions explicitly declare required capabilities and side effects in their signatures (`effects [...]`), allowing an agent to understand I/O, network, or state boundaries without chasing deep call chains.
+Vitro replaces hidden conventions with five interlocking architectural pillars:
 
-2. **Multi-File Packages, Path Dependencies & Visibility (`0.0.1`)**
-   Organize services with [vitro.toml](./examples/task_hub/vitro.toml) (`version = "0.0.1"`), `[dependencies]` (`dep = { path = "../dep" }`), deterministic `vitro.lock` (`sha256:` package checksums), `import` (`mod`, `mod::{A, B}`, `mod::*`), and `pub` visibility boundaries (`E1003` cycle detection, `E1004` privacy checks). Write reusable abstractions with `<T>` generics on `struct` / `enum` / `type` / `fn`, first-class `Fn(A) -> B` function values, and `List.{map, filter, fold, join}` pipelines without manual lifetime annotations.
+1. **Transparent Local Reasoning**
+   No implicit type coercions, no `null` (replaced by explicit `Option` and `Result`), no hidden global mutable state, and no opaque macro expansion. One function signature gives an agent everything required to reason locally without chasing hidden control flow.
 
-3. **First-Class Contracts, CFA & Algebraic Types**
-   Algebraic data types (`enum` / `struct`), exhaustive `match`, and explicit `Option<T>` / `Result<T, E>` (no `null`) eliminate entire classes of boundary bugs, reinforced by definite-return and unreachable-code analysis (`W3002`). Refinement types (`type Money = Int(1..=1_000_000_00)`) and `requires` / `ensures` contracts are fuzzed automatically with `SplitMix64` during `vitro test` and checked at runtime in both the VM/bundle and native AOT binaries.
+2. **Explicit Effects & Capabilities**
+   Side effects—covering `io`, `fs`, `tcp` (`net.tcp`), `tls` (`net.tcp`), `http`, `db`, `clock`, `env`, `task`, `sys` (`sys.info` / `sys.signal` / `sys.random`), `otel` (`obs.trace`), and `ffi` (`ffi.unsafe`)—are declared explicitly at function boundaries and enforced by the static checker, with `vitro audit` reporting direct and transitive privileged effect call chains.
 
-4. **Deterministic *In Vitro* Sandbox & Trace Replay**
-   External interactions — `io`, `sys_clock`, `fs`, `log`, `json`, `http`, `env`, `hash`, `task`, and user-defined `capability` handles — can be overridden deterministically with `mock` blocks (module-level or inline inside `test`), recorded as JSON traces (`--trace-dir`), and replayed offline via `vitro replay` without touching real I/O.
+3. **Contracts & Exhaustiveness as Verification Guardrails**
+   Algebraic data types, exhaustive `match` checks, definite-return and reachability analysis, refinement types, and `requires`/`ensures` pre/post-conditions turn domain invariants into first-class guardrails—automatically fuzzed during testing and verified at runtime.
 
-5. **Zero-Rust Bundle Executables & Optional Native AOT Builds**
-   `vitro fmt` enforces an idempotent canonical form (`format(format(x)) == format(x)`) while preserving `//` comments. Structured JSON diagnostics (`--json`) emit error codes (`E0001`, `E1001`–`E1004`, `E2001`–`E2004`, `W3001`–`W3002`), exact spans, hints, and `add_effect` fixes, and `vitro edit` applies AST-safe mutations. By default, `vitro build` (`--backend bundle`) writes a self-contained executable bundle (`target/debug/<pkg>` or `target/release/<pkg>` with `--release`) executed via `vitro __exec` with zero `rustc` dependency; passing `--backend native` emits pure-`std` Edition 2024 Rust (`--emit-rust` to inspect) and compiles natively with `rustc -O`.
+4. **Deterministic *In Vitro* Sandbox & Replay**
+   Every boundary capability can be mocked inline or at module scope, recorded into structured JSON execution traces, and replayed deterministically offline. Production bugs and agent failures become reproducible test cases rather than flaky logs.
 
----
-
-## Language Preview (`.vt`)
-
-Excerpt from [examples/task_hub/src/service.vt](./examples/task_hub/src/service.vt) (cross-module imports, contracts, closures, generic `Page<Task>`, and inline mocks):
-
-```text
-module service
-
-import models::{Page, Task, make_page, status_label}
-import store::{audit_sink, parse_task, record_audit}
-
-pub fn filter_priority(tasks: List<Task>, min_priority: Int) -> List<Task>
-  requires min_priority >= 1 && min_priority <= 5
-{
-  tasks.filter(|t| t.priority >= min_priority)
-}
-
-pub fn format_summaries(tasks: List<Task>) -> List<String> {
-  tasks.map(|t| "#" + to_string(t.id) + " " + t.title + " [" + status_label(t.status) + "]")
-}
-
-pub fn paginate_priority(
-  tasks: List<Task>,
-  min_priority: Int,
-  page_num: Int,
-) -> Page<Task>
-  requires min_priority >= 1 && min_priority <= 5 && page_num >= 1
-  ensures |p| p.page == page_num && p.total >= 0
-{
-  let matched = filter_priority(tasks, min_priority)
-  make_page(matched, matched.len(), page_num)
-}
-```
+5. **Instant Verification, Dual Execution & Semantic Tooling**
+   Millisecond static checks (plus content-hashed `vitro check --cache`), `vitro audit`, VM profiling (`vitro profile --json` / `--flamegraph`), and zero-`rustc` bundle execution power tight Agent edit-verify loops, while multi-module incremental `--backend native` builds (backed by a precompiled `libvitro_prelude.rlib` cache) deliver multi-core production throughput. Machine-readable JSON diagnostics, symbol impact queries, AST-safe semantic editing, a built-in LSP server, and a pure-`std` DAP debugger (`vitro debug --dap`) treat coding agents and developers as first-class toolchain users.
 
 ---
 
-## Verification Loop & Cargo-Parity CLI
+## How Vitro Compares to Other Languages
 
-```mermaid
-flowchart LR
-  New["Scaffold (vitro new / init)"] --> Deps["Deps (vitro add / remove / tree)"]
-  Deps --> Agent["Edit and Format (vitro edit / fmt)"]
-  Agent --> Check["Static Check (vitro check)"]
-  Check --> Query["Inspect (vitro query / doc / metadata)"]
-  Query --> Test["VM and Fuzz Tests (vitro test)"]
-  Test --> Replay["Trace Replay (vitro replay)"]
-  Replay --> Build["Bundle or Native Build (vitro build / install)"]
-  Build -->|"JSON Diagnostics and Traces"| Agent
-```
+Every mainstream language optimizes for a real and valuable engineering tradeoff. Vitro occupies a distinct point in the design space: maximizing **agent-verifiable locality, explicit boundaries, and deterministic replay** for backend systems.
 
-### CLI Subcommands (19 Subcommands Including `vitro lsp`)
+| Dimension | Vitro (`0.0.1`) | Rust | Go | Python | Java | TypeScript |
+| --- | --- | --- | --- | --- | --- | --- |
+| **Primary Optimization Target** | Agent-first local reasoning, explicit contracts & replay | Zero-cost abstractions & bare-metal systems control | Cloud-native service simplicity & fast builds | Rapid prototyping, scripting & AI ecosystem glue | Enterprise-scale JVM throughput & mature libraries | Full-stack web ergonomics & gradual typing |
+| **Side-Effect Visibility** | Compiler-enforced boundary effect declarations | Not tracked in type signatures | Not tracked in type signatures | Untracked at language level | Partial via checked exceptions only | Untracked at language level |
+| **Local Reasoning / Cognitive Load** | Very low: zero `null`, zero macros, no `'a` lifetimes | Moderate-high: lifetimes, borrow rules & macros | Low-moderate: explicit style, but pervasive `nil` | Low locally, high globally due to dynamic types | Moderate-high: `null`, annotations & DI magic | Moderate: sound-ish static layer over JS quirks |
+| **Verification Speed vs. Runtime** | ~3 ms check/bundle VM; native AOT for production | Heavy compile checks; peak native runtime | Fast compilation; GC-managed native binary | Instant start; runtime-only type surprises | Slower cold start; strong warmed JIT throughput | Fast typecheck/transpile; V8 JIT with GC |
+| **Deterministic Testing & Replay** | Built-in capability mocking & offline trace replay | External crates & manual trait seams | Interface mocks (`go/ast` / external tools) | Monkey-patching; easy to drift from reality | Mocking frameworks & container harnesses | Test doubles / module mocks via frameworks |
+| **Concurrency Mental Model** | Value-isolated tasks, channels & `async`/`await` | Ownership + `Send`/`Sync` + `tokio`/threads | M:N `goroutine` scheduler + channels | GIL-bound threads or `asyncio` | OS threads + virtual threads | Single-threaded event loop + workers |
 
-Commands that inspect or build a project default to `.` when no `<path>` is provided and `vitro.toml` exists in the current directory.
+### Honest Positioning & Empirical Takeaways
 
-| Command | Purpose |
+- **Compared with Rust**: Rust remains unmatched when you need fine-grained memory layout, zero-copy raw pointers, or bare-metal kernels. Vitro intentionally omits manual `'a` lifetimes and procedural macros to keep local reasoning simple and static verification ~10× faster in local checks—while its `--backend native` mode still achieves parity with Rust on compute-bound prime counting and 12-core parallel workloads (see the [Backend Comparative Benchmark Report](./docs/cookbook/11-backend-benchmark-comparison.md)).
+- **Compared with Go**: Go's preemptive M:N `goroutine` scheduler and netpoller excel at massive-fanout network gateways. Vitro pairs an OS-native `kqueue`/`epoll` non-blocking TCP reactor and bounded M:N worker pool with algebraic sum types, zero-`null` guarantees, compiler-checked effect boundaries, and built-in contracts for backend logic, though it does not yet match Go's preemptive green-thread runtime at tens of thousands of concurrent goroutines.
+- **Compared with Python & TypeScript**: Python is the lingua franca of LLM pretraining data and AI scripting, and TypeScript dominates web full-stack development. Vitro does not compete for dynamic glue scripts or browser frontends; instead, it prevents runtime type drift, eliminates GIL bottlenecks on multi-core workloads, and locks down side-effect boundaries before code ships.
+- **Compared with Java**: Java's HotSpot JIT and enterprise ecosystem make it a powerhouse for established corporate middleware. Vitro avoids reflection-heavy DI magic, runtime `null` pitfalls, and heavy JVM footprints in favor of transparent signatures and compact binaries.
+- **What Benchmarks Actually Show (Including the Hard Truth)**: Local benchmarks on Apple Silicon confirm ~2–4 ms static checks and zero-`rustc` bundle packaging, plus native multi-core scaling matching Rust (`21.64 ms` vs. `21.19 ms` on 12 cores). At the same time, end-to-end AI Agent testing documented in [Chapter 11](./docs/cookbook/11-backend-benchmark-comparison.md) shows that while Vitro's toolchain automatically caught unauthorized effects and missing enum branches in `12.44 ms` of total tool time, low LLM pretraining exposure to a new language still cost more conversation turns and tokens than Rust or Python—making structured agent skills and concise JSON feedback essential. (Note: Go, Java, and TypeScript are compared conceptually above rather than via fabricated local timings.)
+
+---
+
+## Systems Capabilities & Flagship Examples
+
+Vitro `0.0.1` pairs its pure-`std` VM and native AOT backend with a production cloud-native systems stack, interactive debugging, effect auditing, profiling, and verified caching:
+
+- **Cloud-Native Protocol, Security & Observability Stack**: Mutable `ByteBuf` frame builders alongside CoW `Bytes` and pure `bits`; `crypto` (HMAC-SHA256, `constant_time_eq`, Base64/Base64URL, HS256 JWT, RFC 8439 ChaCha20-Poly1305 AEAD, `/dev/urandom` `random_bytes`); `tls` (`net.tcp` including mTLS); `proto` (Protobuf v3 varint/fields, gRPC framing, RFC 6455 WebSocket); `compress` (LZ4 block codec and CRC32); linear-time Thompson NFA `regex`; UTC RFC 3339 `time`; and `otel` (`obs.trace`) spans, metrics, and JSON export.
+- **Reactor Async TCP, Process & FFI Primitives**: Non-blocking `kqueue` (macOS/BSD) / `epoll` (Linux) / `poll` fallback I/O reactor and bounded M:N worker pool powering `tcp.{accept_async, read_async, write_async}` (`net.tcp, async.io`) alongside blocking TCP and Unix domain sockets; durable binary `fs` operations (`read_bytes`, `read_range`, `write_bytes`, `append_bytes`, `sync`); `sys` process IDs (`sys.info`) and POSIX signal traps (`sys.signal`); `CancelToken` tree cancellation, `AtomicInt`, `RwCell<T>`, `Channel.recv_timeout`, and `async_io.{with_timeout, select_index}`; plus explicit `ffi` (`ffi.unsafe`) C symbol/buffer calls (`call_c`, `call_c_bytes`) and timed plugin subprocesses.
+- **Incremental Tooling, Precompiled Prelude, DAP & Package Cache**: SHA-256 check caching (`vitro check --cache`), privileged-effect call-graph auditing (`vitro audit [--json]`), VM execution profiling (`vitro profile [--json | --flamegraph]`), pure-`std` DAP debugging (`vitro debug --dap [path]`), multi-module incremental `--backend native` builds linking a cached `libvitro_prelude.rlib` crate under `target/vitro-native/prelude-<hash>/` (with measured cold-vs-warm prelude rebuilds dropping from `1.32s` to `76ms` in crate benchmarks), and `vitro add` supporting `--path`, `--url`, and `--registry` with SHA-256 verification cached in `$HOME/.vitro/cache/registry/`.
+- **Runnable Flagship Examples** (check, test, audit, profile, and run on both VM and `--backend native`):
+  - [examples/mini_redis.vt](./examples/mini_redis.vt) — Mini Redis RESP2 protocol engine and server using `Bytes`, `bits`, binary AOF persistence (`fs.append_bytes`/`read_bytes`/`sync`), `RwCell<Map<String, KvEntry>>` with TTL expiry, `AtomicInt` metrics, loopback `tcp`, `CancelToken`, `sys.install_signal_trap`, and `mock` tests.
+  - [examples/k8s_reconciler.vt](./examples/k8s_reconciler.vt) — Mini Kubernetes controller loop using `PodPhase`/`ReconcileAction` enums with `requires`/`ensures` contracts, `Channel.recv_timeout` workqueue, `CancelToken`, `async_io.select_index`/`with_timeout`, `AtomicInt` counters, and `http` + `json` API server/mock tests.
+  - [examples/cloud_gateway.vt](./examples/cloud_gateway.vt) — Cloud-native zero-trust edge gateway combining `ByteBuf`, ChaCha20-Poly1305 AEAD, HS256 JWT + HMAC-SHA256, Protobuf/gRPC/WebSocket framing, LZ4 + CRC32, linear-time `regex` routing, RFC 3339 `time`, `otel` spans/metrics, `kqueue`/`epoll` async `tcp`, `CancelToken` shutdown, and `mock` + contract tests.
+
+---
+
+## Where to Start & Documentation Map
+
+To install the standalone `vitro` toolchain, run your first project, or configure editor and Agent integrations, start with the **[User Guide](./docs/guide/README.md)**. To learn the language step by step through runnable backend patterns and benchmarks, read the **[14-Chapter Vitro Cookbook](./docs/cookbook/README.md)**, or browse the **[Documentation Hub](./docs/README.md)**.
+
+### Repository Documentation
+
+| Layer | Purpose |
 | --- | --- |
-| `vitro new <dir>` | Scaffold a runnable multi-file project (`vitro.toml` at `0.0.1`, `src/models.vt`, `src/main.vt`, `.gitignore`) |
-| `vitro init [dir]` | Initialize `vitro.toml` (`0.0.1`) and `src/main.vt` in an existing directory (without overwriting existing `src/main.vt`) |
-| `vitro add <name> --path <dir>` | Validate target `vitro.toml`, add `[dependencies]` entry in `./vitro.toml`, and regenerate `vitro.lock` |
-| `vitro remove <name>` | Remove a dependency from `./vitro.toml` and regenerate `vitro.lock` |
-| `vitro check [--json] [path...]` | Type, generic, closure, effect (`E2001`), mutability (`E2004`), loop/return CFA (`E2003`/`W3002`), visibility (`E1003`/`E1004`), and `match` (`E2002`) checks |
-| `vitro build [--release] [--backend bundle\|native] [--emit-rust] [-o <output>] [path]` | Build project or `.vt` file into `target/debug/<pkg>` or `target/release/<pkg>` (`bundle` default needs zero `rustc`; `native` compiles AOT via `rustc -O`) |
-| `vitro run [--release] [--json] [path] [-- <args...>]` | Static check and execute `fn main()` inside the deterministic VM, forwarding `-- <args...>` to `env.args()` |
-| `vitro test [--json] [--trace-dir <dir>] [path...]` | Execute `test` blocks with `mock` overrides + 24-iteration `SplitMix64` property contract tests |
-| `vitro replay [--json] [--source <path>] <trace.json>` | Replay a recorded capability trace deterministically offline and detect execution divergence |
-| `vitro fmt [--check] [path...]` | Format `.vt` files canonically while preserving `//` comments, or verify formatting in CI (`--check`) |
-| `vitro query [--json] [--impact] [path] [symbol]` | Inspect signatures, effects, contracts, members, and caller/type impact references across files or projects |
-| `vitro edit [--json] <add-effect\|replace-fn\|add-variant> [--dry-run] <file.vt> <target> <value>` | Perform AST-backed semantic edits with comment preservation, automatic formatting, and re-checking |
-| `vitro doc [-o <dir>] [path]` | Generate Markdown API reference files into `target/doc/` (or `-o <dir>`) from `pub` items, comments, signatures, effects, and contracts |
-| `vitro tree [--json] [path]` | Display the resolved package dependency and module import tree |
-| `vitro metadata [--json] [path]` | Print package manifest, dependencies, resolved modules, and entry metadata |
-| `vitro clean [path]` | Remove the `target/` build directory |
-| `vitro install [--backend bundle\|native] [--root <dir>] [path]` | Build and install binary into `<root>/bin/<name>` (default `$HOME/.vitro`) |
-| `vitro uninstall [--root <dir>] <name>` | Remove an installed binary from `<root>/bin/<name>` (default `$HOME/.vitro`) |
-| `vitro lsp [--stdio]` | Start a pure-`std` JSON-RPC 2.0 Language Server Protocol (LSP) server over stdio |
-
-### Project Manifest, Lockfile & `target/` Layout
-
-- **`vitro.toml`**: Declares `[package]` (`name`, `version` defaulting to `"0.0.1"`, `entry` defaulting to `"src/main.vt"`) and optional `[dependencies]` (`dep = { path = "../dep" }` or `dep = "../dep"`), resolved transitively across `src/<submod>.vt`, `src/lib.vt`, and `src/main.vt`.
-- **`vitro.lock`**: Automatically maintained by `vitro add` / `vitro remove` with `version = 1` and `[[package]]` entries recording `name`, `version`, `path`, and deterministic `checksum = "sha256:..."` over all `.vt` sources.
-- **`target/`**: Build outputs follow Cargo conventions — `target/debug/<pkg>` (default), `target/release/<pkg>` (`--release`), and `target/doc/` (`vitro doc`).
+| `README.md` / [README.zh-CN.md](./README.zh-CN.md) | Language manifesto, Agent-first philosophy, and ecosystem positioning |
+| [CHANGELOG.md](./CHANGELOG.md) | Version-by-version user-visible changes and release notes |
+| [docs/roadmap/](./docs/roadmap/README.md) | Requirements, iteration milestones, and future direction |
+| [docs/architecture/](./docs/architecture/README.md) | Compiler/VM architecture design and formal language specifications |
+| [docs/cookbook/](./docs/cookbook/README.md) | 14-chapter practical textbook, capstone service, and benchmark report |
+| [docs/guide/](./docs/guide/README.md) | Installation, CLI reference, standard library, and Agent integration |
+| [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) | Portable Agent Skill equipping coding assistants to write and verify Vitro |
 
 ---
 
-## Built-In Types, Functions & Standard Capabilities
+## Current Status & Honest Boundaries (`0.0.1`)
 
-- **Types**: `Int`, `Float`, `Bool`, `String`, `Unit`, `Option<T>`, `Result<T, E>`, `List<T>`, `Map<K, V>`, `Range`, `Fn(P1, ...) -> R`, `Task<T>`, `Channel<T>`, `Future<T>`, `dyn Trait`
-- **Pure Functions & Methods**:
-  - `assert(cond, msg)`, `to_string(x)`, `min(a, b)`, `max(a, b)`, `parse_int(s)`
-  - `String`: `+`, `.len()`, `.contains(s)`, `.starts_with(s)`, `.trim()`, `.to_upper()`, `.to_lower()`, `.split(sep)`, `.replace(from, to)`
-  - `List<T>` (`Arc::make_mut` CoW): `xs[i]`, `.len()`, `.is_empty()`, `.get(i)`, `.push(v)`, `.map(f)`, `.filter(pred)`, `.fold(init, f)`, `.join(sep)` (for `List<String>`)
-  - `Map<K, V>` (`Arc::make_mut` CoW): `Map::new()`, `m[k]`, `.get(k)`, `.set(k, v)`, `.remove(k)`, `.contains_key(k)`, `.len()`
-  - `Task<T>` / `Channel<T>` / `Future<T>`: `task.join() -> Result<T, String>`, `Channel::new()`, `.send(v)`, `.recv()`, `.try_recv()`, `.close()`, `fut.await`, `fut.is_ready()`
-- **Standard Capabilities** (implicitly available; extendable/shadowable via explicit `capability`):
-  - `io.println` (`io.write`)
-  - `sys_clock.now_ms` (`clock.now`)
-  - `fs.read_text`, `fs.exists` (`fs.read`), `fs.write_text` (`fs.write`)
-  - `log.info`, `log.warn` (`log.write`)
-  - `env.args`, `env.get` (`env.read`)
-  - `task.sleep_ms` (`clock.sleep`), `task.spawn`, `task.parallel_map` (`task.spawn`)
-  - `async_io.sleep_ms`, `yield_now`, `read_text`, `write_text`, `http_get`, `http_post`, `http_request`, `http_serve`, `join_all`, `race`, `block_on` (`async.io`)
-  - `json.encode`, `json.encode_pretty`, `json.decode::<T>`, `json.stringify_str`, `json.stringify_int`, `json.pair`, `json.object`, `json.parse_object`, `json.parse_list`, `json.get_str`, `json.get_int`, `json.get_bool`, `json.get_float`, `json.get_path` (pure, 0 effects)
-  - `hash.sha256` (pure, 0 effects)
-  - `http.get`, `http.post`, `http.request`, `http.respond_once`, `http.serve(port, max_requests, handler)` (supports HTTPS & concurrent per-connection OS threads)
-  - `sqlite.query`, `sqlite.query_params` (`db.read`), `sqlite.exec`, `sqlite.exec_params` (`db.write`)
-  - `pg.query`, `pg.query_params` (`db.read`), `pg.exec`, `pg.exec_params` (`db.write`, pure-`std` Postgres Wire Protocol v3.0)
-
----
-
-## Repository Layout
-
-```text
-vitro/
-├── Cargo.toml                        # Rust bootstrap workspace (version = "0.0.1", edition 2024, zero external deps)
-├── .gitignore                        # Git ignore rules
-├── README.md                         # English project overview (this file)
-├── README.zh-CN.md                   # Simplified Chinese project overview
-├── docs/
-│   ├── spec-v0.md                    # Initial Phase 0/1 language specification
-│   ├── spec-v1.md                    # Vitro v1.0 specification & protocol reference
-│   ├── spec-v2.md                    # Vitro 0.0.1 language & toolchain specification
-│   └── cookbook/                     # Chinese textbook & runnable examples
-├── skills/
-│   └── vitro/SKILL.md                # Portable AI coding agent skill for Vitro 0.0.1
-├── examples/
-│   ├── hello_service.vt              # Complete runnable single-file service (VM + bundle/native + tests)
-│   ├── ledger.vt                     # Account transfer example (Result, contracts, mocks, tests)
-│   ├── rate_limit.vt                 # Sliding-window rate limiter (clock/kv capabilities, mocks, tests)
-│   ├── kv_store.vt                   # WAL-backed KV state machine (exhaustive enum match, mocks, tests)
-│   ├── concurrent_pipeline.vt        # Multi-core concurrency (`task.parallel_map`, `task.spawn`, `Channel<T>`)
-│   ├── traits_and_async.vt           # Traits, bounded generics (`<T: ...>`), `async fn`/`.await`, and `async_io`
-│   ├── p0_p2_showcase.vt             # P0-P2 showcase (JSON codec, SQLite, CoW collections, default methods, assoc types, dyn Trait)
-│   └── task_hub/                     # Flagship multi-file project (vitro.toml + models/store/service/main)
-└── crates/
-    ├── vitro-syntax/                 # Lexer, span/line index, AST, parser, comment-preserving formatter
-    ├── vitro-check/                  # Project & dependency loader, lockfile, type/CFA/effect/visibility checker, query
-    ├── vitro-vm/                     # Multi-module stack bytecode VM, CoW collections, bundle runtime, fuzzer, trace & replay
-    ├── vitro-codegen/                # Multi-module Rust emission (CoW, traits, dyn Trait) and optional native AOT compilation
-    ├── vitro-edit/                   # Comment-preserving AST semantic edits (`add-effect`, `replace-fn`, `add-variant`)
-    └── vitro-cli/                    # Standalone Cargo-parity `vitro` CLI (19 subcommands incl. `vitro lsp` + `__exec` bundle runner)
-```
-
-See [skills/vitro/SKILL.md](./skills/vitro/SKILL.md), [docs/cookbook/README.md](./docs/cookbook/README.md), [docs/cookbook/14-production-io-cow-and-lsp.md](./docs/cookbook/14-production-io-cow-and-lsp.md), [docs/spec-v2.md](./docs/spec-v2.md), [docs/spec-v1.md](./docs/spec-v1.md), [docs/spec-v0.md](./docs/spec-v0.md), [examples/task_hub/vitro.toml](./examples/task_hub/vitro.toml), [Cargo.toml](./Cargo.toml), [examples/hello_service.vt](./examples/hello_service.vt), [examples/ledger.vt](./examples/ledger.vt), [examples/rate_limit.vt](./examples/rate_limit.vt), [examples/kv_store.vt](./examples/kv_store.vt), [examples/concurrent_pipeline.vt](./examples/concurrent_pipeline.vt), [examples/traits_and_async.vt](./examples/traits_and_async.vt), [examples/p0_p2_showcase.vt](./examples/p0_p2_showcase.vt), and [README.zh-CN.md](./README.zh-CN.md).
+- **Standalone Pure-`std` Toolchain**: Bootstrapped from zero-dependency Rust (`edition = "2024"`), shipping 22 Cargo-aligned CLI subcommands (including `vitro audit`, `vitro profile`, `vitro lsp`, and `vitro debug --dap`), a built-in JSON-RPC LSP server, a pure-`std` DAP debugger, AST semantic editor, machine-readable JSON diagnostics, incremental `vitro check --cache`, and dual execution via a zero-`rustc` Copy-on-Write bytecode VM/bundle backend alongside multi-module incremental `--backend native` AOT builds linking a cached `libvitro_prelude.rlib`.
+- **Backend & Systems Core Surface**: Supports multi-file packages (`vitro.toml` and `vitro.lock`), generics and traits (default methods, associated types, `dyn Trait`), first-class closures, structured multi-core concurrency (`Task<T>`, `Channel<T>` with `recv_timeout`, `CancelToken`, `AtomicInt`, `RwCell<T>`), `async`/`await` I/O (`with_timeout`, `select_index`) backed by a `kqueue`/`epoll` reactor and bounded M:N worker pool, CoW `Bytes`, `ByteBuf`, and `bits`, `tcp` (`net.tcp`) and Unix sockets, `crypto` (HMAC-SHA256, JWT HS256, ChaCha20-Poly1305 AEAD, `random_bytes`), `tls`, `proto` (Protobuf/gRPC/WebSocket), `compress` (LZ4/CRC32), Thompson NFA `regex`, RFC 3339 `time`, `otel`, binary/durable `fs`, `sys` signals, explicit `ffi` (`call_c`, `call_c_bytes`, `exec_plugin`), structured JSON codecs, HTTPS requests, embedded SQLite, and pure-`std` PostgreSQL Wire Protocol v3.
+- **Dependency Resolution & Native Backend Limits**: `vitro add` supports local paths plus `--url` and `--registry` (`file://`, `http://`, `https://`) with SHA-256 verification and `$HOME/.vitro/cache/registry/` caching, though no hosted central public registry is operated yet; `--backend native` emits Rust and invokes local `rustc` (caching `libvitro_prelude.rlib` once) rather than targeting Cranelift or LLVM directly.
+- **Nascent Ecosystem & Concurrency Scope**: Third-party libraries and public LLM pretraining corpora are still early-stage, and async I/O pairs an OS `kqueue`/`epoll` reactor with a bounded M:N worker pool rather than a Go-scale preemptive green-thread runtime—making pairing with [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) and `--json` verification the recommended workflow today.
