@@ -86,7 +86,7 @@ Vitro `0.0.1` 在纯 `std` 虚拟机与原生 AOT 双后端上进一步补齐了
 
 ## 快速入口与仓库文档结构
 
-如果你准备安装独立的 `vitro` 工具链、运行第一个工程或配置编辑器与 Agent 集成，请直接前往**[用户文档](./docs/guide/README.md)**；如果想通过后端实战模式与实测报告系统学习这门语言，请阅读**[14 章《Vitro 实战指南》](./docs/cookbook/README.md)**，或从**[文档总目录](./docs/README.md)**按需浏览。
+如果你准备安装独立的 `vitro` 工具链、运行第一个工程或配置编辑器与 Agent 集成，请直接前往**[用户文档](./docs/guide/README.md)**；如果想按主题系统学习这门语言（涵盖并发与异步反应堆、云原生系统标准库、DAP/审计/剖析工具链、多语言性能横评与综合系统服务），请阅读**[13 章《Vitro 实战指南》](./docs/cookbook/README.md)**，或从**[文档总目录](./docs/README.md)**按需浏览。
 
 ### 仓库文档体系
 
@@ -96,7 +96,7 @@ Vitro `0.0.1` 在纯 `std` 虚拟机与原生 AOT 双后端上进一步补齐了
 | [CHANGELOG.md](./CHANGELOG.md) | 按版本记录用户可感知的功能演进与变更日志 |
 | [docs/roadmap/](./docs/roadmap/README.md) | **需求迭代**：演进里程碑、迭代记录与未来规划 |
 | [docs/architecture/](./docs/architecture/README.md) | **架构设计**：编译器与 VM 架构及正式语言规范 |
-| [docs/cookbook/](./docs/cookbook/README.md) | **Cookbook**：14 章中文实战教材、综合工程与性能横评 |
+| [docs/cookbook/](./docs/cookbook/README.md) | **Cookbook**：13 章主题式中文实战教材，涵盖核心语言、并发与异步反应堆、系统标准库、DAP/审计/剖析、性能横评与综合系统服务 |
 | [docs/guide/](./docs/guide/README.md) | **用户文档**：安装指南、CLI 手册、标准库与 Agent 集成 |
 | [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) | 面向编程助手的便携式 Vitro Agent Skill |
 

@@ -240,7 +240,9 @@ Vitro 采用静态强类型与默认不可变值语义（`let` 不可变绑定�
 
 ## 4. 延伸阅读
 
-- [第 4 章：自定义泛型、一等函数类型与闭包管道](../cookbook/04-generics-and-closures.md)
-- [第 12 章：结构化并发、多核并行与消息通道](../cookbook/12-concurrency.md)
-- [第 13 章：Trait 接口、约束泛型与 `async`/`await` 异步 I/O](../cookbook/13-traits-and-async-io.md)
-- [第 14 章：生产级 I/O（JSON/HTTPS/SQLite/PG）、CoW 虚拟机、`dyn Trait` 与 `vitro lsp`](../cookbook/14-production-io-cow-and-lsp.md)
+- [第 4 章：泛型、Trait 接口与闭包管道](../cookbook/04-generics-traits-and-closures.md)
+- [第 8 章：多文件工程、包管理与数据 I/O（JSON/HTTPS/SQLite/PG）](../cookbook/08-modules-packages-and-data-io.md)
+- [第 9 章：结构化并发、同步原语与异步反应堆](../cookbook/09-concurrency-and-async-reactor.md)
+- [第 10 章：云原生系统标准库与互操作（Bytes/Crypto/TLS/Proto/OTel/FFI）](../cookbook/10-systems-stdlib-and-interop.md)
+- [第 12 章：双后端构建、DAP 调试、审计剖析与 Agent 工作流](../cookbook/12-toolchain-debug-and-agent-workflow.md)
+- [第 13 章：综合系统服务实战（`task_hub`、`mini_redis`、`k8s_reconciler` 与 `cloud_gateway`）](../cookbook/13-capstone-systems-services.md)

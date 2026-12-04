@@ -86,7 +86,7 @@ Vitro `0.0.1` pairs its pure-`std` VM and native AOT backend with a production c
 
 ## Where to Start & Documentation Map
 
-To install the standalone `vitro` toolchain, run your first project, or configure editor and Agent integrations, start with the **[User Guide](./docs/guide/README.md)**. To learn the language step by step through runnable backend patterns and benchmarks, read the **[14-Chapter Vitro Cookbook](./docs/cookbook/README.md)**, or browse the **[Documentation Hub](./docs/README.md)**.
+To install the standalone `vitro` toolchain, run your first project, or configure editor and Agent integrations, start with the **[User Guide](./docs/guide/README.md)**. To learn the language step by step through thematic backend & systems patterns—covering concurrency and the async reactor, the cloud-native systems stdlib, DAP/audit/profile tooling, benchmarks, and capstone systems services—read the **[13-Chapter Vitro Cookbook](./docs/cookbook/README.md)**, or browse the **[Documentation Hub](./docs/README.md)**.
 
 ### Repository Documentation
 
@@ -96,7 +96,7 @@ To install the standalone `vitro` toolchain, run your first project, or configur
 | [CHANGELOG.md](./CHANGELOG.md) | Version-by-version user-visible changes and release notes |
 | [docs/roadmap/](./docs/roadmap/README.md) | Requirements, iteration milestones, and future direction |
 | [docs/architecture/](./docs/architecture/README.md) | Compiler/VM architecture design and formal language specifications |
-| [docs/cookbook/](./docs/cookbook/README.md) | 14-chapter practical textbook, capstone service, and benchmark report |
+| [docs/cookbook/](./docs/cookbook/README.md) | 13-chapter thematic textbook covering core language, concurrency & async reactor, systems stdlib, DAP/audit/profile, benchmarks, and capstone services |
 | [docs/guide/](./docs/guide/README.md) | Installation, CLI reference, standard library, and Agent integration |
 | [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) | Portable Agent Skill equipping coding assistants to write and verify Vitro |
 

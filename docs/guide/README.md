@@ -108,4 +108,4 @@ flowchart LR
 - 需要查某个子命令的精确参数或 `vitro.toml` / `vitro.lock` 格式，请看 **[CLI 命令与工程结构参考](./cli-reference.md)**。
 - 需要查内建类型、纯方法或 `json` / `http` / `async_io` / `sqlite` / `pg` 的参数与副作用声明，请看 **[内建类型、纯函数与标准能力参考](./stdlib-and-types.md)**。
 - 需要为 Cursor / Claude Code / Antigravity 等配置 Vitro 工作流与自动化修复闭环，请看 **[AI Coding Agent 集成指南](./agent-integration.md)**。
-- 如果希望通过循序渐进的实战案例学习语言特性，请直接阅读 **[《Vitro 实战指南》（Cookbook）](../cookbook/README.md)**（共 14 章，含基准评测与多文件后端服务剖析）。
+- 如果希望通过循序渐进的主题式实战案例系统学习语言特性，请直接阅读 **[《Vitro 实战指南》（Cookbook）](../cookbook/README.md)**（共 13 章，涵盖基础语法与泛型 Trait、并发与异步反应堆、系统标准库与 FFI、DAP/审计/剖析工具链、多语言基准评测以及综合系统服务剖析）。

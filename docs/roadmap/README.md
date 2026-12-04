@@ -16,14 +16,16 @@ flowchart LR
   R001 --> CONC["0.0.1 并发扩展: Task / Channel / parallel_map"]
   CONC --> TRAIT["0.0.1 Trait 接口与 async/await 反应堆"]
   TRAIT --> P02["0.0.1 P0-P2: 生产级 I/O、CoW 字节码 VM、dyn Trait 与 LSP"]
+  P02 --> SYS["0.0.1 系统级跃迁: 云原生标准库、kqueue/epoll、DAP/审计/剖析与 V2 训练"]
 ```
 
 | 阶段 | 核心定位 | 标志性突破 |
 | --- | --- | --- |
 | **`v0.1` 原型** | 确立语言定位与静态前端 | 制定四项核心原则（纯 `std` Rust 自举、值语义零生命周期、显式 `effects` 与 `capability`、结构化 JSON 诊断），交付词法/语法分析与前端检查原型及 3 个黄金示例。 |
 | **`v1.0` 内核** | 跑通「检查 → 沙箱测试 → 回放 → 编辑 → 编译」闭环 | 新增 `while`/`for`/索引、`mock` 与 `test` 块、确定性沙箱解释器、`SplitMix64` 契约模糊测试、`vitro replay`、AOT 原生编译、`vitro-edit` AST 编辑协议与 8 子命令 CLI。 |
-| **`v2.0` 模块与抽象** | 从单文件脚本升级为多文件工程 | 引入 `vitro.toml`、`import`/`pub` 可见性边界、泛型 `<T>`、一等公民 `Fn` 与闭包、保留注释格式化、`env`/`fs`/`json`/`hash`/`http` 标准库及 `examples/task_hub` + Cookbook 1–10 章。 |
-| **`0.0.1` 独立工具链与生产能力** | 对标工程化后端与高频 Agent 协作 | 先后落地 Cargo 对齐 19 子命令 CLI 与零 `rustc` Bundle、多核结构化并发、Trait/约束泛型/`async`/`await`、P0（JSON Codec/HTTPS/SQLite/PG）、P1（`Arc::make_mut` CoW + 栈式字节码 VM）与 P2（默认方法/关联类型/`dyn Trait`/`vitro lsp`）。 |
+| **`v2.0` 模块与抽象** | 从单文件脚本升级为多文件工程 | 引入 `vitro.toml`、`import`/`pub` 可见性边界、泛型 `<T>`、一等 `Fn` 与闭包、保留注释格式化、`env`/`fs`/`json`/`hash`/`http` 标准库及 `examples/task_hub` 综合工程（`spec-v2.md`）。 |
+| **`0.0.1` 独立工具链与生产能力** | 对标工程化后端与高频 Agent 协作 | 先后落地 Cargo 对齐 CLI 与零 `rustc` Bundle、多核结构化并发、Trait/约束泛型/`async`/`await`、P0（JSON Codec/HTTPS/SQLite/PG）、P1（`Arc::make_mut` CoW + 栈式字节码 VM）与 P2（默认方法/关联类型/`dyn Trait`/`vitro lsp`）。 |
+| **`0.0.1` 云原生系统栈与训练飞轮** | 覆盖系统级 I/O、可观测/安全审计与模型协同 | 交付 `Bytes`/`ByteBuf`/`bits`、`CancelToken`/`AtomicInt`/`RwCell`、`kqueue`/`epoll` 异步 TCP 反应堆、`crypto`/`tls`/`proto`/`compress`/`regex`/`time`/`otel`/二进制 `fs`/`sys` 与显式 `ffi.unsafe`；完善 22 子命令（`audit`/`profile`/`debug --dap`/`edit batch`/`check --cache`/远程包缓存）、`libvitro_prelude.rlib` 预编译缓存与 V2 QLoRA/GRPO 飞轮。 |
 
 ---
 
@@ -31,11 +33,11 @@ flowchart LR
 
 在规划下一阶段需求前，先明确当前 `0.0.1` 已稳定可用与尚未覆盖的边界：
 
-- **已稳定交付**：纯 `std` 零外部依赖编译器与字节码 VM、零 `rustc` Bundle 构建、`--backend native` 原生 AOT、多文件包与本地路径依赖 + `vitro.lock`、结构化并发（`Task`/`Channel`/`parallel_map`）、Trait（含默认方法、关联类型、`dyn Trait`）、`async`/`await` 与 `async_io` 反应堆、JSON Codec / HTTPS / SQLite / PostgreSQL v3、确定性 `mock`/Trace 回放、`vitro edit` 与内置 `vitro lsp`。
+- **已稳定交付**：纯 `std` 零外部依赖编译器与栈式字节码 VM、零 `rustc` Bundle 构建、`--backend native` 增量原生 AOT（含共享预编译 `libvitro_prelude.rlib` 缓存）、多文件包与本地路径 / `url` / `registry` 依赖（含 SHA-256 校验与 `$VITRO_CACHE_DIR/registry/` 缓存）+ `vitro.lock`、结构化并发（`Task`/`Channel`/`recv_timeout`/`parallel_map`/`CancelToken`/`AtomicInt`/`RwCell`）、Trait（含默认方法、关联类型、`dyn Trait`）、`async`/`await` 与 `kqueue`/`epoll` 非阻塞反应堆、云原生系统标准库（`Bytes`/`ByteBuf`/`bits`/`crypto`/`tls`/`proto`/`compress`/`regex`/`time`/`otel`/二进制 `fs`/`sys`/`ffi.unsafe`/JSON Codec/HTTPS/SQLite/PostgreSQL v3）、确定性 `mock`/Trace 回放、22 子命令工具链（含 `audit`/`profile`/`debug --dap`/`check --cache`/`edit batch` 精简 JSON 与 exit-0 契约及 `vitro lsp`）以及 V2 QLoRA/GRPO 训练飞轮。
 - **尚未覆盖（当前边界）**：
-  1. **仅支持本地路径依赖**：`vitro.toml` 当前通过 `{ path = "..." }` 与 `vitro.lock` 管理本地包，尚无远程包仓库与语义版本求解器；
-  2. **原生后端仍经由 Rust/`rustc` 降级**：`--backend native` 依赖本机 `rustc` 编译生成的 Rust 代码，大工程冷编译耗时（数百毫秒）仍高于直接机器码生成；
-  3. **语言底层交互与生态规模**：暂未开放通用 C FFI ABI 与 `unsafe` 底层内存块，标准库与外部生态仍处于早期自举阶段。
+  1. **包依赖尚未包含完整 SemVer 约束求解器与官方托管公共注册表**：当前已支持 `url`/`registry` 拉取、SHA-256 校验与本地内容寻址缓存，但多版本冲突自动求解与公共托管注册表服务尚未上线；
+  2. **原生后端仍经由 Rust/`rustc` 降级**：尽管已通过预编译 `libvitro_prelude.rlib` 与 `-C incremental` 显著提速，冷构建仍依赖本机 `rustc` 工具链，尚未切换到直接机器码后端；
+  3. **LSP 跨文件重构与模型推理能力持续打磨**：内置 LSP 尚缺跨文件重命名与全工程引用查找；V2 微调模型在复杂跨能力系统题上的生成稳定性仍有提升空间。
 
 ---
 
@@ -43,8 +45,7 @@ flowchart LR
 
 | 优先级 | 方向 | 核心目标与预期收益 |
 | --- | --- | --- |
-| **R1** | **精简 Agent 工具协议输出与退出码契约** | 根据 Cookbook 第 11 章场景 5（`pi + glm-5.3-flash`）真实实测暴露的摩擦点，为 `vitro edit --json` 增加精简 diff/摘要输出模式并区分“编辑已落盘但存在待修诊断”的退出码，显著降低 AI Agent 轮次与 Token 消耗。 |
-| **R2** | **包注册表与版本管理生态** | 在现有 `vitro.toml` / `vitro.lock`（`sha256:` 校验和）基础上，设计集中式/联邦包索引协议、版本约束解析（SemVer）与签名校验，支撑跨团队复用。 |
-| **R3** | **去 `rustc` 直接原生后端（Cranelift / LLVM）** | 用直接 IR/机器码后端替代 `--backend native` 对 `rustc` 的调用，把原生 AOT 编译延迟压低至与 VM 同量级，并彻底移除生产构建对 Rust 工具链的运行时依赖。 |
-| **R4** | **受控 C FFI 与系统互操作** | 在不破坏显式 `effects` 边界的前提下，设计带有显式能力标识（如 `effects [ffi.unsafe]`）的 C ABI 外部函数绑定机制，便于对接成熟加密硬件库、数据库原生驱动与系统库。 |
-| **R5** | **标准库、LSP 与调试体验深化** | 扩充正则、压缩、增量编译缓存、LSP 重命名/引用查找/语义高亮，以及更丰富的内置基准与示例模板库。 |
+| **R1** | **去 `rustc` 直接原生后端（Cranelift / LLVM）** | 用直接 IR/机器码后端替代 `--backend native` 对 `rustc` 的调用，把原生 AOT 编译延迟压低至与 VM 同量级，并彻底移除生产构建对 Rust 工具链的运行时依赖。 |
+| **R2** | **完整 SemVer 约束求解器与官方公共注册表服务** | 在现有 `vitro.toml`、`vitro.lock` 与 `url`/`registry` 内容寻址缓存之上，构建完整语义版本（SemVer）冲突求解器、签名校验与集中式/联邦托管注册表服务端。 |
+| **R3** | **LSP 跨文件重命名与全工程引用查找** | 为 `vitro lsp` 补齐 `textDocument/rename`、全工程 `textDocument/references`、语义高亮与跨模块诊断关联，支撑中大型团队 IDE 重构体验。 |
+| **R4** | **V3 / Qwen4 模型训练迭代** | 基于 `config_v2.json` 规划的下一代基座（如 `Qwen4-35B-A3B`）迭代 V3 数据飞轮与 RLVR 奖励策略，重点突破多能力组合、协议编解码与复杂系统级测试一次通过率。 |

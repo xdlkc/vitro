@@ -48,7 +48,11 @@
 **白话解读**：
 1. **为什么 Vitro 检查这么快？** 它没有 Rust 的宏展开、复杂 Trait 求解和生命周期借用推理，前端纯内存直跑，所以 `vitro check` 比 `rustc` 快 **10 倍**。
 2. **为什么默认 `bundle` 打包只要 2 ms？** 它把检查通过的模块打包成带 `#!/bin/sh` 引导头的轻量脚本（`task_hub` 4 个文件仅 `8.2 KiB`），全程不碰 `rustc`；代价是每次启动会多一次 `/bin/sh` 子进程开销（所以 Bundle 启动 `6.83 ms` 比直接 `vitro run` 的 `2.27 ms` 慢约 4 ms）。
-3. **为什么 `--backend native` 构建较慢（145–315 ms）？** 因为 `0.0.1` 的原生后端会生成 Rust 代码再调本机 `rustc -O` 编译；但编出来的二进制体积（`459.8 KiB`）和启动速度（`3.16 ms`）与手写 Rust 几乎完全一致。
+3. **为什么 `--backend native` 构建较慢（145–315 ms）？** 因为首次测试采样时原生后端每次都要生成完整 Rust 代码（含共享运行时）再调本机 `rustc -O` 全量编译；但编出来的二进制体积（`459.8 KiB`）和启动速度（`3.16 ms`）与手写 Rust 几乎完全一致。
+
+> **演进注记（后续迭代已落地）**：针对上述开发闭环痛点，后续迭代已落地两项关键加速：
+> 1. **`vitro check --cache` 增量检查缓存**：基于模块源码、依赖元信息与 `vitro.toml` 的 SHA-256 摘要复用 `.vitro-cache/` 诊断缓存（命中即直接返回）；
+> 2. **`libvitro_prelude.rlib` 预编译原生缓存与增量 `rustc`**：`--backend native` 现将共享运行时预先编译为 `target/vitro-native/prelude-<hash>/libvitro_prelude.rlib`（跨项目复用），并将用户模块拆分为独立 `.rs` 文件配合 `rustc -C incremental=...` 增量链接，`.build_stamp` 命中时直接跳过重编（详见[第 12 章](./12-toolchain-debug-and-agent-workflow.md)）。
 
 ---
 
@@ -69,6 +73,8 @@
 2. **为什么 VM 跑 50 万素数会停下来？** Vitro VM 故意设了 **200 万步执行上限**（`step_limit_exceeded`），专门防止 AI 写出死循环卡死测试管道；真正跑重计算任务时直接用 `--backend native` 即可。
 3. **为什么 Python 在 SHA-256 上反而最快？** Python 的 `hashlib` 底层直接调用了 OpenSSL 在 Apple Silicon 上的 **ARMv8 硬件加密指令**；而 Vitro `0.0.1` 与本次对照的纯 `std` Rust 为了保持“零外部依赖”，使用的是纯软件位运算实现。
 
+> **演进注记（后续迭代已落地）**：在保持零外部 Rust crate 依赖的前提下，后续迭代在标准库补齐了纯 `std` 的线性时间 Thompson NFA 正则引擎（`regex`）、`compress.{lz4_compress, lz4_decompress, crc32}`、`crypto`（HMAC-SHA256、JWT HS256、ChaCha20-Poly1305 AEAD）以及 `proto`（Protobuf v3 / gRPC / WebSocket）；对于确需接入宿主 C 库或硬件加速原语的场景，语言现已支持受控的显式 `effects [ffi.unsafe]`（`ffi.call_c` / `ffi.call_c_bytes` / `ffi.exec_plugin`，参见[第 10 章](./10-systems-stdlib-and-interop.md)）。同时，开发态 VM 仍保留 200 万步安全护栏与栈式字节码执行器。
+
 ---
 
 ### 场景 3：后端业务流水线——500 条订单 JSON 过滤与契约计算
@@ -83,10 +89,14 @@
 | **Vitro `0.0.1` VM** | `103.43 ms` | 99.34–141.68 ms | 慢 `28.6×` |
 | **Vitro `0.0.1` Bundle** | `114.25 ms` | 104.12–277.44 ms | 慢 `31.6×` |
 
-**坦诚剖析——为什么 Vitro Native (`10.12 ms`) 慢于手写 Rust (`3.62 ms`)？**
-1. **`List.push` 还没做写时复制（CoW）**：Vitro `0.0.1` 的值语义列表每次 `orders = orders.push(o)` 都会拷贝整个底层数组，500 条数据累计产生平方级搬运；Rust `Vec::push` 是原地追加。
-2. **JSON 按原始字符串重复扫描**：当前 `json.get_int` / `json.get_str` 每次都要重扫原字符串（连同 `parse_object` 每单共扫 5 遍），Rust 和 Python 只解析 1 次后直接查字典。
+**坦诚剖析——为什么首次采样时 Vitro Native (`10.12 ms`) 慢于手写 Rust (`3.62 ms`)？**
+1. **`List.push` 当时尚未做写时复制（CoW）**：采样快照版本中每次 `orders = orders.push(o)` 都会拷贝整个底层数组，500 条数据累计产生平方级搬运；Rust `Vec::push` 是原地追加。
+2. **JSON 按原始字符串重复扫描**：`json.get_int` / `json.get_str` 每次都要重扫原字符串（连同 `parse_object` 每单共扫 5 遍），Rust 和 Python 只解析 1 次后直接查字典。
 3. **运行时契约与闭包分发开销**：Vitro 保留了每单的 `requires`/`ensures` 断言校验以及 `Arc<dyn Fn>` 动态分发，而手写 Rust 是零开销内联循环。
+
+> **演进注记（后续迭代已落地）**：上述 1、2 号瓶颈在 P1/P2 迭代中均已系统性修复（上表保留首次基准采样时刻的实测数字）：
+> - **`Arc::make_mut` 写时复制（CoW）与栈式字节码 VM**：虚拟机（`crates/vitro-vm/src/bytecode.rs`）已升级为密集整型槽位的扁平栈式字节码 VM，原生与 VM 均识别 `xs = xs.push(v)` / `m = m.set(k, v)` / `m = m.remove(k)` 自更新模式并编译为 `ListPushLocal` / `MapSetLocal` / `MapRemoveLocal`（原生侧为 `VitroList`/`VitroMap` + `std::mem::take` + `__vt_*_owned`），通过 `Arc::make_mut` 实现均摊 $O(1)$ 原地追加，同时保持历史快照不可变；
+> - **结构化 JSON 编解码与零拷贝缓冲**：新增一次解析直出强类型结构体的 `json.decode::<T>` / `json.encode`（不再逐字段重扫原字符串），以及纯 `std` 的 `Bytes` CoW 切片与 `ByteBuf` 可变写入缓冲。
 
 ---
 
@@ -132,6 +142,12 @@
    - `vitro edit` 在文件还有待修错误（如 `E2002`）时会返回非零退出码 `1`，导致 Agent 习惯性写的 `vitro edit ... && vitro edit ...` 短路中断、被迫多花一轮重试。
 3. **Vitro 真正的不可替代性在“确定性安全收口”**：`vitro check` 在第 1 秒就靠 `E2001` 揪出了权限越权写入，`vitro edit add-variant` 立刻自动标出了所有受 `Refunded` 影响的 `E2002` 函数，最后还零 `rustc` 完成了 `mock` 录制与离线 `vitro replay`（纯工具链 5 步总耗时仅 **`12.44 ms`**，不到整个 Agent 耗时的 **0.03%**）。把 `vitro edit` 加上精简输出开关并优化退出码后，轮次与 Token 还有巨大的下降空间。
 
+> **演进注记（后续迭代已落地）**：本次基准直接指出的两项 CLI 摩擦已全部修复落地，并新增了面向 Agent 与 IDE 排障的工具链能力：
+> - **`vitro edit batch` 原子批量编辑**：Agent 可在单次命令中通过 `--ops '<json>'` 或 `--ops-file` 串联多个 `add-variant`、`add-effect`、`replace-fn` AST 改写，末尾统一重检，任一步失败则原子回滚；
+> - **默认省略 `formatted_source`（按需 `--include-source`）**：避免每次编辑把整份源码重复塞入 LLM 上下文；
+> - **成功应用默认退出码 `0`（按需 `--strict-exit`）**：只要 `applied: true`（AST 编辑本身合法），默认即返回 `0`（待修 `E2002`/`E2001` 仍在 `diagnostics[]` 中精确报告），支持直接用 `&&` 串联多步工具调用；
+> - **配套分析与调试工具**：新增特权副作用静态审计 `vitro audit --json`、VM 耗时剖析与火焰图 `vitro profile [--json | --flamegraph]`、内置 `vitro lsp --stdio` 以及 `vitro debug --dap` 源码级调试服务（详见[第 12 章](./12-toolchain-debug-and-agent-workflow.md)）。
+
 ---
 
 ## 第二部分：五语言后端全景横评（Vitro 0.0.1 vs Rust / Go / Java / Python）
@@ -159,7 +175,7 @@
 | **部署产物** | Bundle（几 KiB）或 Native（~500 KiB） | 单文件原生二进制 | 单文件静态二进制（2–15 MiB） | `.jar` + JRE | `.py` + `venv` + C 扩展 |
 | **最小容器镜像** | ~2–15 MiB (`scratch`/`distroless`) | ~2–15 MiB | ~5–20 MiB | ~80–250 MiB | ~120–250 MiB+ |
 | **并发调度** | OS 线程 + `Channel` + `async`/`await` + `async_io` 反应堆 | OS 线程 + `tokio` 协程 | **M:N `goroutine`** + `netpoller` | OS 线程 + **虚拟线程** | 受 **GIL** 限制 / `asyncio` |
-| **系统调用 / FFI** | 全走显式 `capability`（无裸 C FFI） | 一等零开销 C FFI | `cgo`（有切栈成本） | JNI / FFM | C-API 生态极强 |
+| **系统调用 / FFI** | 业务 I/O 全走显式 `capability`；宿主 C 库/插件通过受控 `effects [ffi.unsafe]`（`ffi.call_c` / `call_c_bytes` / `exec_plugin`）显式隔离 | 一等零开销 C FFI | `cgo`（有切栈成本） | JNI / FFM | C-API 生态极强 |
 
 ### 3. AI Agent 协作体验
 
@@ -183,19 +199,19 @@
 | 业务场景 | 首选 | 备选 | Vitro `0.0.1` 现阶段是否适合 |
 | --- | --- | --- | --- |
 | **数据库内核、网络代理、极低延迟基建** | **Rust** | C++ / Go | 不建议替代 Rust（缺少零拷贝指针与精细内存布局控制） |
-| **万级并发微服务网关、云原生基础设施** | **Go** | Rust | 中小并发可用 `http.serve` 与 `async_io` 反应堆；万级协程仍待 M:N 调度器 |
+| **万级并发微服务网关、云原生基础设施** | **Go** | Rust | 中小及中等高并发可用 OS 原生 `kqueue`/`epoll` + 有界工作池驱动的 `async_io` 与 `tcp.*_async` 反应堆；百万级极轻协程仍更适合 Go/Rust |
 | **大型企业级 ERP / 金融中间件集成** | **Java** | Go / Rust | 不适合（缺少 ORM、主流数据库与消息中间件驱动） |
 | **AI 编排、数据分析、快速胶水脚本** | **Python** | TypeScript / Go | 不争抢该场景（Vitro 定位于强静态后端，而非动态脚本） |
 | **AI Agent 主导开发/审计的规则引擎、状态机、账本与合规服务** | **Vitro `0.0.1`** | Rust + 严苛 Lint | **最契合**：`12 ms` 闭环验证、防越权写入、自动契约测试、离线回放 |
 
 ### 诚实面对 Vitro `0.0.1` 的当前边界与近期演进
 
-> 下文场景 1–5 保留首次基准采样时刻的实测数字；在随后的 P0–P2 演进中，JSON 结构体编解码（`json.encode`/`decode::<T>`）、HTTPS/`http.request`、嵌入式 SQLite 与纯 `std` PostgreSQL v3 协议客户端、`List`/`Map` 写时复制（CoW）、栈式字节码 VM、Trait 默认方法/关联类型/`dyn Trait` 以及 `vitro lsp` 均已合入同一 `0.0.1` 主干，详见[第 14 章](./14-production-io-cow-and-lsp.md)。
+> 上文场景 1–5 保留首次基准采样时刻的实测数字；在随后的迭代演进中，JSON 结构体编解码（`json.encode`/`decode::<T>`）、HTTPS/`http.request`、嵌入式 SQLite 与纯 `std` PostgreSQL v3 协议客户端、远程 URL/注册表包缓存（`vitro add --url`/`--registry` + `$VITRO_CACHE_DIR`）、`List`/`Map`/`Bytes` `Arc::make_mut` 写时复制（CoW）+ 栈式字节码 VM、`ByteBuf`/`crypto`/`tls`/`proto`/`compress`/`regex`/`time`/`otel` 与受控 `ffi.unsafe`、`kqueue`/`epoll` 反应堆、Trait 默认方法/关联类型/`dyn Trait`、`vitro check --cache`、`libvitro_prelude.rlib` 预编译缓存、22 个 CLI 子命令（含 `audit`/`profile`/`lsp`/`debug --dap`）以及 `vitro edit batch` 均已合入同一 `0.0.1` 主干，详见[第 8–10 章](./08-modules-packages-and-data-io.md)与[第 12 章](./12-toolchain-debug-and-agent-workflow.md)。
 
 1. **Trait 有意保持无生命周期的局部可推理模型**：已支持 `trait` 默认方法、关联类型（`type Item` / `Self::Item` / `T::Item`）、动态分发对象（`dyn Trait`）与 `<T: TraitA + TraitB>` 静态多态，仍刻意不引入 `'a` 生命周期参数与过程宏。
-2. **暂无 M:N 无栈/有栈协程池**：已支持 `async fn` / `.await` / `Future<T>` 与纯 `std` 非阻塞 `async_io` 反应堆，但异步任务仍由工作线程池配合反应堆驱动，万级以上高扇出协程并发吞吐尚不及 Go `goroutine` 或 Rust `tokio`。
-3. **原生 AOT 后端当前仍调用本地 `rustc`**：`List`/`Map` 已具备 `Arc::make_mut` 写时复制且 VM 已升级为栈式字节码执行器，但 `--backend native` 仍依赖 `rustc`（未来可通过 Cranelift 后端进一步缩短原生构建耗时）。
-4. **公网生态与大模型预训练语料仍在起步期**：已提供 `sqlite`/`pg`/HTTP(S)/JSON 及内置 `vitro lsp`，实际工程仍建议配合 `docs/cookbook/`、`skills/vitro/SKILL.md`、`vitro doc` 与 `vitro check --json` 使用。
+2. **暂无百万级无栈协程调度器**：已落地基于 `kqueue`/`epoll`/`poll` 的非阻塞 `tcp.*_async` 与 `async_io` 反应堆及有界工作池（`async fn` / `.await` / `Future<T>`），兼顾确定性测试与主流网络吞吐，但超大规模百万级协程扇出仍不及 Go `goroutine` 或 Rust `tokio`。
+3. **原生 AOT 后端当前仍调用本地 `rustc`（已带预编译与增量缓存）**：`List`/`Map`/`Bytes` 已具备 `Arc::make_mut` 写时复制且 VM 已升级为栈式字节码执行器，`--backend native` 亦已通过 `libvitro_prelude.rlib` 预编译共享运行时与 `-C incremental=...` 大幅缩短增量重编耗时，但首次原生编译仍依赖本机存在 `rustc`。
+4. **公网生态与大模型预训练语料仍在起步期**：现已支持本地路径、远程 URL 归档与 HTTP(S)/文件注册表依赖及 `$VITRO_CACHE_DIR` SHA-256 缓存，但公共包生态与 LLM 原生语料仍在积累，实际工程仍建议配合 `docs/cookbook/`、`skills/vitro/SKILL.md`、`vitro doc`、`vitro check --json` 与 `vitro lsp` 使用。
 
 ---
 
@@ -691,3 +707,7 @@ Step 5 (`vitro replay --json`) 离线重放回执：
 ```
 
 </details>
+
+---
+
+> 上一章：[第 10 章：云原生系统标准库与外部互操作](./10-systems-stdlib-and-interop.md) · 下一章：[第 12 章：双后端构建、调试剖析与 Agent 工作流](./12-toolchain-debug-and-agent-workflow.md) · 返回 [目录](./README.md)

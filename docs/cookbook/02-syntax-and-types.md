@@ -1,6 +1,6 @@
-# 第 2 章：基础语法、值语义、控制流与集合
+# 第 2 章：基础语法、值语义、CoW 与二进制原语
 
-Vitro 的基础语法借鉴了 Rust 的清晰表达式风格，但在内存模型上做了刻意减法：**默认不可变值语义 + 显式局部可变性（`let mut`）**。你不需要在业务逻辑中声明生命周期 `'a` 或手动管理指针借用，从而把注意力集中到数据流转、控制流完整性以及类型安全上。
+Vitro 的基础语法借鉴了 Rust 的清晰表达式风格，但在内存模型上做了刻意减法：**默认不可变值语义 + 显式局部可变性（`let mut`）+ `Arc::make_mut` 写时复制（CoW）**。你不需要在业务逻辑中声明生命周期 `'a` 或手动管理指针借用，同时集合与二进制缓冲区仍能保持均摊 $O(1)$ 追加与零污染快照语义。
 
 ---
 
@@ -16,6 +16,8 @@ Vitro 内建以下基础标量类型：
 | `String` | UTF-8 字符串，支持 `\n`、`\r`、`\t`、`\\`、`\"` | `"hello\nvitro"` |
 | `Unit` | 单元类型 `()`，函数省略 `->` 时的默认返回值 | `()` |
 | `Range` | 整数区间，`a..b`（半开）或 `a..=b`（闭区间） | `0..5`、`1..=10` |
+| `Bytes` | 不可变 CoW 二进制字节缓冲区（底层 `Arc<Vec<u8>>`） | `Bytes::from_string("ok")` |
+| `ByteBuf` | 可变线性字节帧构建器（底层 `Arc<Mutex<Vec<u8>>>`，`.freeze()` 导出 `Bytes`） | `ByteBuf::new()` |
 
 ### 不可变绑定与 `let mut`
 
@@ -36,12 +38,13 @@ fn bad() -> Int {
 }
 ```
 
-### 值语义的直觉
+### 值语义与 `Arc::make_mut` 写时复制（CoW）
 
-在 Vitro 中，包括结构体、`List<T>` 与 `Map<K, V>` 在内的所有值都遵循**值语义（Value Semantics）**：
+在 Vitro 中，包括结构体、`List<T>`、`Map<K, V>` 与 `Bytes` 在内的所有值都遵循严格**值语义（Value Semantics）**，底层通过 `Arc::make_mut` 实现写时复制（Copy-on-Write）：
 
-- 赋值或传参不会让两处代码意外共享同一份暗中修改的可变引用；
-- 调用 `xs.push(v)` 或 `m.set(k, v)` 会返回一个包含更新结果的新集合值，因此需要配合 `let mut` 重新接住返回值：`xs = xs.push(v)`。
+- **零深拷贝快照隔离**：`let snapshot = xs` 仅复制 `Arc` 引用计数（$O(1)$），两处绑定不会互相污染；当后续执行 `xs = xs.push(v)` 时，若仍有 `snapshot` 共享底层数据，`Arc::make_mut` 才按需克隆分离，保证 `snapshot` 保持原样。
+- **自更新原地快路径**：当不存在其他活跃快照（`Arc` 引用计数为 1）且代码写作 `xs = xs.push(v)`、`m = m.set(k, v)` 或 `m = m.remove(k)` 时，字节码 VM（专用 `ListPushLocal`/`MapSetLocal`/`MapRemoveLocal` 指令）与原生 AOT 后端（`std::mem::take` + `__vt_push_owned`/`__vt_set_owned`）均会直接通过 `Arc::make_mut` **原地修改缓冲区**，将循环内 10,000 次追加从 $O(N^2)$ 降至均摊 $O(N)$。
+- **显式帧构建器 `ByteBuf`**：在高频拼装二进制协议包（多次写入字节、字符串或大端 `u32`）时，可使用线性可变构建器 `ByteBuf::new()` / `ByteBuf::with_capacity(cap)` 原地追加，最后通过 `.freeze()` 冻结为不可变 CoW 的 `Bytes`。
 
 ---
 
@@ -88,9 +91,9 @@ fn dead_code() -> Int {
 
 ---
 
-## 2.3 内建纯函数与 `String` / `List` / `Map`
+## 2.3 内建纯函数、集合与二进制原语（`Bytes` / `ByteBuf` / `bits`）
 
-Vitro 提供一组零副作用的全局纯函数与内建集合方法，它们可以在任何纯函数或契约中使用，不需要在 `effects [...]` 中声明副作用：
+Vitro 提供一组零副作用的全局纯函数、集合方法以及纯二进制原语，它们可以在任何纯函数或契约中使用，不需要在 `effects [...]` 中声明副作用：
 
 ### 全局纯函数
 
@@ -109,21 +112,35 @@ Vitro 提供一组零副作用的全局纯函数与内建集合方法，它们�
 
 ### `List<T>` 与 `Map<K, V>`
 
-- **`List<T>`**：
+- **`List<T>`**（`Arc<Vec<T>>` CoW）：
   - `xs[i]`：下标访问返回 `T`（越界会在运行时报错）。
   - `.get(i: Int) -> Option<T>`：安全下标访问，越界时返回 `None`。
   - `.len() -> Int`、`.is_empty() -> Bool`、`.push(v: T) -> List<T>`。
   - 高阶方法 `.map(...)`、`.filter(...)`、`.fold(...)` 与字符串专用 `.join(sep)` 将在第 4 章详细展开。
-- **`Map<K, V>`**：
+- **`Map<K, V>`**（`Arc<BTreeMap<K, V>>` CoW）：
   - `Map::new() -> Map<K, V>`：创建空映射。
   - `m[k]` 或 `.get(k: K) -> Option<V>`：查找键对应的值（不抛异常，缺失返回 `None`）。
   - `.set(k: K, v: V) -> Map<K, V>`、`.remove(k: K) -> Map<K, V>`、`.contains_key(k: K) -> Bool`、`.len() -> Int`。
 
+### 二进制原语：`Bytes`、`ByteBuf` 与 `bits`
+
+在网络协议、文件帧与密码学计算中，Vitro 提供零副作用的二进制原语族：
+
+- **`Bytes`（不可变 CoW 字节缓冲区）**：
+  - 构造：`Bytes::new()`、`Bytes::from_string(s: String)`、`Bytes::from_list(xs: List<Int>)`、`Bytes::from_hex(hex: String) -> Result<Bytes, String>`。
+  - 查询与转换：`.len() -> Int`、`.is_empty() -> Bool`、`.get(i: Int) -> Option<Int>`、`.slice(start: Int, end: Int) -> Bytes`、`.concat(other: Bytes) -> Bytes`、`.push(b: Int) -> Bytes`、`.to_string() -> Result<String, String>`、`.to_hex() -> String`、`.to_list() -> List<Int>`、`.starts_with(prefix: Bytes) -> Bool`、`.find(needle: Bytes) -> Option<Int>`。
+- **`ByteBuf`（可变线性字节构建器）**：
+  - 构造：`ByteBuf::new()`、`ByteBuf::with_capacity(cap: Int)`。
+  - 写入与冻结：`.write_bytes(b: Bytes)`、`.write_string(s: String)`、`.write_u8(v: Int)`、`.write_u32_be(v: Int)`、`.len() -> Int`、`.clear()`、`.freeze() -> Bytes`。
+- **`bits`（位运算与大端编解码）**：
+  - 整数位运算：`bits.and(a, b)`、`bits.or(a, b)`、`bits.xor(a, b)`、`bits.not(a)`、`bits.shl(a, n)`、`bits.shr(a, n)`。
+  - 大端 `u32`：`bits.u32_be(b: Bytes, offset: Int) -> Result<Int, String>`、`bits.put_u32_be(n: Int) -> Bytes`。
+
 ---
 
-## 2.4 完整可运行示例：文本词频与统计
+## 2.4 完整可运行示例：词频统计、CoW 快照与二进制帧打包
 
-下面是一个完全自包含、可直接通过 `vitro check`、`vitro run` 与 `vitro test` 的完整示例，串联了不可变/可变绑定、`for`/`while`/`break`/`continue`、`String` 方法与 `Map` 值语义操作：
+下面两个独立可运行的示例分别演示了基础集合/控制流，以及 CoW 快照隔离与 `ByteBuf` / `Bytes` / `bits` 二进制帧编解码：
 
 ```vitro
 module cookbook::ch02_basics
@@ -194,9 +211,50 @@ test "ch02 basics and collections" {
 }
 ```
 
+第二个示例展示 `Arc::make_mut` CoW 快照隔离，以及 `ByteBuf`、`Bytes` 与 `bits` 如何零副作用完成帧头拼装与解析：
+
+```vitro
+module cookbook::ch02_cow_and_bytes
+
+fn encode_packet(flags: Int, payload: Bytes) -> Bytes {
+  let buf = ByteBuf::with_capacity(6 + payload.len())
+  buf.write_u8(bits.and(flags, 255))
+  buf.write_u8(1)
+  buf.write_u32_be(payload.len())
+  buf.write_bytes(payload)
+  buf.freeze()
+}
+
+fn decode_payload_len(frame: Bytes) -> Result<Int, String> {
+  if frame.len() < 6 {
+    return Err("frame too short")
+  }
+  bits.u32_be(frame, 2)
+}
+
+test "cow snapshot isolation and binary framing" {
+  let mut xs = [10, 20]
+  let snapshot = xs
+  xs = xs.push(30)
+  assert(snapshot.len() == 2 && xs.len() == 3, "List CoW keeps snapshot intact")
+
+  let mut m: Map<String, Int> = Map::new().set("a", 1)
+  let m_snap = m
+  m = m.set("b", 2)
+  assert(!m_snap.contains_key("b") && m.len() == 2, "Map CoW keeps snapshot intact")
+
+  let payload = Bytes::from_string("ping")
+  let frame = encode_packet(bits.or(1, bits.shl(1, 2)), payload)
+  assert(frame.get(0) == Some(5), "flags byte = 0b101")
+  assert(decode_payload_len(frame) == Ok(4), "u32_be length matches")
+  assert(frame.slice(6, frame.len()).to_string() == Ok("ping"), "payload roundtrips")
+}
+```
+
 ---
 
 ## 小结与练习
 
-- **核心要点**：默认 `let` 不可变、显式 `let mut`、值语义集合更新需要回赋、`if`/`match` 表达式要求所有可执行路径都有一致的返回值。
-- **动手练习**：尝试在上面的示例中新增一个函数 `normalize_tags(raw: String) -> List<String>`，将输入按逗号切分、去除空白与空字符串，并在 `test` 块中用 `assert` 验证结果长度与元素内容。
+- **核心要点**：默认 `let` 不可变、显式 `let mut`、基于 `Arc::make_mut` 的值语义 CoW 兼顾快照安全与循环原地追加性能、`Bytes`/`ByteBuf`/`bits` 构成纯二进制处理底座。
+- **动手练习**：扩展 `encode_packet`，为帧尾追加一个由 `bits.put_u32_be(payload.len())` 生成的简单校验字段，并在 `test` 中用 `Bytes.slice` 验证。
+- **导航**：上一章：[第 1 章：环境准备、Hello Vitro 与 CLI 工具链](./01-getting-started.md) · 下一章：[第 3 章：代数数据类型、模式匹配与可恢复错误](./03-algebraic-types-and-matching.md)

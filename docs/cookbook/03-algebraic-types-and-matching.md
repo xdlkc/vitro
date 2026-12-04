@@ -66,7 +66,7 @@ Vitro 没有 `null`、`nil` 或 `undefined`，也没有隐式异常抛出机制�
 
 同理，在返回 `Option<T>` 的函数内部，也可以对 `Option<U>` 表达式使用 `?`：遇到 `None` 时立即早退返回 `None`。
 
-> 如果在返回普通类型（如 `Int`）的函数内误用 `?`，或者两个 `Result` 的错误类型 `E` 不兼容，检查器会报错 **`E2003`**。
+> 如果在返回普通类型（如 `Int`）的函数内误用 `?`，或者两个 `Result` 的错误类型 `E` 不兼容，检查器会报错 **`E2003`**。当函数同时携带返回类型、副作用与契约时，头部子句顺序必须严格写作 `-> Result<T, E> effects [...] requires ... ensures ...`（详见第 6 章）。
 
 ---
 
@@ -182,3 +182,4 @@ test "ch03 adt matching and ? propagation" {
 
 - **核心要点**：`struct` 聚合字段、`enum` 描述有限状态集合、`match` 强制穷尽性（`E2002`）、`Option` / `Result` + `?` 让每条异常路径显式出现在签名和分支中。
 - **动手练习**：在上面的示例里给 `OrderError` 增加一个变体 `BlacklistedUser(String)`，然后运行 `vitro check`，观察编译器如何通过 `E2002` 精准定位需要同步更新的 `match` 分支。
+- **导航**：上一章：[第 2 章：基础语法、值语义、CoW 与二进制原语](./02-syntax-and-types.md) · 下一章：[第 4 章：泛型、Trait 接口、关联类型与闭包](./04-generics-traits-and-closures.md)

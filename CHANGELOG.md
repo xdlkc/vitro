@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added `vitro edit batch` (`--ops`, `--ops-file`, or stdin) for atomic multi-step AST semantic edits in a single CLI call.
 - Added `--include-source` and `--strict-exit` flags to `vitro edit`.
 - Added `CHANGELOG.md` following Keep a Changelog and SemVer conventions.
-- Organized repository documentation into a 4-layer `docs/` structure covering `docs/roadmap/` (requirements and iteration milestones), `docs/architecture/` (system architecture and language specs), [docs/cookbook/](./docs/cookbook/README.md) (14-chapter practical guide), and `docs/guide/` (installation, CLI reference, stdlib, and agent workflows).
+- Organized repository documentation into a 4-layer `docs/` structure covering `docs/roadmap/` (requirements and iteration milestones), `docs/architecture/` (system architecture and language specs), [docs/cookbook/](./docs/cookbook/README.md) (13-chapter thematic practical guide), and `docs/guide/` (installation, CLI reference, stdlib, and agent workflows).
 
 ### Changed
 
@@ -39,6 +39,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Breaking**: `vitro edit` now exits with status `0` whenever AST edits apply cleanly (`applied: true`), even if follow-up static check diagnostics remain (`ok: false`); pass `--strict-exit` to exit `1` when check errors remain.
 - Compressed [skills/vitro/SKILL.md](./skills/vitro/SKILL.md) to reduce cold-start token usage and guide coding agents to batch edits and chain commands.
 - Overhauled [README.md](./README.md) and [README.zh-CN.md](./README.zh-CN.md) into a manifesto-style bilingual introduction presenting Vitro's agent-first design philosophy, language positioning, and navigation into the 4-layer documentation tree.
+- Reorganized [docs/cookbook/](./docs/cookbook/README.md) into a thematic 13-chapter curriculum (covering generics/traits/closures in Ch 4, modules/packages/data I/O in Ch 8, concurrency & async reactor in Ch 9, cloud-native systems stdlib & FFI in Ch 10, toolchain/DAP/audit/profile/agent workflow in Ch 12, and capstone systems services in Ch 13) and synchronized [docs/README.md](./docs/README.md), [docs/roadmap/](./docs/roadmap/README.md), [docs/architecture/README.md](./docs/architecture/README.md), [docs/guide/](./docs/guide/README.md), [training/README.md](./training/README.md), [README.md](./README.md), and [README.zh-CN.md](./README.zh-CN.md).
 
 ## [0.0.1] - 2026-12-03
 

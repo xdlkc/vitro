@@ -1,6 +1,6 @@
 # 第 1 章：环境准备、Hello Vitro 与 Cargo 对齐工具链
 
-本章带你完成一次性 `vitro` 工具链安装，编写并运行第一个 `.vt` 程序，使用 `vitro new` / `vitro init` 初始化多文件工程，并熟悉 **Vitro 0.0.1** 的全部 18 个 Cargo 对齐 CLI 子命令。
+本章带你完成一次性 `vitro` 工具链安装，编写并运行第一个 `.vt` 程序，使用 `vitro new` / `vitro init` 初始化多文件工程，并熟悉 **Vitro 0.0.1** 的全部 22 个 Cargo 对齐 CLI 子命令。
 
 ---
 
@@ -111,34 +111,60 @@ vitro build --release --backend native
 
 ---
 
-## 1.4 全部 18 个 Cargo 对齐 CLI 子命令速查
+## 1.4 全部 22 个 Cargo 对齐 CLI 子命令速查
 
-`vitro --help` 列出工具链支持的全部 18 个子命令。在包含 `vitro.toml` 的目录下省略路径参数时默认作用于 `.`；`check`、`test`、`fmt` 传入目录时也能同时识别 `vitro.toml` 子工程与独立 `.vt` 文件：
+`vitro --help` 列出工具链面向用户的全部 **22 个子命令**（另含一个供 `--backend bundle` 可执行头内部调用的隐藏命令 `vitro __exec <bundle_file> [args...]`）。在包含 `vitro.toml` 的目录下省略路径参数时默认作用于 `.`；`check`、`test`、`fmt` 传入目录时也能同时识别 `vitro.toml` 子工程与独立 `.vt` 文件。
+
+### 1. 工程与依赖管理（7 个）
 
 | 子命令 | 完整用法 | 核心作用 |
 | --- | --- | --- |
 | `new` | `vitro new <dir>` | 创建包含 `vitro.toml`（`0.0.1`）、`src/models.vt`、`src/main.vt` 与 `.gitignore` 的工程 |
 | `init` | `vitro init [dir]` | 在已有目录（默认 `.`）初始化 `vitro.toml`（`0.0.1`）与 `src/main.vt`（不覆盖已有 `src/main.vt`） |
-| `add` | `vitro add <name> --path <dir>` | 校验目标目录存在 `vitro.toml`，添加到 `[dependencies]` 并重新生成 `vitro.lock` |
-| `remove` | `vitro remove <name>` | 从 `./vitro.toml` 移除依赖并更新 `vitro.lock` |
-| `check` | `vitro check [--json] [path...]` | 执行类型、泛型、闭包、副作用（`E2001`）、循环控制、`match` 穷尽性（`E2002`）、不可达警告（`W3002`）与跨模块可见性（`E1003`/`E1004`）检查 |
-| `build` | `vitro build [--release] [--backend bundle\|native] [--emit-rust] [-o <output>] [path]` | 静态检查后构建至 `target/debug/<pkg>` 或 `target/release/<pkg>`（默认 `bundle` 无需 `rustc`；`native` 调用 `rustc -O`） |
+| `add` | `vitro add <name> (--path <dir> \| --url <url> \| --registry <url> [--version <ver>]) [--sha256 <hash>]` | 添加本地路径、远程 URL 或注册表依赖到 `[dependencies]`（远程包缓存至 `$VITRO_CACHE_DIR/registry/`）并更新 `vitro.lock` |
+| `remove` | `vitro remove <name>` | 从 `./vitro.toml` 移除依赖并重新生成 `vitro.lock` |
+| `tree` | `vitro tree [--json] [path]` | 输出包依赖与模块 `import` 关系树 |
+| `metadata` | `vitro metadata [--json] [path]` | 输出包清单、依赖、已解析模块与入口元信息 |
+| `clean` | `vitro clean [path]` | 清理工程 `target/` 构建输出目录 |
+
+### 2. 检查、审计、剖析、运行、测试与回放（6 个）
+
+| 子命令 | 完整用法 | 核心作用 |
+| --- | --- | --- |
+| `check` | `vitro check [--json] [--cache] [--cache-dir <dir>] [path...]` | 执行类型、Trait 约束、闭包、副作用（`E2001`）、循环控制、`match` 穷尽性（`E2002`）、不可达警告（`W3002`）与跨模块可见性检查；`--cache` 启用基于 SHA-256 摘要的 `.vitro-cache/` 增量复用 |
+| `audit` | `vitro audit [--json] [path]` | 静态审计全部函数及 `impl` 方法的直接与传递调用链，报告触及特权副作用（`ffi.unsafe`、`net.tcp`、`net.http`、`fs.write`、`db.write`、`sys.signal`）的条目 |
+| `profile` | `vitro profile [--json] [--flamegraph] [path] [-- <args...>]` | 在 VM 剖析器下执行 `fn main()`（含 `async fn main()`），输出函数耗时表、JSON 报告或 `--flamegraph` 折叠调用栈 |
 | `run` | `vitro run [--release] [--json] [path] [-- <args...>]` | 静态检查后在确定性 VM 中执行 `fn main()`，并将 `-- <args...>` 透传给 `env.args()` |
 | `test` | `vitro test [--json] [--trace-dir <dir>] [path...]` | 运行 `test` 单元测试（含 `mock` 覆写）及 24 轮 `SplitMix64` 契约属性模糊测试，并可选写出 JSON 轨迹 |
 | `replay` | `vitro replay [--json] [--source <path>] <trace.json>` | 在离线 Replay 模式下按录制轨迹重放能力调用，零真实 I/O 并检测行为偏移（`TraceMismatch`） |
-| `fmt` | `vitro fmt [--check] [path...]` | 保留 `//` 注释并按唯一幂等规范重排代码；`--check` 适用于 CI 校验 |
-| `query` | `vitro query [--json] [--impact] [path] [symbol]` | 查询模块或工程内符号的精确签名、副作用、契约数量、成员与 `--impact` 引用影响面 |
-| `edit` | `vitro edit [--json] <add-effect\|replace-fn\|add-variant> [--dry-run] <file.vt> <target> <value>` | 基于 AST 执行语义修改（保留注释、自动格式化并立即重跑静态检查） |
-| `doc` | `vitro doc [-o <dir>] [path]` | 提取 `pub` 导出项、注释、签名、`effects` 与契约，生成 Markdown API 文档至 `target/doc/` |
-| `tree` | `vitro tree [--json] [path]` | 输出包依赖与模块导入树 |
-| `metadata` | `vitro metadata [--json] [path]` | 输出包清单、依赖、已解析模块与入口元信息 |
-| `clean` | `vitro clean [path]` | 清理工程 `target/` 构建输出目录 |
-| `install` | `vitro install [--backend bundle\|native] [--root <dir>] [path]` | 构建并安装可执行产物到 `<root>/bin/<name>`（默认 `$HOME/.vitro`） |
+
+### 3. 构建与安装（3 个）
+
+| 子命令 | 完整用法 | 核心作用 |
+| --- | --- | --- |
+| `build` | `vitro build [--release] [--backend bundle\|native] [--emit-rust] [-o <output>] [path]` | 静态检查后构建至 `target/debug/<pkg>` 或 `target/release/<pkg>`（默认 `bundle` 零 `rustc`；`native` 复用预编译 `libvitro_prelude.rlib` 与增量 `rustc` 缓存） |
+| `install` | `vitro install [--backend bundle\|native] [--root <dir>] [path]` | 以 release 模式构建并安装可执行产物到 `<root>/bin/<name>`（默认 `$HOME/.vitro`） |
 | `uninstall` | `vitro uninstall [--root <dir>] <name>` | 从 `<root>/bin/<name>` 移除已安装二进制（默认 `$HOME/.vitro`） |
+
+### 4. 格式化与文档（2 个）
+
+| 子命令 | 完整用法 | 核心作用 |
+| --- | --- | --- |
+| `fmt` | `vitro fmt [--check] [path...]` | 保留 `//` 注释并按唯一幂等规范重排代码；`--check` 适用于 CI 校验 |
+| `doc` | `vitro doc [-o <dir>] [path]` | 提取 `pub` 导出项、注释、签名、`effects` 与契约，生成 Markdown API 文档至 `target/doc/` |
+
+### 5. Agent 与 IDE 协议（4 个）
+
+| 子命令 | 完整用法 | 核心作用 |
+| --- | --- | --- |
+| `query` | `vitro query [--json] [--impact] [path] [symbol]` | 查询模块或工程内符号的精确签名、副作用、契约数量、成员与 `--impact` 引用影响面 |
+| `edit` | `vitro edit [--json] [--include-source] [--dry-run] [--strict-exit] <add-effect\|replace-fn\|add-variant\|batch> ...` | 基于 AST 执行单项或 `batch` 原子语义改写（默认省略 `formatted_source`、应用合法即退出 `0`，保留注释并重跑静态检查） |
+| `lsp` | `vitro lsp [--stdio]` | 启动内置纯 `std` JSON-RPC 2.0 stdio 语言服务器，提供实时诊断、悬停、跳转、补全、格式化与 `E2001` 一键修复 |
+| `debug` | `vitro debug --dap [path]` | 启动内置纯 `std` Content-Length 帧 Debug Adapter Protocol（DAP）服务端（支持断点、单步、栈帧与变量求值） |
 
 ---
 
 ## 小结与下一步
 
-- **核心要点**：Rust 仅用于首次自举安装 `vitro`；日常使用独立 `vitro` CLI，默认 `vitro build` 走零 `rustc` 的 `--backend bundle` 输出至 `target/debug/` 与 `target/release/`，同时保留 `--backend native` 产出原生机器码。
-- **下一章**：前往 [第 2 章：基础语法、值语义、控制流与集合](./02-syntax-and-types.md)，深入理解 Vitro 的不可变绑定、控制流检查（`W3002`）以及集合操作。
+- **核心要点**：Rust 仅用于首次自举安装 `vitro`；日常使用独立 `vitro` CLI 的全部 22 个子命令，默认 `vitro build` 走零 `rustc` 的 `--backend bundle`，同时支持 `--backend native`、`check --cache`、`audit`、`profile`、`lsp` 与 `debug --dap`。
+- **导航**：返回 [Cookbook 目录](./README.md) · 下一章：[第 2 章：基础语法、值语义、CoW 与二进制原语](./02-syntax-and-types.md)

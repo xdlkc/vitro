@@ -28,16 +28,20 @@ type NonEmptyTags = List<String>(len >= 1)
 
 ## 6.2 `requires` 与 `ensures` 契约
 
-除了附加在类型上的不变量，函数签名还支持声明跨参数的关系前置条件（`requires`）与返回值后置条件（`ensures`）：
+除了附加在类型上的不变量，函数签名还支持声明跨参数的关系前置条件（`requires`）与返回值后置条件（`ensures`）。
 
-- **`requires <BoolExpr>`**：所有函数参数均在作用域内；可写多个 `requires` 子句，按顺序逐条校验。
-- **`ensures |res| <BoolExpr>`**（也支持无绑定表达式）：将函数返回值绑定到闭包参数 `res`。无论函数通过**尾表达式**、显式 **`return`** 还是 **`?` 早退**返回，都会强制检验全部 `ensures` 子句！
+> **语法顺序规则**：函数头部子句必须严格按 **`effects [...]` → `requires ...` → `ensures ...`** 的顺序书写（完整格式：`[pub] [async] fn name<T: Bound>(params) -> Ret effects [...] requires <cond> ensures |r| <cond> { ... }`）。把 `requires`/`ensures` 写在 `effects [...]` 之前会触发语法错误 `E0001`。
+
+- **`requires <BoolExpr>`**：所有函数参数均在作用域内；可写多个 `requires` 子句，在函数入口按声明顺序逐条校验。
+- **`ensures |res| <BoolExpr>`**（也支持无绑定表达式）：将函数返回值绑定到闭包参数 `res`。无论函数通过**尾表达式**、显式 **`return`** 还是 **`?` 早退**返回，在 VM 与 `--backend native` 原生二进制中都会强制检验全部 `ensures` 子句！
 
 ```text
 fn safe_divide(a: Int, b: Int) -> Int
+  effects [log.write]
   requires b != 0
   ensures |res| res * b + (a % b) == a
 {
+  log.info("math.div", to_string(a) + "/" + to_string(b))
   a / b
 }
 ```
@@ -48,14 +52,14 @@ fn safe_divide(a: Int, b: Int) -> Int
 
 ## 6.3 确定性 `SplitMix64` 属性模糊测试
 
-当你运行 `vitro test` 时，测试引擎不仅执行所有显式编写的 `test "..." { ... }` 用例，还会**自动筛选并模糊测试**满足以下条件的非泛型函数：
+当你运行 `vitro test` 时，测试引擎不仅执行所有显式编写的 `test "..." { ... }` 用例，还会**自动筛选并模糊测试**满足以下条件的同步非泛型函数（自动跳过 `async fn` 与带 `<T>` 类型参数的泛型函数）：
 
 1. 函数签名至少包含一条 `requires`、`ensures` 或精化类型参数（含结构体/枚举嵌套精化字段）；
-2. 函数体内部仅调用纯函数/纯能力（如 `json`、`hash`、`io`、`log`），或者所调用的带副作用能力已被 `mock` 完整覆写。
+2. 函数体内部仅调用纯函数/纯能力（如 `json`、`hash`、`bits`）、输出记录（`io`、`log`），或者所调用的带副作用能力已被 `mock` 完整覆写。
 
 ### 模糊测试如何工作？
 
-- 引擎使用固定基种子与函数名 FNV-1a 哈希初始化确定性 **`SplitMix64`** 伪随机数生成器（完全可复现，不依赖系统随机熵）；
+- 引擎使用固定基种子（`0x5649_5452_4F5F_564D`）与函数名 FNV-1a 哈希（及模块索引）初始化确定性 **`SplitMix64`** 伪随机数生成器（完全可复现，不依赖系统随机熵）；
 - 从 `requires` 与精化约束中提取边界整数提示（如 `0`、`1`、`-1`、区间端点 `±1`），尝试生成满足精化类型与全部 `requires` 前置条件的参数组合；
 - 默认对每个符合条件的函数自动执行 **24 轮**（`DEFAULT_FUZZ_ITERATIONS = 24`）调用，并验证函数不会触发契约违约或未捕获运行时异常；
 - 如果发现反例，立即在测试报告中输出 `counterexample`（例如 `from = "...", to = "..."`）并保存完整 `TraceDocument` JSON，供 `vitro replay` 离线单步复现！
@@ -131,5 +135,6 @@ test "ch06 refinement and contract validation" {
 
 ## 小结与练习
 
-- **核心要点**：精化类型别名在边界自动拦截非法数据；`requires`/`ensures` 将不变量绑定在函数出入口；`vitro test` 通过确定性 `SplitMix64` 自动对符合条件的契约函数执行 24 轮属性模糊测试。
+- **核心要点**：精化类型别名在边界自动拦截非法数据；`effects [...] requires ... ensures ...` 保持严格子句顺序并在出入口校验不变量；`vitro test` 通过确定性 `SplitMix64` 自动对符合条件的同步非泛型契约函数执行 24 轮属性模糊测试。
 - **动手练习**：尝试在 `calc_fee` 中故意把 `/ 10000` 改成 `/ 100`（这会在 `bps > 100` 时使 `fee > amount`），运行 `vitro test` 观察 `SplitMix64` 如何自动抓出反例！验证完毕后再改回 `/ 10000`。
+- **导航**：上一章：[第 5 章：显式副作用、能力边界与特权审计](./05-effects-and-capabilities.md) · 下一章：[第 7 章：*In Vitro* 沙箱：Mock、测试与轨迹回放](./07-testing-mocking-and-replay.md)
