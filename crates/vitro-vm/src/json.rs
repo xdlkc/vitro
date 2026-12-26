@@ -341,14 +341,25 @@ impl<'a> JsonParser<'a> {
                     }
                 }
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..]).map_err(|_| {
-                    RuntimeError::new(RuntimeErrorKind::InvalidTrace, "invalid UTF-8 in JSON")
-                })?;
-                let ch = s.chars().next().ok_or_else(|| {
-                    RuntimeError::new(RuntimeErrorKind::InvalidTrace, "unterminated string")
-                })?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                // Quotes and escapes are ASCII, so an entire literal run is valid
+                // to decode at once. Rechecking the suffix per character is quadratic.
+                let start = self.pos;
+                while let Some(b) = self.peek()
+                    && !matches!(b, b'"' | b'\\' | 0..=0x1f)
+                {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return Err(RuntimeError::new(
+                        RuntimeErrorKind::InvalidTrace,
+                        format!("unescaped control byte at {}", self.pos),
+                    ));
+                }
+                let literal = std::str::from_utf8(&self.bytes[start..self.pos])
+                    .map_err(|_| {
+                        RuntimeError::new(RuntimeErrorKind::InvalidTrace, "invalid UTF-8 in JSON")
+                    })?;
+                out.push_str(literal);
             }
         }
         Err(RuntimeError::new(
@@ -1336,6 +1347,23 @@ fn substitute_type_expr(ty: &TypeExpr, subst: &BTreeMap<String, TypeExpr>) -> Ty
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn json_string_runs_preserve_unicode_and_reject_unescaped_control_bytes() {
+        let text = "文🍀".repeat(4096);
+        let raw = format!(r#"["{text}\n\uD83C\uDF40","二"]"#);
+        let values = parse_json(&raw).unwrap();
+        assert_eq!(
+            values,
+            JsonValue::Array(vec![
+                JsonValue::String(format!("{text}\n🍀")),
+                JsonValue::String("二".into()),
+            ])
+        );
+        for bad in ["\"a\nb\"", "\"\0\"", "\"未结束", r#""\ud800x""#] {
+            assert!(parse_json(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn json_value_roundtrips_with_escapes() {

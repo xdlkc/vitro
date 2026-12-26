@@ -2141,14 +2141,20 @@ impl<'a> __VtJsonParser<'a> {
                     other => return Err(format!("invalid escape '\\{}'", other as char)),
                 }
             } else {
-                let s = std::str::from_utf8(&self.bytes[self.pos..])
+                // Quotes and escapes are ASCII, so an entire literal run is valid
+                // to decode at once. Rechecking the suffix per character is quadratic.
+                let start = self.pos;
+                while let Some(b) = self.peek()
+                    && !matches!(b, b'"' | b'\\' | 0..=0x1f)
+                {
+                    self.pos += 1;
+                }
+                if self.pos == start {
+                    return Err(format!("unescaped control byte at {}", self.pos));
+                }
+                let literal = std::str::from_utf8(&self.bytes[start..self.pos])
                     .map_err(|_| "invalid UTF-8 in JSON".to_string())?;
-                let ch = s
-                    .chars()
-                    .next()
-                    .ok_or_else(|| "unterminated string".to_string())?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                out.push_str(literal);
             }
         }
         Err("unterminated JSON string".to_string())

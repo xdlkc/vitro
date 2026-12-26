@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- JSON decoding in the VM, LSP, DAP and native runtime now scans string literals in linear time and rejects unescaped control characters.
+- The language server now accepts batched incremental edits. Diagnostics, navigation, completions, formatting and quick fixes use UTF-16 positions for multilingual source.
 - Upgraded `vitro build --backend native` to precompile and cache the shared runtime once as `target/vitro-native/prelude-<hash>/libvitro_prelude.rlib` (`BuildReport.prelude_cached`, printing `, prelude cached` across distinct programs), and emit per-module Rust sources (`m_<idx>_<slug>.rs`, `main.rs`) into content-hashed `target/vitro-native/<hash>/` directories with `rustc -C incremental=...` and `--extern vitro_prelude=...`, appending `, cached` to the build summary on full cache hits.
 - Updated [docs/architecture/spec-v2.md](./docs/architecture/spec-v2.md), [docs/guide/cli-reference.md](./docs/guide/cli-reference.md), [docs/guide/agent-integration.md](./docs/guide/agent-integration.md), [docs/guide/stdlib-and-types.md](./docs/guide/stdlib-and-types.md), [skills/vitro/SKILL.md](./skills/vitro/SKILL.md), [README.md](./README.md), and [README.zh-CN.md](./README.zh-CN.md) to match the cloud-native systems stack, 22 CLI subcommands (including `vitro debug --dap`), precompiled `libvitro_prelude.rlib` linking, and package cache behavior.
 - **Breaking**: `vitro edit --json` now omits `formatted_source` by default to reduce AI agent context bloat; pass `--include-source` when the full formatted source is needed in the JSON payload.

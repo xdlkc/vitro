@@ -222,7 +222,7 @@ vitro lsp --stdio
 
 ### 已实现的 LSP 协议能力
 
-- **增量/全量文档同步与实时诊断**：`textDocument/didOpen`、`didChange`、`didSave`、`didClose` 触发 `publishDiagnostics`；若文件属于 `vitro.toml` 工程，会自动加载整个多文件工程上下文并仅回传当前文件的精确诊断。
+- **增量/全量文档同步与实时诊断**：`textDocument/didOpen`、`didChange`、`didSave`、`didClose` 触发 `publishDiagnostics`。位置列按 UTF-16 代码单元计算。同一批次的增量编辑依次生效。若文件属于 `vitro.toml` 工程，会自动加载整个多文件工程上下文并仅回传当前文件的精确诊断。
 - **悬停提示（`textDocument/hover`）**：展示模块内符号签名、`effects`、契约数与成员列表，以及内建能力（`json`、`http`、`async_io`、`sqlite`、`pg`、`dyn`）文档说明。
 - **跨模块定义跳转（`textDocument/definition`）**：支持当前文件及同一 `vitro.toml` 工程跨模块跳转到函数、结构体、枚举、Trait、能力与类型别名定义处。
 - **文档符号大纲（`textDocument/documentSymbol`）**。

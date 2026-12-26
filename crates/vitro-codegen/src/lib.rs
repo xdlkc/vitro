@@ -1164,6 +1164,10 @@ fn main() -> Result<Unit, String> effects [io.write, env.read, clock.sleep] {
     "sha256 empty vector"
   )
 
+  let mixed = json.get_str("{\"名\":\"文🍀\\n\\uD83C\\uDF40\"}", "名")
+  assert(mixed == Some("文🍀\n🍀"), "mixed unicode and escapes")
+  let invalid = json.get_str("{\"name\":\"abc\ndef\"}", "name")
+  assert(invalid == None, "unescaped newline is invalid")
   let raw = "{\"name\":\"alice\\n\",\"count\":42,\"ok\":true}"
   let obj = json.parse_object(raw)?
   let name_val = match json.get_str(raw, "name") {

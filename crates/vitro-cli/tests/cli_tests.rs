@@ -1720,6 +1720,21 @@ fn cli_lsp_stdio_json_rpc_e2e() {
     let fmt_resp = read_msg(&mut reader);
     assert!(fmt_resp.contains("\"id\":6") && fmt_resp.contains("newText"), "{fmt_resp}");
 
+    // Apply a full replacement followed by two UTF-16 edits to the same line.
+    assert!(init_resp.contains("\"textDocumentSync\":2"), "{init_resp}");
+    let change = r#"{"jsonrpc":"2.0","method":"textDocument/didChange","params":{
+        "textDocument":{"uri":"$uri","version":2},
+        "contentChanges":[
+            {"text":"module a\nfn f() -> Unit { let x = \"a\" }"},
+            {"range":{"start":{"line":1,"character":26},"end":{"line":1,"character":27}},"text":"你好🍀"},
+            {"range":{"start":{"line":1,"character":32},"end":{"line":1,"character":32}},"text":"io.println(x) "}
+        ]}}"#.replace("$uri", &uri);
+    stdin.write_all(frame(&change).as_bytes()).unwrap();
+    stdin.flush().unwrap();
+    let diag_msg = read_msg(&mut reader);
+    assert!(diag_msg.contains("E2001"), "{diag_msg}");
+    assert!(diag_msg.contains(r#""start":{"character":32,"line":1}"#), "{diag_msg}");
+
     // 5. shutdown + exit
     stdin.write_all(frame(r#"{"jsonrpc":"2.0","id":7,"method":"shutdown","params":null}"#).as_bytes()).unwrap();
     stdin.flush().unwrap();

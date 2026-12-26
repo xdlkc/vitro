@@ -1,3 +1,10 @@
+mod positions;
+
+use positions::{
+    byte_range, capability_dot_prefix, changed_text, full_doc_text_edit, span_to_lsp_range,
+    word_at_position,
+};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -84,7 +91,7 @@ impl LspServer {
                         (
                             "capabilities",
                             json_obj(vec![
-                                ("textDocumentSync", JsonValue::Int(1)),
+                                ("textDocumentSync", JsonValue::Int(2)),
                                 ("hoverProvider", JsonValue::Bool(true)),
                                 ("definitionProvider", JsonValue::Bool(true)),
                                 ("documentSymbolProvider", JsonValue::Bool(true)),
@@ -132,10 +139,8 @@ impl LspServer {
                             td_obj.get("text").and_then(|v| v.as_str()),
                         )
                     {
-                        let uri_s = uri.to_string();
-                        self.documents.insert(uri_s.clone(), text.to_string());
-                        let diags = self.diagnose_uri(&uri_s);
-                        let _ = publish_diagnostics(writer, &uri_s, &diags);
+                        self.documents.insert(uri.to_string(), text.to_string());
+                        let _ = self.diagnose_and_publish(writer, uri);
                     }
                 }
                 "textDocument/didChange" => {
@@ -146,13 +151,13 @@ impl LspServer {
                             .and_then(|t| t.get("uri"))
                             .and_then(|v| v.as_str())
                         && let Some(JsonValue::Array(changes)) = p_obj.get("contentChanges")
-                        && let Some(last_change) = changes.last().and_then(as_object)
-                        && let Some(text) = last_change.get("text").and_then(|v| v.as_str())
+                        && let Some(text) = changed_text(
+                            self.documents.get(uri).map(String::as_str),
+                            changes,
+                        )
                     {
-                        let uri_s = uri.to_string();
-                        self.documents.insert(uri_s.clone(), text.to_string());
-                        let diags = self.diagnose_uri(&uri_s);
-                        let _ = publish_diagnostics(writer, &uri_s, &diags);
+                        self.documents.insert(uri.to_string(), text);
+                        let _ = self.diagnose_and_publish(writer, uri);
                     }
                 }
                 "textDocument/didSave" => {
@@ -166,8 +171,7 @@ impl LspServer {
                         if let Some(text) = p_obj.get("text").and_then(|v| v.as_str()) {
                             self.documents.insert(uri.to_string(), text.to_string());
                         }
-                        let diags = self.diagnose_uri(uri);
-                        let _ = publish_diagnostics(writer, uri, &diags);
+                        let _ = self.diagnose_and_publish(writer, uri);
                     }
                 }
                 "textDocument/didClose" => {
@@ -179,7 +183,7 @@ impl LspServer {
                         .and_then(|v| v.as_str())
                     {
                         self.documents.remove(uri);
-                        let _ = publish_diagnostics(writer, uri, &[]);
+                        let _ = publish_diagnostics(writer, uri, "", &[]);
                     }
                 }
                 "textDocument/hover" => {
@@ -245,18 +249,21 @@ impl LspServer {
         0
     }
 
-    fn doc_text(&self, uri: &str) -> Option<String> {
+    fn doc_text(&self, uri: &str) -> Option<Cow<'_, str>> {
         if let Some(t) = self.documents.get(uri) {
-            return Some(t.clone());
+            return Some(Cow::Borrowed(t));
         }
-        let path = uri_to_path(uri)?;
-        fs::read_to_string(path).ok()
+        fs::read_to_string(uri_to_path(uri)?).ok().map(Cow::Owned)
     }
 
-    fn diagnose_uri(&self, uri: &str) -> Vec<Diagnostic> {
+    fn diagnose_and_publish<W: Write>(&self, writer: &mut W, uri: &str) -> io::Result<()> {
         let Some(text) = self.doc_text(uri) else {
-            return Vec::new();
+            return publish_diagnostics(writer, uri, "", &[]);
         };
+        publish_diagnostics(writer, uri, &text, &self.diagnose_uri(uri, &text))
+    }
+
+    fn diagnose_uri(&self, uri: &str, text: &str) -> Vec<Diagnostic> {
         let path = uri_to_path(uri);
         let file_label = path
             .as_ref()
@@ -272,7 +279,7 @@ impl LspServer {
             for lm in &mut loaded.modules {
                 if let Ok(canon_mod) = fs::canonicalize(&lm.file)
                     && canon_mod == canon_file
-                    && let Ok(parsed) = parse_module(&text)
+                    && let Ok(parsed) = parse_module(text)
                 {
                     lm.module = parsed;
                     replaced = true;
@@ -300,10 +307,9 @@ impl LspServer {
                 }
                 return filtered;
             }
-            let _ = &loaded;
         }
 
-        check_source(&file_label, &text)
+        check_source(&file_label, text)
     }
 
     fn handle_hover(&self, params: &JsonValue) -> Option<JsonValue> {
@@ -311,7 +317,7 @@ impl LspServer {
         let text = self.doc_text(&uri)?;
         let word = word_at_position(&text, line, character)?;
 
-        if let Some(doc) = builtin_hover_doc(&word) {
+        if let Some(doc) = builtin_hover_doc(word) {
             return Some(json_obj(vec![(
                 "contents",
                 json_obj(vec![
@@ -322,7 +328,7 @@ impl LspServer {
         }
 
         let module = parse_module(&text).ok()?;
-        let report = query_module(&uri, &module, Some(&word));
+        let report = query_module(&uri, &module, Some(word));
         let entry = report
             .symbols
             .into_iter()
@@ -356,11 +362,11 @@ impl LspServer {
         let word = word_at_position(&text, line, character)?;
 
         if let Ok(module) = parse_module(&text)
-            && let Some(span) = find_item_span(&module.items, &word)
+            && let Some(span) = find_item_span(&module.items, word)
         {
             return Some(json_obj(vec![
                 ("uri", JsonValue::String(uri)),
-                ("range", span_to_lsp_range(span)),
+                ("range", span_to_lsp_range(&text, span)),
             ]));
         }
 
@@ -369,13 +375,13 @@ impl LspServer {
             && let Ok(loaded) = load_program(&proj_root)
         {
             for lm in &loaded.modules {
-                if let Some(span) = find_item_span(&lm.module.items, &word) {
+                if let Some(span) = find_item_span(&lm.module.items, word) {
                     return Some(json_obj(vec![
                         (
                             "uri",
                             JsonValue::String(path_to_uri(Path::new(&lm.file))),
                         ),
-                        ("range", span_to_lsp_range(span)),
+                        ("range", span_to_lsp_range(&lm.source, span)),
                     ]));
                 }
             }
@@ -434,7 +440,7 @@ impl LspServer {
                 }
                 Item::Import(_) | Item::Mock(_) => continue,
             };
-            let range = span_to_lsp_range(span);
+            let range = span_to_lsp_range(&text, span);
             symbols.push(json_obj(vec![
                 ("name", JsonValue::String(name)),
                 ("detail", JsonValue::String(detail)),
@@ -452,7 +458,7 @@ impl LspServer {
             && let Some(text) = self.doc_text(&uri)
         {
             if let Some(cap_prefix) = capability_dot_prefix(&text, line, character)
-                && let Some(methods) = builtin_capability_methods(&cap_prefix)
+                && let Some(methods) = builtin_capability_methods(cap_prefix)
             {
                 for (m_name, detail) in methods {
                     items.push(completion_item(m_name, 2, detail));
@@ -545,19 +551,25 @@ impl LspServer {
         let Some(text) = self.doc_text(uri) else {
             return JsonValue::Array(Vec::new());
         };
-        let req_range = p_obj.get("range").and_then(parse_lsp_range);
+        let req_range = match p_obj.get("range") {
+            Some(range) => match byte_range(&text, range) {
+                Some(range) => Some(range),
+                None => return JsonValue::Array(Vec::new()),
+            },
+            None => None,
+        };
         let file_label = uri_to_path(uri)
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| uri.to_string());
 
-        let diags = self.diagnose_uri(uri);
+        let diags = self.diagnose_uri(uri, &text);
         let mut actions = Vec::new();
         for diag in diags {
             let Some(Fix::AddEffect { target_fn, effect }) = diag.fix else {
                 continue;
             };
-            if let Some((rs, re)) = req_range
-                && !spans_overlap(diag.span, rs, re)
+            if let Some(range) = &req_range
+                && (diag.span.end < range.start || range.end < diag.span.start)
             {
                 continue;
             }
@@ -629,7 +641,7 @@ pub(crate) fn write_framed_message<W: Write>(
     writer: &mut W,
     payload: &JsonValue,
 ) -> io::Result<()> {
-    let body = json_encode(payload);
+    let body = payload.to_compact_string();
     write!(writer, "Content-Length: {}\r\n\r\n{body}", body.len())?;
     writer.flush()
 }
@@ -664,6 +676,7 @@ fn send_error<W: Write>(
 fn publish_diagnostics<W: Write>(
     writer: &mut W,
     uri: &str,
+    text: &str,
     diags: &[Diagnostic],
 ) -> io::Result<()> {
     let items: Vec<JsonValue> = diags
@@ -679,7 +692,7 @@ fn publish_diagnostics<W: Write>(
                 message.push_str(hint);
             }
             json_obj(vec![
-                ("range", span_to_lsp_range(d.span)),
+                ("range", span_to_lsp_range(text, d.span)),
                 ("severity", JsonValue::Int(sev)),
                 ("code", JsonValue::String(d.code.to_string())),
                 ("source", JsonValue::String("vitro".to_string())),
@@ -705,108 +718,6 @@ fn publish_diagnostics<W: Write>(
     write_framed_message(writer, &payload)
 }
 
-fn span_to_lsp_range(span: Span) -> JsonValue {
-    let start_line = span.line.saturating_sub(1) as i64;
-    let start_char = span.col.saturating_sub(1) as i64;
-    let end_line = span.end_line.saturating_sub(1).max(span.line.saturating_sub(1)) as i64;
-    let end_char = span.end_col.saturating_sub(1) as i64;
-    let adjusted_end_char = if end_line == start_line && end_char <= start_char {
-        start_char + 1
-    } else {
-        end_char
-    };
-    json_obj(vec![
-        (
-            "start",
-            json_obj(vec![
-                ("line", JsonValue::Int(start_line)),
-                ("character", JsonValue::Int(start_char)),
-            ]),
-        ),
-        (
-            "end",
-            json_obj(vec![
-                ("line", JsonValue::Int(end_line)),
-                ("character", JsonValue::Int(adjusted_end_char)),
-            ]),
-        ),
-    ])
-}
-
-fn full_doc_text_edit(old_text: &str, new_text: &str) -> JsonValue {
-    let (end_line, end_char) = text_end_position(old_text);
-    json_obj(vec![
-        (
-            "range",
-            json_obj(vec![
-                (
-                    "start",
-                    json_obj(vec![
-                        ("line", JsonValue::Int(0)),
-                        ("character", JsonValue::Int(0)),
-                    ]),
-                ),
-                (
-                    "end",
-                    json_obj(vec![
-                        ("line", JsonValue::Int(end_line as i64)),
-                        ("character", JsonValue::Int(end_char as i64)),
-                    ]),
-                ),
-            ]),
-        ),
-        ("newText", JsonValue::String(new_text.to_string())),
-    ])
-}
-
-fn text_end_position(text: &str) -> (usize, usize) {
-    let mut lines = text.split('\n');
-    let mut line_idx = 0usize;
-    let mut last_len = 0usize;
-    while let Some(seg) = lines.next() {
-        last_len = seg.trim_end_matches('\r').chars().count();
-        if lines.clone().next().is_some() {
-            line_idx += 1;
-        }
-    }
-    (line_idx, last_len)
-}
-
-fn parse_lsp_range(val: &JsonValue) -> Option<((usize, usize), (usize, usize))> {
-    let obj = as_object(val)?;
-    let start = as_object(obj.get("start")?)?;
-    let end = as_object(obj.get("end")?)?;
-    let sl = match start.get("line")? {
-        JsonValue::Int(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    let sc = match start.get("character")? {
-        JsonValue::Int(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    let el = match end.get("line")? {
-        JsonValue::Int(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    let ec = match end.get("character")? {
-        JsonValue::Int(n) => (*n).max(0) as usize,
-        _ => return None,
-    };
-    Some(((sl, sc), (el, ec)))
-}
-
-fn spans_overlap(span: Span, req_start: (usize, usize), req_end: (usize, usize)) -> bool {
-    let d_start = (
-        span.line.saturating_sub(1),
-        span.col.saturating_sub(1),
-    );
-    let d_end = (
-        span.end_line.saturating_sub(1).max(d_start.0),
-        span.end_col.saturating_sub(1),
-    );
-    !(d_end < req_start || req_end < d_start)
-}
-
 fn extract_text_doc_pos(params: &JsonValue) -> Option<(String, usize, usize)> {
     let p_obj = as_object(params)?;
     let uri = p_obj
@@ -825,54 +736,6 @@ fn extract_text_doc_pos(params: &JsonValue) -> Option<(String, usize, usize)> {
         _ => return None,
     };
     Some((uri, line, ch))
-}
-
-fn word_at_position(text: &str, line: usize, character: usize) -> Option<String> {
-    let target_line = text.lines().nth(line)?;
-    let chars: Vec<char> = target_line.chars().collect();
-    if chars.is_empty() {
-        return None;
-    }
-    let mut idx = character.min(chars.len().saturating_sub(1));
-    if !is_ident_char(chars[idx]) && idx > 0 && is_ident_char(chars[idx - 1]) {
-        idx -= 1;
-    }
-    if !is_ident_char(chars[idx]) {
-        return None;
-    }
-    let mut start = idx;
-    while start > 0 && is_ident_char(chars[start - 1]) {
-        start -= 1;
-    }
-    let mut end = idx + 1;
-    while end < chars.len() && is_ident_char(chars[end]) {
-        end += 1;
-    }
-    Some(chars[start..end].iter().collect())
-}
-
-fn capability_dot_prefix(text: &str, line: usize, character: usize) -> Option<String> {
-    let target_line = text.lines().nth(line)?;
-    let prefix: String = target_line.chars().take(character).collect();
-    let dot_idx = prefix.rfind('.')?;
-    let before = prefix[..dot_idx].trim_end();
-    let ident: String = before
-        .chars()
-        .rev()
-        .take_while(|c| is_ident_char(*c))
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if ident.is_empty() {
-        None
-    } else {
-        Some(ident)
-    }
-}
-
-fn is_ident_char(ch: char) -> bool {
-    ch.is_ascii_alphanumeric() || ch == '_'
 }
 
 fn find_item_span(items: &[Item], name: &str) -> Option<Span> {
@@ -1025,52 +888,4 @@ pub(crate) fn json_obj(entries: Vec<(&str, JsonValue)>) -> JsonValue {
         map.insert(k.to_string(), v);
     }
     JsonValue::Object(map)
-}
-
-fn json_encode(val: &JsonValue) -> String {
-    match val {
-        JsonValue::Null => "null".to_string(),
-        JsonValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        JsonValue::Int(i) => i.to_string(),
-        JsonValue::Float(f) => {
-            if f.is_finite() {
-                f.to_string()
-            } else {
-                "null".to_string()
-            }
-        }
-        JsonValue::String(s) => escape_json_string(s),
-        JsonValue::Array(items) => {
-            let parts: Vec<String> = items.iter().map(json_encode).collect();
-            format!("[{}]", parts.join(","))
-        }
-        JsonValue::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{}:{}", escape_json_string(k), json_encode(v)))
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-    }
-}
-
-fn escape_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
